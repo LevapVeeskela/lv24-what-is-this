@@ -97,7 +97,9 @@ pub enum SkipReason {
 /// byte count plus the file stays within the budget; a file that does not
 /// fit is truncated at the last newline with a `... [truncated]` marker, and
 /// a file that cannot fit even the marker is skipped with [`SkipReason::Budget`].
-/// A zero budget still renders the tree but no file contents.
+/// A file that grew past `max_file_bytes` between the walk and the read is
+/// reported as [`SkipReason::TooLarge`]. A zero budget still renders the
+/// tree but no file contents.
 ///
 /// Returns [`WitError::NoUsableContext`] only when every selected path is a
 /// file and every one has a skip status: a selected directory always makes
@@ -142,6 +144,17 @@ pub fn assemble(
         };
         let content = String::from_utf8_lossy(&raw);
         let lossy = std::str::from_utf8(&raw).is_err();
+        // The file may have grown between the walk and this read; re-check
+        // the size cap and never inline an over-cap file.
+        if raw.len() > cfg.max_file_bytes {
+            files.push(ContextFile {
+                path: walked.relative.clone(),
+                bytes: raw.len(),
+                included_bytes: 0,
+                status: ContextFileStatus::Skipped(SkipReason::TooLarge),
+            });
+            continue;
+        }
         let block = file_block(&walked.relative, walked.bytes as usize, lossy, &content);
         if used + block.len() <= budget {
             text.push_str(&block);
@@ -239,33 +252,42 @@ fn render_tree(files: &[WalkedFile]) -> (String, bool) {
     }
 
     fn render_into(node: &Node<'_>, depth: usize, lines: &mut Vec<String>) {
-        let mut names: Vec<(&str, bool)> = Vec::with_capacity(node.dirs.len() + node.entries.len());
-        for name in node.dirs.keys() {
-            names.push((name, true));
+        enum Item<'a> {
+            Dir(&'a str),
+            File(&'a str, Option<SkipReason>),
         }
-        for (name, _) in &node.entries {
-            names.push((name, false));
-        }
-        names.sort_by(|left, right| left.0.cmp(right.0));
-        let pad = "  ".repeat(depth);
-        for (name, is_dir) in names {
-            if is_dir {
-                lines.push(format!("{pad}{name}/"));
-                if let Some(child) = node.dirs.get(name) {
-                    render_into(child, depth + 1, lines);
+        impl Item<'_> {
+            fn name(&self) -> &str {
+                match self {
+                    Item::Dir(name) | Item::File(name, _) => name,
                 }
-            } else {
-                let reason = node
-                    .entries
-                    .iter()
-                    .find(|(entry, _)| *entry == name)
-                    .and_then(|(_, reason)| *reason);
-                match reason {
+            }
+        }
+        let mut items: Vec<Item> = Vec::with_capacity(node.dirs.len() + node.entries.len());
+        for name in node.dirs.keys() {
+            items.push(Item::Dir(name));
+        }
+        for (name, reason) in &node.entries {
+            // The reason travels with the entry: two files from different
+            // roots may share a relative name with different statuses.
+            items.push(Item::File(name, *reason));
+        }
+        items.sort_by(|left, right| left.name().cmp(right.name()));
+        let pad = "  ".repeat(depth);
+        for item in items {
+            match item {
+                Item::Dir(name) => {
+                    lines.push(format!("{pad}{name}/"));
+                    if let Some(child) = node.dirs.get(name) {
+                        render_into(child, depth + 1, lines);
+                    }
+                }
+                Item::File(name, reason) => match reason {
                     Some(reason) => {
                         lines.push(format!("{pad}{name} (skipped: {})", reason.as_str()));
                     }
                     None => lines.push(format!("{pad}{name}")),
-                }
+                },
             }
         }
     }
@@ -323,6 +345,11 @@ fn truncated_block(
     }
     let allowance = available - overhead;
     let kept = truncate_at_line(content, allowance);
+    // No complete line fits: report a budget skip rather than a
+    // zero-byte "truncation".
+    if kept.is_empty() {
+        return None;
+    }
     let mut block = String::with_capacity(overhead + kept.len());
     block.push_str(&header);
     block.push_str(&open);
@@ -385,8 +412,9 @@ fn skipped_file(walked: &WalkedFile, reason: SkipReason) -> ContextFile {
 }
 
 impl SkipReason {
-    /// Snake_case name used in tree annotations; matches the serde JSON name.
-    fn as_str(self) -> &'static str {
+    /// Snake_case name used in tree annotations; matches the serde JSON
+    /// name. Public so later tasks (chat/MCP preview) can reuse it.
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Binary => "binary",
             Self::TooLarge => "too_large",
@@ -527,6 +555,114 @@ mod tests {
             "tree:\n{}",
             bundle.tree
         );
+    }
+
+    #[test]
+    fn duplicate_relative_paths_keep_their_own_skip_annotations() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj_a = dir.path().join("projA");
+        let proj_b = dir.path().join("projB");
+        fs::create_dir_all(&proj_a).unwrap();
+        fs::create_dir_all(&proj_b).unwrap();
+        let file_a = proj_a.join("README.md");
+        let file_b = proj_b.join("README.md");
+        fs::write(&file_a, b"project A readme\n").unwrap();
+        fs::write(&file_b, b"SECRET=topsecret\n").unwrap();
+        let cfg = ContextConfig::default();
+        // Same relative name from two roots, different statuses.
+        let walked = WalkResult {
+            roots: vec![file_a.clone(), file_b.clone()],
+            files: vec![
+                WalkedFile {
+                    absolute: file_a,
+                    relative: "README.md".to_string(),
+                    bytes: 17,
+                    status: WalkStatus::Text,
+                },
+                WalkedFile {
+                    absolute: file_b,
+                    relative: "README.md".to_string(),
+                    bytes: 16,
+                    status: WalkStatus::Secret,
+                },
+            ],
+        };
+        let bundle = assemble(&walked, &cfg, None, 4_096).unwrap();
+        let annotated: Vec<&str> = bundle
+            .tree
+            .lines()
+            .filter(|line| line.contains("README.md"))
+            .collect();
+        assert_eq!(annotated.len(), 2, "tree:\n{}", bundle.tree);
+        assert!(
+            annotated.contains(&"README.md"),
+            "plain copy missing in tree:\n{}",
+            bundle.tree
+        );
+        assert!(
+            annotated.contains(&"README.md (skipped: secret)"),
+            "secret copy must stay annotated in tree:\n{}",
+            bundle.tree
+        );
+    }
+
+    #[test]
+    fn truncation_with_no_kept_line_is_budget_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        // One long line with no newline: no complete line can fit.
+        write_file(&dir, "oneline.txt", &[b'x'; 200]);
+        let cfg = ContextConfig {
+            max_total_bytes: 200,
+            ..ContextConfig::default()
+        };
+        let walked = walk(&[dir.path().to_path_buf()], &cfg).unwrap();
+        let bundle = assemble(&walked, &cfg, None, 4_096).unwrap();
+        let entry = bundle
+            .files
+            .iter()
+            .find(|f| f.path == "oneline.txt")
+            .unwrap();
+        assert_eq!(entry.status, ContextFileStatus::Skipped(SkipReason::Budget));
+        assert!(!bundle.truncated);
+        assert!(!bundle.text.contains("xxx"));
+    }
+
+    #[test]
+    fn file_grown_past_size_cap_is_too_large() {
+        let dir = tempfile::tempdir().unwrap();
+        let grown = write_file(&dir, "grown.txt", &[b'x'; 200]);
+        let ok = write_file(&dir, "ok.txt", b"fine\n");
+        let cfg = ContextConfig {
+            max_file_bytes: 100,
+            ..ContextConfig::default()
+        };
+        // Classified Text at walk time (stale 50-byte size), now over the cap.
+        let walked = WalkResult {
+            roots: vec![dir.path().to_path_buf()],
+            files: vec![
+                WalkedFile {
+                    absolute: grown,
+                    relative: "grown.txt".to_string(),
+                    bytes: 50,
+                    status: WalkStatus::Text,
+                },
+                WalkedFile {
+                    absolute: ok,
+                    relative: "ok.txt".to_string(),
+                    bytes: 5,
+                    status: WalkStatus::Text,
+                },
+            ],
+        };
+        let bundle = assemble(&walked, &cfg, None, 4_096).unwrap();
+        let entry = bundle.files.iter().find(|f| f.path == "grown.txt").unwrap();
+        assert_eq!(
+            entry.status,
+            ContextFileStatus::Skipped(SkipReason::TooLarge)
+        );
+        assert_eq!(entry.bytes, 200);
+        assert!(!bundle.text.contains("### grown.txt"));
+        assert!(bundle.text.contains("### ok.txt"));
     }
 
     #[test]

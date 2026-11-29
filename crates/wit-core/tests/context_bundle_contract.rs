@@ -31,8 +31,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use wit_core::{
-    ContextBundle, ContextConfig, ContextFile, ContextFileStatus, SkipReason, WitError, assemble,
-    effective_byte_budget, estimate_tokens, walk,
+    ContextBundle, ContextConfig, ContextFile, ContextFileStatus, SkipReason, WalkResult,
+    WalkStatus, WalkedFile, WitError, assemble, effective_byte_budget, estimate_tokens, walk,
 };
 
 /// Generous budgets; `use_gitignore = false` so no `.git/` marker games are
@@ -85,6 +85,27 @@ fn token_estimate_is_conservative() {
     assert_eq!(estimate_tokens(1), 1);
     assert_eq!(estimate_tokens(3), 1);
     assert_eq!(estimate_tokens(4), 2);
+}
+
+#[test]
+fn effective_budget_min_caps_at_max_total_bytes() {
+    let cfg = ContextConfig::default();
+    // A huge window overshoots the byte cap and is clamped to it.
+    assert_eq!(
+        effective_byte_budget(&cfg, Some(u32::MAX), 4_096),
+        cfg.max_total_bytes
+    );
+    assert_eq!(
+        effective_byte_budget(&cfg, Some(400_000), 4_096),
+        cfg.max_total_bytes
+    );
+    // A modest window stays below the cap and uses the token math.
+    assert_eq!(
+        effective_byte_budget(&cfg, Some(100_000), 4_096),
+        (100_000 - 4_096 - 1_024) * 3
+    );
+    // A window smaller than the reserve saturates to zero.
+    assert_eq!(effective_byte_budget(&cfg, Some(1_000), 4_096), 0);
 }
 
 #[test]
@@ -340,6 +361,45 @@ fn oversized_tree_is_capped_with_marker() {
         bundle.text.contains("... [tree truncated]"),
         "the rendered text must carry the tree cap marker"
     );
+    assert!(
+        bundle.truncated,
+        "a capped tree must set the bundle truncated flag"
+    );
+}
+
+#[test]
+fn tree_is_nested_and_sorted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    fs::write(root.join("z.txt"), "z\n").unwrap();
+    fs::create_dir_all(root.join("sub")).unwrap();
+    fs::write(root.join("sub").join("b.txt"), "b\n").unwrap();
+    fs::write(root.join("a.txt"), "a\n").unwrap();
+
+    let cfg = base_config();
+    let walked = walk_one(&root, &cfg);
+    let bundle = assemble(&walked, &cfg, None, 4_096).unwrap();
+
+    let lines: Vec<&str> = bundle.tree.lines().collect();
+    let pos = |needle: &str| {
+        lines
+            .iter()
+            .position(|line| *line == needle)
+            .unwrap_or_else(|| panic!("tree must contain a {needle:?} line; got:\n{}", bundle.tree))
+    };
+    assert!(
+        pos("a.txt") < pos("sub/"),
+        "siblings must be sorted: a.txt before sub/"
+    );
+    assert!(
+        pos("sub/") < pos("z.txt"),
+        "siblings must be sorted: sub/ before z.txt"
+    );
+    assert_eq!(
+        lines[pos("sub/") + 1],
+        "  b.txt",
+        "directory children must be indented under their parent"
+    );
 }
 
 #[test]
@@ -442,6 +502,104 @@ fn skipped_reasons_reflect_walk_classification() {
 }
 
 #[test]
+fn duplicate_relative_paths_keep_their_own_reason() {
+    // Two selected roots each contribute a `README.md` with a different
+    // classification. The tree must annotate each line with its own reason
+    // rather than applying the first reason to both.
+    let tmp_a = tempfile::tempdir().unwrap();
+    let tmp_b = tempfile::tempdir().unwrap();
+    let content_a = "# project A\n";
+    let content_b = "SECRET=topsecret-value\n";
+    let file_a = tmp_a.path().join("README.md");
+    let file_b = tmp_b.path().join("README.md");
+    fs::write(&file_a, content_a).unwrap();
+    fs::write(&file_b, content_b).unwrap();
+
+    let walked = WalkResult {
+        roots: vec![tmp_a.path().to_path_buf(), tmp_b.path().to_path_buf()],
+        files: vec![
+            WalkedFile {
+                absolute: file_a,
+                relative: "README.md".to_string(),
+                bytes: content_a.len() as u64,
+                status: WalkStatus::Text,
+            },
+            WalkedFile {
+                absolute: file_b,
+                relative: "README.md".to_string(),
+                bytes: content_b.len() as u64,
+                status: WalkStatus::Secret,
+            },
+        ],
+    };
+    let cfg = base_config();
+    let bundle = assemble(&walked, &cfg, None, 4_096).unwrap();
+
+    assert_eq!(bundle.files.len(), 2);
+    assert!(matches!(
+        bundle.files[0].status,
+        ContextFileStatus::Included
+    ));
+    assert!(matches!(
+        bundle.files[1].status,
+        ContextFileStatus::Skipped(SkipReason::Secret)
+    ));
+    let annotated: Vec<&str> = bundle
+        .tree
+        .lines()
+        .filter(|line| line.contains("README.md"))
+        .collect();
+    assert_eq!(
+        annotated.len(),
+        2,
+        "the tree must render both same-named entries; got:\n{}",
+        bundle.tree
+    );
+    assert!(
+        annotated
+            .iter()
+            .any(|line| line.contains("README.md (skipped: secret)")),
+        "the secret entry must carry its own annotation; got:\n{}",
+        bundle.tree
+    );
+    assert!(
+        annotated.contains(&"README.md"),
+        "the text entry must stay unannotated; got:\n{}",
+        bundle.tree
+    );
+    assert!(bundle.text.contains(content_a));
+    assert!(!bundle.text.contains("topsecret-value"));
+}
+
+#[test]
+fn post_walk_read_failure_is_unreadable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    let gone = root.join("gone.txt");
+    fs::write(&gone, "GONE-CONTENT\n").unwrap();
+
+    let cfg = base_config();
+    let walked = walk_one(&root, &cfg);
+    // The directory root still exists, so the vanished file must be reported
+    // as unreadable instead of failing or aborting the bundle.
+    fs::remove_file(&gone).unwrap();
+    let bundle = assemble(&walked, &cfg, None, 4_096).unwrap();
+
+    let file = find_file(&bundle, "gone.txt");
+    assert!(
+        matches!(
+            file.status,
+            ContextFileStatus::Skipped(SkipReason::Unreadable)
+        ),
+        "a file that vanishes after the walk must be Skipped(Unreadable)"
+    );
+    assert!(
+        !bundle.text.contains("GONE-CONTENT"),
+        "unreadable content must not be inlined"
+    );
+}
+
+#[test]
 fn invalid_utf8_is_lossy_and_does_not_abort() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().to_path_buf();
@@ -465,6 +623,15 @@ fn invalid_utf8_is_lossy_and_does_not_abort() {
         bundle.text.contains('\u{FFFD}'),
         "invalid UTF-8 must be replaced with U+FFFD; got:\n{}",
         bundle.text
+    );
+    let header = bundle
+        .text
+        .lines()
+        .find(|line| line.starts_with("### odd.txt"))
+        .expect("text must have a ### odd.txt section");
+    assert!(
+        header.contains("encoding: lossy"),
+        "the lossy file header must note the encoding; got: {header:?}"
     );
 }
 
