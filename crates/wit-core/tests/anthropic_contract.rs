@@ -491,14 +491,15 @@ async fn anthropic_cancellation_by_dropping_receiver_returns_ok() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/messages"))
-        .respond_with(sse_response(happy_body()))
+        .respond_with(sse_response(happy_body()).set_delay(Duration::from_millis(200)))
         .mount(&server)
         .await;
 
     let client = build_client(&anthropic_cfg(&server), Some(TEST_KEY));
     let (tx, rx) = mpsc::channel::<wit_core::Result<ChatEvent>>(8);
     // Run the stream in the background and hold the receiver only until the
-    // request is in flight; dropping it mid-stream must cancel with Ok(()),
+    // request is in flight; the delayed mock body keeps stream_chat awaiting
+    // chunks, so dropping the receiver cancels mid-stream with Ok(()),
     // never an error.
     let handle =
         tokio::spawn(async move { client.stream_chat(chat_req(vec![user_msg("hi")]), tx).await });

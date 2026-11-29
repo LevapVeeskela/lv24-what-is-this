@@ -4,7 +4,10 @@ use super::model::{ApiKeySource, Config, is_valid_env_name};
 use crate::error::{Result, WitError};
 
 /// Header names that must never be set explicitly (case-insensitive).
+/// `anthropic-version` is owned by the Anthropic adapter (`2023-06-01`); a
+/// user-configured value would append a second header value.
 const RESERVED_HEADERS: &[&str] = &[
+    "anthropic-version",
     "authorization",
     "x-api-key",
     "x-goog-api-key",
@@ -210,6 +213,16 @@ mod tests {
                         .unwrap()
                         .headers
                         .insert("Authorization".to_string(), "x".to_string());
+                }),
+            ),
+            (
+                "reserved anthropic-version header",
+                config_with(|c| {
+                    c.providers
+                        .get_mut("good")
+                        .unwrap()
+                        .headers
+                        .insert("Anthropic-Version".to_string(), "2020-01-01".to_string());
                 }),
             ),
             (
