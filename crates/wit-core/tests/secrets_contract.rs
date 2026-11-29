@@ -22,8 +22,8 @@
 use std::collections::BTreeMap;
 
 use wit_core::{
-    ApiKeySource, KeyringStore, MemoryStore, ProviderConfig, ProviderKind, SecretStore,
-    SecretString, resolve_api_key,
+    ApiKeySource, KEYRING_SERVICE, KeyringStore, MemoryStore, ProviderConfig, ProviderKind,
+    SecretStore, SecretString, resolve_api_key,
 };
 
 /// A valid provider config carrying the requested [`ApiKeySource`].
@@ -90,6 +90,24 @@ fn memory_store_delete_makes_entry_missing_again() {
 }
 
 #[test]
+fn memory_store_delete_missing_is_ok() {
+    let store = MemoryStore::default();
+    store.delete("openai").unwrap();
+    assert!(store.get("openai").unwrap().is_none());
+}
+
+#[test]
+fn memory_store_debug_redacts_stored_secrets() {
+    let store = MemoryStore::default();
+    store.set("openai", "sk-secret").unwrap();
+    let rendered = format!("{store:?}");
+    assert!(
+        !rendered.contains("sk-secret"),
+        "MemoryStore Debug must never print stored secrets, got: {rendered}"
+    );
+}
+
+#[test]
 fn memory_store_overwrite_replaces_previous_value() {
     let store = MemoryStore::default();
     store.set("openai", "first").unwrap();
@@ -129,6 +147,32 @@ fn env_source_rejects_empty_value() {
 
     let got = resolve_api_key(&cfg, "openai", &store, &env).unwrap();
     assert!(got.is_none(), "empty env value must resolve to None");
+}
+
+#[test]
+fn env_source_rejects_whitespace_only_value() {
+    let cfg = provider_with_source(ApiKeySource::Env("OPENAI_API_KEY".to_string()));
+    let store = MemoryStore::default();
+    let env = single_env("OPENAI_API_KEY", Some("   "));
+
+    let got = resolve_api_key(&cfg, "openai", &store, &env).unwrap();
+    assert!(
+        got.is_none(),
+        "whitespace-only env value must resolve to None"
+    );
+}
+
+#[test]
+fn env_source_ignores_populated_store() {
+    let cfg = provider_with_source(ApiKeySource::Env("OPENAI_API_KEY".to_string()));
+    let store = MemoryStore::default();
+    store.set("openai", "sk-from-store").unwrap();
+    let env = single_env("OPENAI_API_KEY", Some("sk-from-env"));
+
+    let got = resolve_api_key(&cfg, "openai", &store, &env)
+        .unwrap()
+        .expect("env value must resolve");
+    assert_eq!(got.expose(), "sk-from-env");
 }
 
 #[test]
@@ -176,11 +220,16 @@ fn keyring_source_never_falls_back_to_env() {
 }
 
 #[test]
-fn keyring_store_constructs_without_touching_the_os_keychain() {
-    let store = KeyringStore::new("by.lv24.what-is-this");
-    // Type-check that it satisfies the store contract; never call
-    // get/set/delete here so no real OS keychain is touched.
+fn keyring_store_constructs_and_coerces_to_trait_object() {
+    // Construction must stay lazy: no OS keychain is touched here, so never
+    // call get/set/delete on this instance in tests.
+    let store = KeyringStore::new(KEYRING_SERVICE);
     let _: &dyn SecretStore = &store;
+}
+
+#[test]
+fn keyring_service_constant_is_the_documented_one() {
+    assert_eq!(KEYRING_SERVICE, "by.lv24.what-is-this");
 }
 
 #[test]

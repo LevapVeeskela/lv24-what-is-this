@@ -15,4 +15,6 @@ pub use config::{
 };
 pub use error::{Result, WitError};
 pub use paths::AppPaths;
-pub use secrets::{KeyringStore, MemoryStore, SecretStore, SecretString, resolve_api_key};
+pub use secrets::{
+    KEYRING_SERVICE, KeyringStore, MemoryStore, SecretStore, SecretString, resolve_api_key,
+};

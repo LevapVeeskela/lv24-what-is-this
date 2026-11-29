@@ -14,6 +14,12 @@ use std::sync::Mutex;
 use crate::config::{ApiKeySource, ProviderConfig};
 use crate::error::{Result, WitError};
 
+/// Keychain service name for production use.
+///
+/// Pass this to [`KeyringStore::new`] unless a test or caller has an
+/// explicit reason to use a different service namespace.
+pub const KEYRING_SERVICE: &str = "by.lv24.what-is-this";
+
 /// A secret value with a redacted [`fmt::Debug`] impl.
 ///
 /// Never derives `serde::Serialize`: secrets must not be serializable.
@@ -61,8 +67,8 @@ pub struct KeyringStore {
 }
 
 impl KeyringStore {
-    /// Create a store bound to `service`
-    /// (production service name: `by.lv24.what-is-this`).
+    /// Create a store bound to `service`. Production callers should pass
+    /// [`KEYRING_SERVICE`].
     #[must_use]
     pub fn new(service: impl Into<String>) -> Self {
         Self {
@@ -71,8 +77,7 @@ impl KeyringStore {
     }
 
     fn entry(&self, account: &str) -> Result<keyring::Entry> {
-        keyring::Entry::new(&self.service, account)
-            .map_err(|_| WitError::Secret(format!("keyring error for account '{account}'")))
+        keyring::Entry::new(&self.service, account).map_err(|_| Self::secret_error(account))
     }
 
     fn secret_error(account: &str) -> WitError {
@@ -110,9 +115,17 @@ impl SecretStore for KeyringStore {
 /// In-process [`SecretStore`] backed by `Mutex<HashMap<String, String>>`.
 ///
 /// Missing entries are `Ok(None)`; `delete` of a missing entry is `Ok(())`.
-#[derive(Debug, Default)]
+/// Like [`SecretString`], its [`fmt::Debug`] impl is redacted so stored
+/// secrets never leak through logs.
+#[derive(Default)]
 pub struct MemoryStore {
     inner: Mutex<HashMap<String, String>>,
+}
+
+impl fmt::Debug for MemoryStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("MemoryStore(***)")
+    }
 }
 
 impl SecretStore for MemoryStore {
@@ -147,7 +160,8 @@ impl SecretStore for MemoryStore {
 ///
 /// - [`ApiKeySource::None`](crate::config::ApiKeySource::None) → `Ok(None)`.
 /// - `Keyring` → `store.get(provider_id)`; never falls back to env.
-/// - `Env(name)` → `env(name)`; empty or missing values are `Ok(None)`.
+/// - `Env(name)` → `env(name)` trimmed; missing, empty or whitespace-only
+///   values are `Ok(None)`.
 pub fn resolve_api_key(
     cfg: &ProviderConfig,
     provider_id: &str,
@@ -158,8 +172,15 @@ pub fn resolve_api_key(
         ApiKeySource::None => Ok(None),
         ApiKeySource::Keyring => store.get(provider_id),
         ApiKeySource::Env(name) => match env(name) {
-            Some(value) if !value.is_empty() => Ok(Some(SecretString::new(value))),
-            _ => Ok(None),
+            Some(value) => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(SecretString::new(trimmed)))
+                }
+            }
+            None => Ok(None),
         },
     }
 }
@@ -226,5 +247,31 @@ mod tests {
     fn debug_never_prints_the_secret() {
         let s = SecretString::new("sk-very-secret");
         assert!(!format!("{s:?}").contains("sk-very-secret"));
+    }
+
+    #[test]
+    fn memory_store_debug_never_prints_secrets() {
+        let store = MemoryStore::default();
+        store
+            .set("openai", "sk-very-secret")
+            .expect("memory set works");
+        let rendered = format!("{store:?}");
+        assert!(
+            !rendered.contains("sk-very-secret"),
+            "debug leaked: {rendered}"
+        );
+        assert_eq!(rendered, "MemoryStore(***)");
+    }
+
+    #[test]
+    fn env_source_rejects_whitespace_only_values() {
+        let cfg = provider(ApiKeySource::Env("OPENAI_API_KEY".to_string()));
+        let store = MemoryStore::default();
+        let out = resolve_api_key(&cfg, "openai", &store, &|_| Some("   ".to_string()))
+            .expect("whitespace env never errors");
+        assert!(out.is_none());
+        let padded = resolve_api_key(&cfg, "openai", &store, &|_| Some("  k  ".to_string()))
+            .expect("padded env never errors");
+        assert_eq!(padded.map(|s| s.expose().to_string()).as_deref(), Some("k"));
     }
 }
