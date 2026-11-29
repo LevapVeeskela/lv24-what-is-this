@@ -373,10 +373,16 @@ fn followed_symlinked_ignored_directory_is_pruned() {
 fn followed_symlink_to_secret_target_is_secret() {
     use std::os::unix::fs::symlink;
 
+    // Secret target lives OUTSIDE the walked root so the followed link and
+    // the target do not canonicalize to the same entry and collapse in
+    // dedupe (which keys followed entries by canonical target).
+    let outside = tempfile::tempdir().unwrap();
+    let secret_target = outside.path().join("id_rsa");
+    fs::write(&secret_target, "fake-private-key\n").unwrap();
+
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().to_path_buf();
-    fs::write(root.join("id_rsa"), "fake-private-key\n").unwrap();
-    symlink(root.join("id_rsa"), root.join("notes.txt")).unwrap();
+    symlink(&secret_target, root.join("notes.txt")).unwrap();
 
     let mut cfg = test_config(&default_ignores_plus(&[]));
     cfg.follow_symlinks = true;
