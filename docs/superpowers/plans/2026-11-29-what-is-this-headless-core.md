@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust 1.95, edition 2024, resolver 3; tokio 1.54; reqwest 0.13 with rustls; clap 4.6; rmcp 3.12 (`default-features = false`); keyring 4.2 (`v1`); ignore 0.4; toml 1.2; toml_edit 0.25; wiremock 0.6; assert_cmd 2.2.
 
-**Spec:** `docs/superpowers/specs/2026-11-29-what-is-this-design.md` (same file as `C:\0project\lv24-what-is-this\docs\superpowers\specs\2026-11-29-what-is-this-design.md` before the repo exists).
+**Spec:** `docs/superpowers/specs/2026-11-29-what-is-this-design.md`
 
 ## Preconditions
 
