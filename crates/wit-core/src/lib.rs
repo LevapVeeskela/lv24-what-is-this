@@ -15,7 +15,10 @@ pub use config::{
     ApiKeySource, Config, ContextConfig, LoadedConfig, MenuConfig, ProviderConfig, ProviderKind,
     UiConfig, UpdateConfig,
 };
-pub use context::{WalkResult, WalkStatus, WalkedFile, walk};
+pub use context::{
+    ContextBundle, ContextFile, ContextFileStatus, SkipReason, WalkResult, WalkStatus, WalkedFile,
+    assemble, effective_byte_budget, estimate_tokens, walk,
+};
 pub use error::{Result, WitError};
 pub use paths::AppPaths;
 pub use providers::{
