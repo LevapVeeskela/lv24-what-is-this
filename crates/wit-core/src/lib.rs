@@ -4,6 +4,7 @@
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+pub mod chat;
 pub mod config;
 pub mod context;
 pub mod error;
@@ -11,6 +12,7 @@ pub mod paths;
 pub mod providers;
 pub mod secrets;
 
+pub use chat::{ChatSession, SYSTEM_PROMPT, build_messages};
 pub use config::{
     ApiKeySource, Config, ContextConfig, LoadedConfig, MenuConfig, ProviderConfig, ProviderKind,
     UiConfig, UpdateConfig,
