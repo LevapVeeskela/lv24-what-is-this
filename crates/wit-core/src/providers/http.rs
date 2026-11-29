@@ -13,17 +13,56 @@ use crate::secrets::SecretString;
 /// Maximum number of response-body bytes inspected when mapping an error.
 pub(crate) const MAX_ERROR_BODY_BYTES: usize = 8192;
 
+/// Maximum number of response-body bytes buffered for a successful
+/// model-listing response.
+pub(crate) const MAX_MODELS_BODY_BYTES: usize = 1_048_576;
+
 /// Placeholder substituted for the API key in provider error text.
 const REDACTED: &str = "<redacted>";
 
 /// Build the shared HTTP client: `user_agent("what-is-this/<VERSION>")`,
 /// 10 s connect timeout, no total timeout.
-pub(crate) fn http_client() -> reqwest::Client {
+pub(crate) fn http_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .user_agent(format!("what-is-this/{VERSION}"))
         .connect_timeout(Duration::from_secs(10))
         .build()
-        .expect("reqwest client builds with static options")
+        .map_err(|error| WitError::Provider(format!("cannot build HTTP client: {error}")))
+}
+
+/// Read at most `limit` bytes of `response` without ever buffering more.
+///
+/// Loops over `response.chunk()`, appends until `limit` is reached and then
+/// stops polling, so a huge or slow body is never fully buffered. Transport
+/// failures become `WitError::Provider`; the message cannot contain the API
+/// key because request auth is never echoed in body-stream errors.
+pub(crate) async fn read_body_capped(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                let remaining = limit.saturating_sub(body.len());
+                if remaining == 0 {
+                    break;
+                }
+                let take = chunk.len().min(remaining);
+                body.extend_from_slice(&chunk[..take]);
+                if body.len() >= limit {
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(error) => {
+                return Err(WitError::Provider(format!(
+                    "failed to read response body: {error}"
+                )));
+            }
+        }
+    }
+    Ok(body)
 }
 
 /// Strip trailing `/` characters so `{base}/models` never doubles a slash.
@@ -77,19 +116,16 @@ fn extract_error_message(text: &str) -> Option<String> {
 
 /// Map a non-2xx response to `WitError::Provider("[HTTP {status}] {message}")`.
 ///
-/// Reads at most 8 KiB of `body`, keeps the provider message and redacts
-/// the resolved key. Never logs the body.
+/// The `body` slice is already capped by the caller (see
+/// [`read_body_capped`], invoked with [`MAX_ERROR_BODY_BYTES`]);
+/// this function only extracts `error.message` (or string `error`, or the
+/// trimmed raw text) and redacts the resolved key. Never logs the body.
 pub(crate) fn provider_http_error(
     status: reqwest::StatusCode,
     body: &[u8],
     key: Option<&SecretString>,
 ) -> WitError {
-    let capped = if body.len() > MAX_ERROR_BODY_BYTES {
-        &body[..MAX_ERROR_BODY_BYTES]
-    } else {
-        body
-    };
-    let text = String::from_utf8_lossy(capped);
+    let text = String::from_utf8_lossy(body);
     let message = extract_error_message(&text)
         .map(|message| message.trim().to_string())
         .filter(|message| !message.is_empty())

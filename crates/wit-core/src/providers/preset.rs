@@ -54,7 +54,7 @@ static PRESETS: &[ProviderPreset] = &[
     },
     ProviderPreset {
         id: "gemini",
-        label: "Gemini",
+        label: "Google Gemini",
         kind: ProviderKind::Gemini,
         base_url: "https://generativelanguage.googleapis.com/v1beta",
         local: false,
@@ -164,7 +164,7 @@ static PRESETS: &[ProviderPreset] = &[
     },
     ProviderPreset {
         id: "llama-cpp",
-        label: "llama.cpp",
+        label: "llama.cpp server",
         kind: ProviderKind::OpenAiCompat,
         base_url: "http://127.0.0.1:8080/v1",
         local: true,
@@ -174,7 +174,7 @@ static PRESETS: &[ProviderPreset] = &[
     },
     ProviderPreset {
         id: "custom",
-        label: "Custom",
+        label: "Custom OpenAI-compatible",
         kind: ProviderKind::OpenAiCompat,
         base_url: "",
         local: false,

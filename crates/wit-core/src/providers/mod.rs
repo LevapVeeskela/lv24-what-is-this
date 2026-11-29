@@ -88,7 +88,7 @@ impl ProviderClient {
     /// adapter does not exist yet (Anthropic/Gemini).
     pub fn build(cfg: &ProviderConfig, key: Option<SecretString>) -> Result<Self> {
         match cfg.kind {
-            ProviderKind::OpenAiCompat => Ok(Self::OpenAi(OpenAiProvider::new(cfg, key))),
+            ProviderKind::OpenAiCompat => Ok(Self::OpenAi(OpenAiProvider::new(cfg, key)?)),
             ProviderKind::Anthropic | ProviderKind::Gemini => {
                 Err(WitError::Provider("adapter not implemented".to_string()))
             }
