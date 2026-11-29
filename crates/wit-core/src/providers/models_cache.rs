@@ -22,6 +22,12 @@ pub const MODELS_CACHE_VERSION: u32 = 1;
 /// Time-to-live of a cached model list, in seconds (24 hours).
 pub const MODELS_TTL_SECS: u64 = 86_400;
 
+/// Maximum tolerated clock skew for cache timestamps, in seconds.
+///
+/// A `fetched_at_unix` further than this beyond `now_unix` is treated as
+/// stale (a forward clock jump must not freeze an entry "fresh" for years).
+pub const MAX_FUTURE_SKEW_SECS: u64 = 300;
+
 /// Persisted model-list cache: one entry per provider id.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelsCacheFile {
@@ -47,11 +53,12 @@ pub struct CachedModels {
 /// The cache file is loaded best-effort: a missing, unreadable or corrupt
 /// file behaves like an empty cache and never fails the command.
 ///
-/// A cached entry for `provider_id` is fresh when
-/// `now_unix - fetched_at_unix <= MODELS_TTL_SECS` (timestamps in the
-/// future count as fresh, tolerating clock skew) and `!force`. Fresh
-/// entries are returned with `from_cache = true` without touching the
-/// network.
+/// A cached entry for `provider_id` is fresh when it is no older than
+/// `MODELS_TTL_SECS` and no further in the future than
+/// `MAX_FUTURE_SKEW_SECS` (small clock-skew tolerance), and `!force`.
+/// Fresh entries are returned with `from_cache = true` without touching
+/// the network. Anything older — or further in the future — is stale and
+/// gets refetched and rewritten with `now_unix`.
 ///
 /// Otherwise the provider is queried. On success only this provider's entry
 /// is updated (`fetched_at_unix = now_unix`, ids sorted and deduplicated);
@@ -92,7 +99,7 @@ pub async fn list_models_cached(
                 },
             );
             if let Err(error) = store_cache(cache_path, &file) {
-                tracing::debug!(
+                tracing::warn!(
                     path = %cache_path.display(),
                     %error,
                     "model-list cache write failed; returning fresh models anyway"
@@ -110,12 +117,16 @@ pub async fn list_models_cached(
     }
 }
 
-/// A cached entry is fresh when its age is within the TTL.
+/// A cached entry is fresh when its age is within the TTL and it is not
+/// further in the future than the skew tolerance.
 ///
-/// `saturating_sub` maps timestamps in the future to age zero, so clock
-/// skew between the writer and the caller never marks an entry stale.
+/// `saturating_sub` alone would map any future timestamp to age zero, so a
+/// forward clock jump could freeze an entry "fresh" for years. The
+/// `saturating_add` bound caps that: anything beyond `MAX_FUTURE_SKEW_SECS`
+/// in the future is stale and gets refetched.
 fn is_fresh(fetched_at_unix: u64, now_unix: u64) -> bool {
-    now_unix.saturating_sub(fetched_at_unix) <= MODELS_TTL_SECS
+    fetched_at_unix <= now_unix.saturating_add(MAX_FUTURE_SKEW_SECS)
+        && now_unix.saturating_sub(fetched_at_unix) <= MODELS_TTL_SECS
 }
 
 /// Cached ids as [`ModelInfo`] values.
@@ -135,7 +146,18 @@ fn to_model_infos(entry: &CachedModels) -> Vec<ModelInfo> {
 fn load_cache(path: &Path) -> ModelsCacheFile {
     let raw = match std::fs::read(path) {
         Ok(raw) => raw,
-        Err(_) => return ModelsCacheFile::default(),
+        // A missing file is the normal cold-start case: stay silent.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return ModelsCacheFile::default();
+        }
+        Err(error) => {
+            tracing::debug!(
+                path = %path.display(),
+                %error,
+                "model-list cache is unreadable; treating it as empty"
+            );
+            return ModelsCacheFile::default();
+        }
     };
     match serde_json::from_slice(&raw) {
         Ok(file) => file,
@@ -503,15 +525,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn future_timestamp_counts_as_fresh() {
+    async fn future_timestamp_within_skew_counts_as_fresh() {
         use wiremock::MockServer;
 
         let server = MockServer::start().await;
         let dir = tempfile::TempDir::new().unwrap();
         let cache_path = dir.path().join("models-cache.json");
         let mut file = fresh_file(1_000_000, &["m1"]);
-        // Clock skew: the entry was written "in the future".
-        file.providers.get_mut("main").unwrap().fetched_at_unix = 1_000_000 + 3_600;
+        // Small clock skew: the entry was written slightly "in the future".
+        file.providers.get_mut("main").unwrap().fetched_at_unix = 1_000_000 + MAX_FUTURE_SKEW_SECS;
         write_cache(&cache_path, &file);
 
         let (models, from_cache) = list_models_cached(
@@ -527,6 +549,82 @@ mod tests {
         assert_eq!(
             models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
             ["m1"]
+        );
+        assert!(from_cache);
+    }
+
+    #[tokio::test]
+    async fn future_timestamp_beyond_skew_is_stale() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"data": [{"id": "live"}]})),
+            )
+            .mount(&server)
+            .await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache_path = dir.path().join("models-cache.json");
+        let mut file = fresh_file(1_000_000, &["m1"]);
+        // A forward clock jump: one second past the skew tolerance.
+        file.providers.get_mut("main").unwrap().fetched_at_unix =
+            1_000_000 + MAX_FUTURE_SKEW_SECS + 1;
+        write_cache(&cache_path, &file);
+
+        let (models, from_cache) = list_models_cached(
+            &cfg(&server.uri()),
+            "main",
+            None,
+            &cache_path,
+            1_000_000,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["live"]
+        );
+        assert!(!from_cache);
+        // The far-future stamp is rewritten with the caller's now.
+        let raw = std::fs::read_to_string(&cache_path).unwrap();
+        let persisted: ModelsCacheFile = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            persisted.providers.get("main").unwrap().fetched_at_unix,
+            1_000_000
+        );
+    }
+
+    #[tokio::test]
+    async fn exact_ttl_age_counts_as_fresh() {
+        use wiremock::MockServer;
+
+        let server = MockServer::start().await;
+        // No mock is mounted: any HTTP falls through to a 404, so success
+        // proves the network was untouched.
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache_path = dir.path().join("models-cache.json");
+        let mut file = fresh_file(1_000_000, &["edge"]);
+        file.providers.get_mut("main").unwrap().fetched_at_unix = 1_000_000 - MODELS_TTL_SECS;
+        write_cache(&cache_path, &file);
+
+        let (models, from_cache) = list_models_cached(
+            &cfg(&server.uri()),
+            "main",
+            None,
+            &cache_path,
+            1_000_000,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["edge"]
         );
         assert!(from_cache);
     }

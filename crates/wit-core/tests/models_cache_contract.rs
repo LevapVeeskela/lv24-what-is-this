@@ -17,6 +17,10 @@
 //!   OpenAI-compatible `{"data": [{"id": ...}]}` body).
 //! - Fresh means `now_unix - fetched_at_unix <= MODELS_TTL_SECS` (the exact
 //!   TTL boundary is still fresh); `force = true` always hits the network.
+//! - A `fetched_at_unix` up to `MAX_FUTURE_SKEW_SECS` (= 300) ahead of
+//!   `now_unix` is clock skew and still counts as fresh; anything further
+//!   in the future refetches (bounding the cache-freeze bug where a
+//!   far-future timestamp would pin a stale entry for `TTL + skew`).
 //! - All tests use explicit `now_unix`; no real network, no env mutation.
 //! - Public structs serialize with the field names from the brief
 //!   (`version`, `providers`, `fetched_at_unix`, `models`) and schema
@@ -28,8 +32,8 @@ use std::path::{Path, PathBuf};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 use wit_core::{
-    ApiKeySource, CachedModels, MODELS_TTL_SECS, ModelInfo, ModelsCacheFile, ProviderConfig,
-    ProviderKind, WitError, list_models_cached,
+    ApiKeySource, CachedModels, MAX_FUTURE_SKEW_SECS, MODELS_TTL_SECS, ModelInfo, ModelsCacheFile,
+    ProviderConfig, ProviderKind, WitError, list_models_cached,
 };
 
 /// Fixed instant used as `now_unix` by every test (2023-11-14T22:13:20Z).
@@ -89,15 +93,21 @@ fn read_cache(path: &Path) -> ModelsCacheFile {
     serde_json::from_str(&text).expect("cache file parses via public structs")
 }
 
-/// Seed a single-provider cache entry and return its path inside a temp dir
-/// that must be kept alive for the duration of the test.
-fn seed_cache(dir: &tempfile::TempDir, provider: &str, age_secs: u64, ids: &[&str]) -> PathBuf {
+/// Seed a single-provider cache entry stamped at the absolute
+/// `fetched_at_unix` and return its path inside a temp dir that must be
+/// kept alive for the duration of the test.
+fn seed_cache_at(
+    dir: &tempfile::TempDir,
+    provider: &str,
+    fetched_at_unix: u64,
+    ids: &[&str],
+) -> PathBuf {
     let path = dir.path().join("models.json");
     let mut providers = BTreeMap::new();
     providers.insert(
         provider.to_string(),
         CachedModels {
-            fetched_at_unix: NOW - age_secs,
+            fetched_at_unix,
             models: ids.iter().map(ToString::to_string).collect(),
         },
     );
@@ -111,6 +121,12 @@ fn seed_cache(dir: &tempfile::TempDir, provider: &str, age_secs: u64, ids: &[&st
     path
 }
 
+/// Seed a single-provider cache entry `age_secs` old and return its path
+/// inside a temp dir that must be kept alive for the duration of the test.
+fn seed_cache(dir: &tempfile::TempDir, provider: &str, age_secs: u64, ids: &[&str]) -> PathBuf {
+    seed_cache_at(dir, provider, NOW - age_secs, ids)
+}
+
 fn ids_of(models: &[ModelInfo]) -> Vec<&str> {
     models.iter().map(|m| m.id.as_str()).collect()
 }
@@ -118,6 +134,11 @@ fn ids_of(models: &[ModelInfo]) -> Vec<&str> {
 #[test]
 fn ttl_is_24_hours() {
     assert_eq!(MODELS_TTL_SECS, 86_400);
+}
+
+#[test]
+fn future_skew_bound_is_five_minutes() {
+    assert_eq!(MAX_FUTURE_SKEW_SECS, 300);
 }
 
 #[tokio::test]
@@ -135,7 +156,10 @@ async fn fresh_cache_avoids_http() {
     assert!(from_cache, "fresh entry must come from cache");
     assert_eq!(ids_of(&models), ["cached-a", "cached-b"]);
 
-    let received = server.received_requests().await.unwrap_or_default();
+    let received = server
+        .received_requests()
+        .await
+        .expect("request recording enabled");
     assert!(
         received.is_empty(),
         "fresh cache must avoid HTTP, got {} request(s)",
@@ -291,7 +315,10 @@ async fn force_true_bypasses_fresh_cache() {
     assert!(!from_cache, "force must hit the network");
     assert_eq!(ids_of(&models), ["live"]);
 
-    let received = server.received_requests().await.unwrap_or_default();
+    let received = server
+        .received_requests()
+        .await
+        .expect("request recording enabled");
     assert_eq!(received.len(), 1, "force must issue exactly one request");
 }
 
@@ -309,11 +336,104 @@ async fn exact_ttl_boundary_is_still_fresh() {
     assert!(from_cache, "age == TTL must still count as fresh");
     assert_eq!(ids_of(&models), ["edge"]);
 
-    let received = server.received_requests().await.unwrap_or_default();
+    let received = server
+        .received_requests()
+        .await
+        .expect("request recording enabled");
     assert!(
         received.is_empty(),
         "boundary-fresh cache must avoid HTTP, got {} request(s)",
         received.len()
+    );
+}
+
+#[tokio::test]
+async fn future_timestamp_counts_as_fresh() {
+    let server = MockServer::start().await;
+    // No mock is mounted: any HTTP request would 404 and either error or
+    // fall back to the stale entry with the same asserted ids, so the
+    // received-request count below is what makes this test discriminating.
+    let dir = tempfile::tempdir().expect("temp dir works");
+    let path = seed_cache_at(&dir, PROVIDER_ID, NOW + 100, &["skewed"]);
+
+    let (models, from_cache) =
+        list_models_cached(&mock_cfg(&server), PROVIDER_ID, None, &path, NOW, false)
+            .await
+            .expect("skewed-future cache hits");
+    assert!(from_cache, "small future skew must count as fresh");
+    assert_eq!(ids_of(&models), ["skewed"]);
+
+    let received = server
+        .received_requests()
+        .await
+        .expect("request recording enabled");
+    assert!(
+        received.is_empty(),
+        "skewed-future cache must avoid HTTP, got {} request(s)",
+        received.len()
+    );
+}
+
+#[tokio::test]
+async fn future_timestamp_within_skew_is_fresh() {
+    let server = MockServer::start().await;
+    // No mock mounted: the zero-request assertion is the discriminating
+    // check (a stale fallback would return the same ids).
+    let dir = tempfile::tempdir().expect("temp dir works");
+    let path = seed_cache_at(&dir, PROVIDER_ID, NOW + MAX_FUTURE_SKEW_SECS, &["skewed"]);
+
+    let (models, from_cache) =
+        list_models_cached(&mock_cfg(&server), PROVIDER_ID, None, &path, NOW, false)
+            .await
+            .expect("skew-boundary cache hits");
+    assert!(from_cache, "future skew at the bound must count as fresh");
+    assert_eq!(ids_of(&models), ["skewed"]);
+
+    let received = server
+        .received_requests()
+        .await
+        .expect("request recording enabled");
+    assert!(
+        received.is_empty(),
+        "skew-boundary cache must avoid HTTP, got {} request(s)",
+        received.len()
+    );
+}
+
+#[tokio::test]
+async fn future_timestamp_beyond_skew_refetches() {
+    let server = MockServer::start().await;
+    mock_models_ok(&server, &["live"]).await;
+    let dir = tempfile::tempdir().expect("temp dir works");
+    let path = seed_cache_at(
+        &dir,
+        PROVIDER_ID,
+        NOW + MAX_FUTURE_SKEW_SECS + 1,
+        &["frozen"],
+    );
+
+    let (models, from_cache) =
+        list_models_cached(&mock_cfg(&server), PROVIDER_ID, None, &path, NOW, false)
+            .await
+            .expect("beyond-skew cache refetches");
+    assert!(!from_cache, "future skew past the bound must refetch");
+    assert_eq!(ids_of(&models), ["live"]);
+
+    let received = server
+        .received_requests()
+        .await
+        .expect("request recording enabled");
+    assert_eq!(
+        received.len(),
+        1,
+        "beyond-skew refetch must hit the network"
+    );
+
+    let stored = read_cache(&path);
+    assert_eq!(stored.providers[PROVIDER_ID].fetched_at_unix, NOW);
+    assert_eq!(
+        stored.providers[PROVIDER_ID].models,
+        vec!["live".to_string()]
     );
 }
 
