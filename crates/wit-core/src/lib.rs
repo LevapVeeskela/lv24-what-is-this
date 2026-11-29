@@ -7,6 +7,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub mod config;
 pub mod error;
 pub mod paths;
+pub mod secrets;
 
 pub use config::{
     ApiKeySource, Config, ContextConfig, LoadedConfig, MenuConfig, ProviderConfig, ProviderKind,
@@ -14,3 +15,4 @@ pub use config::{
 };
 pub use error::{Result, WitError};
 pub use paths::AppPaths;
+pub use secrets::{KeyringStore, MemoryStore, SecretStore, SecretString, resolve_api_key};
