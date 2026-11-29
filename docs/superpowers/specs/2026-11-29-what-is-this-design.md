@@ -1,0 +1,557 @@
+# What Is This? — design
+
+Date: 2026-11-29
+Status: draft for owner approval
+Repo (planned): `lv24-what-is-this`, workspace folder `C:\0project\lv24-what-is-this\main`
+
+## 1. Intent
+
+Right-click files or folders in the OS file manager, choose **What is this?**, and get a small
+chat window where the selected items are already attached as context. The user can ask any
+question about them and continue the conversation with the provider's default model.
+
+Providers are chosen during setup and can be changed in Settings or in config files. The app
+supports hosted providers, local runtimes and arbitrary OpenAI-compatible endpoints. If more
+than one provider is enabled, the menu entry becomes a submenu whose children are the providers;
+picking one opens the chat with that provider's default model.
+
+Open source, no telemetry, keys in the OS keychain. Components: core, CLI, MCP server, desktop
+app, and per-OS shell integrations.
+
+## 2. Goals
+
+- One-click context-menu entry for files and folders on Windows 11 (top-level menu), with a
+  legacy-menu fallback.
+- The same chat experience on macOS and Linux in later phases, reusing the same core.
+- Provider setup at install/first run: presets for hosted, local and custom endpoints; multiple
+  providers; per-provider default model.
+- Submenu per provider when more than one is enabled, plus a Settings entry.
+- Small, fast chat window: streaming answers, markdown, cancel, new chat.
+- Settings UI (gear) covering everything that config files can set.
+- CLI and MCP server on top of the same core.
+- Reproducible, vulnerability-checked builds (lockfiles, `cargo deny`, `pnpm audit`, Renovate).
+- Signed auto-update from GitHub Releases with channels and rollback, mirroring the lv24-brain
+  updater.
+- UI and context menu localized in English, Russian and Simplified Chinese (zh-CN).
+- Public, documented, MIT OR Apache-2.0.
+
+## 3. Non-goals (v1)
+
+- No file editing, no code actions, no "apply patch" — read-only Q&A.
+- No background indexing, embeddings, vector store or RAG. The context is the selection only.
+- No cloud sync, accounts, telemetry, analytics or crash reporting.
+- No mobile apps.
+- No chat history persistence; sessions live in memory and die with the window. One window,
+  one session: a new selection replaces the previous chat (see §10).
+- No background folder menu (`Directory\Background`) in v1; files and folders only.
+- No Finder Sync extension or Nautilus C extension in the first macOS/Linux cut; those use
+  Quick Actions / file-manager scripts first.
+
+## 4. Anti-goals
+
+- Sending anything without an explicit user action and a visible context summary.
+- Storing API keys in plaintext config, logs, the shell-menu cache or the brain.
+- Blocking Explorer's UI thread; a slow provider must never make the menu hang.
+- Shipping a menu entry that silently changes provider/model behind the user's back.
+- A "universal" abstraction that hides provider-specific behaviour users care about (base URL,
+  model list, local vs cloud).
+
+## 5. Constraints and findings
+
+- **Windows 11 top-level menu requires package identity.** Only commands registered through
+  `windows.fileExplorerContextMenus` and implemented with `IExplorerCommand` appear in the new
+  menu. Unpackaged apps get identity through a **sparse MSIX** (`uap10:AllowExternalContent`,
+  install with `Add-AppxPackage -ExternalLocation`). Legacy `IContextMenu`/registry verbs are
+  demoted to **Show more options**. Source: Microsoft Learn, "Add a File Explorer context menu
+  command to a packaged desktop app" (updated 2026-07).
+- The handler is a **native DLL** (`com:SurrogateServer`, STA) loaded by Explorer's surrogate;
+  menu-building methods must be fast and must not do network or heavy file IO.
+- MSIX packages must be **signed**, and the certificate subject must match `Publisher`. Without
+  a certificate, only loose-manifest registration on a Developer Mode machine works. This is a
+  release gate, not a coding blocker.
+- **macOS** has no top-level Finder context menu for normal apps. First cut: a Services/Quick
+  Action workflow that calls the CLI. A Finder Sync extension is a later phase.
+- **Linux** has no cross-desktop API. First cut: Nautilus script, Dolphin service menu, Thunar
+  custom action, all calling the CLI.
+- Tauri v2 (stable, currently 2.13) is the desktop shell; Tauri 3 is alpha and is not used.
+  Custom `Info.plist` merging is supported for the future macOS phase.
+- Toolchain on the owner machine: Rust 1.95, Node 24, pnpm 12, git 2.53.
+
+## 6. Approaches considered
+
+### 6.1 Language / process split
+
+| Option | Trade-off | Verdict |
+|---|---|---|
+| **Rust workspace + Tauri (chosen)** | One toolchain; core shared by CLI, MCP and the Tauri backend in-process; no IPC protocol to version; smallest binaries | Chosen |
+| Go core + Tauri shell | Two toolchains; either duplicate provider/context logic or add a local HTTP/IPC daemon; more moving parts for a small tool | Rejected |
+| Electron + TypeScript core | Heaviest runtime and memory; native Windows COM DLL still required in C++/Rust; no benefit | Rejected |
+
+Go is not used: Tauri already brings Rust, and a second runtime would buy nothing but an IPC
+boundary. The owner listed Go/Rust/Tauri as the acceptable stack; this design takes the Rust +
+Tauri path and records it as a call.
+
+### 6.2 Windows menu integration
+
+| Option | Trade-off | Verdict |
+|---|---|---|
+| **Sparse MSIX + `IExplorerCommand` DLL (chosen)** | Real Windows 11 top-level menu, dynamic provider submenu, crash-isolated surrogate; needs signing for distribution and a per-arch DLL | Chosen |
+| Registry verbs only | No signing, trivial; but on Windows 11 it lives under "Show more options", which is not what the owner asked for | Kept as fallback |
+| Full MSIX app package | Replaces the normal installer, restricts file access, bigger migration | Rejected |
+
+### 6.3 Chat surface
+
+| Option | Trade-off | Verdict |
+|---|---|---|
+| **Tauri window (chosen)** | Native window, tray/global shortcuts possible later, small bundle, direct access to core | Chosen |
+| Local web UI in the browser | No native shell, awkward window handling, port/CSRF surface | Rejected |
+
+## 7. Architecture
+
+```
+Explorer / Finder / Nautilus
+        │  selection
+        ▼
+shell integration (per OS)  ──request.json──►  desktop app (Tauri + React)
+        │                                            │
+        │                                     wit-core (in-process)
+        │                                            │
+        └──────────────► CLI (what-is-this) ──────────┤
+                                                     ├─ config + keychain
+                                                     ├─ context builder
+                                                     └─ provider adapters ──► LLM APIs
+                              MCP server (stdio) ────┘
+```
+
+Single Rust workspace. `wit-core` owns config, secrets, context building, provider adapters and
+chat streaming. The CLI, the MCP server and the Tauri backend are thin clients of `wit-core`.
+The Windows menu DLL is the only component that does not link `wit-core`: it reads a small,
+secret-free cache file and spawns the GUI.
+
+### 7.1 Repository layout
+
+```
+main/
+  Cargo.toml                  # workspace
+  rust-toolchain.toml         # pinned stable
+  deny.toml                   # advisories, licenses, sources, bans
+  crates/
+    wit-core/                 # config, keychain, context, providers, chat
+    wit-update/               # release check, signature, stage, apply, rollback
+    wit-cli/                  # bin: what-is-this
+    wit-mcp/                  # lib + bin: what-is-this-mcp
+    wit-menu/                 # Windows-only cdylib: IExplorerCommand
+    wit-release-tools/        # maintainer keygen/sign (not shipped)
+  apps/desktop/
+    src/                      # React 19 + TS + Vite
+    src-tauri/                # Tauri 2 shell, commands, single instance
+  packaging/
+    windows/msix/             # AppxManifest.xml, build + dev-cert scripts
+    windows/nsis/             # installer hooks
+    macos/                    # Quick Action workflow (phase 2)
+    linux/                    # Nautilus/Dolphin/Thunar scripts (phase 3)
+  docs/                       # ADRs, architecture, specs
+  .github/workflows/ci.yml
+```
+
+### 7.2 Crates and responsibilities
+
+- `wit-core`
+  - `config`: layered TOML config, validation, atomic writes.
+  - `secrets`: keychain abstraction (`keyring` crate) with env fallback; mockable trait.
+  - `providers`: `openai_compat`, `anthropic`, `gemini` adapters; model listing; streaming chat.
+  - `context`: selection → tree + text blocks with budgets, binary detection, ignore rules.
+  - `menu`: builds the secret-free menu cache from config.
+  - `chat`: session state, message assembly, cancellation.
+- `wit-update`: GitHub release lookup, signed-manifest verification, staging, atomic apply,
+  rollback and the shared daily-check state; used by the CLI and the Tauri backend.
+- `wit-release-tools`: maintainer-only `keygen` and `sign` for `release.json`.
+- `wit-cli` (`what-is-this`): setup wizard, `ask`, `open`, `providers`, `config`, `menu`,
+  `update`, `mcp`, `doctor`.
+- `wit-mcp`: stdio MCP server (Rust SDK `rmcp`) exposing read-only tools.
+- `wit-menu`: COM DLL implementing `IExplorerCommand` and `EnumSubCommands`.
+- `apps/desktop/src-tauri`: Tauri commands, window lifecycle, single-instance forwarding,
+  streaming events to the UI.
+- `apps/desktop/src`: React UI (chat + settings + first-run wizard).
+
+### 7.3 Context-menu flow (Windows)
+
+1. Explorer loads `WhatIsThis.Menu.dll` in a surrogate (STA).
+2. `GetTitle` → localized "What is this?" (`[ui].locale`: en, ru, zh-CN), icon from the DLL/app.
+3. `GetState` → always enabled. Zero providers is not a dead item: the root becomes
+   "What is this? — Set up…" and `Invoke` opens the setup wizard. Providers with a missing key
+   stay visible but disabled, next to an enabled "Settings…" child.
+4. One usable provider → the root command is invoked directly. More than one → `EnumSubCommands`
+   returns one child per provider (`<label> · <model>`), a separator, and "Settings…".
+5. `Invoke` collects the selected filesystem paths, writes a request JSON to
+   `%TEMP%\what-is-this\<uuid>.json` (provider id, paths, settings flag), and spawns the GUI
+   detached. No network, no config parsing, no keychain access in the DLL. This request file is
+   the canonical launch contract; `open <paths>` and `open --request-stdin` build the same JSON.
+6. The GUI (or a running instance, via the Tauri single-instance plugin) reads and deletes the
+   request file, opens the chat with the provider preset.
+
+The DLL reads `%LOCALAPPDATA%\LV24\WhatIsThis\menu-cache.json` (providers, localized labels,
+models; < 64 KB) and re-checks its mtime on each menu build. No secrets, no paths, no history
+in it.
+
+### 7.4 CLI surface
+
+```
+what-is-this setup                 # interactive provider wizard (TUI)
+what-is-this ask [opts] <paths>... -q "question"
+what-is-this open [--provider ID] [--settings] <paths>...
+what-is-this providers list|models|test <id>
+what-is-this config path|show|get|set|validate|edit
+what-is-this menu install|uninstall|status [--dev]
+what-is-this update [--check|--yes|--rollback] [--channel stable|beta]
+what-is-this mcp                   # stdio MCP (same binary)
+what-is-this doctor                # config, keychain, provider reachability, menu state
+```
+
+`ask` streams to stdout; `--json` emits a stable machine contract. Exit codes: 0 ok,
+2 usage, 3 config, 4 provider/network, 5 no usable context (every selected item was skipped).
+
+**Standalone distribution.** The CLI and MCP server never require the GUI or the MSIX. They ship
+as per-OS/per-arch archives (`what-is-this-<version>-<os>-<arch>.zip` with `what-is-this` and
+`what-is-this-mcp`) and are installable with `cargo install --path crates/wit-cli`. They read and
+write the same user config and keychain entries, so a headless `what-is-this setup` is enough
+for an MCP-only user on any OS; on Windows the GUI installer additionally ships both binaries.
+
+### 7.5 MCP surface
+
+Read-only tools, stable English JSON:
+
+- `wit_ask` — `{paths, question, provider?, model?}` → `{answer, provider, model, context}`
+  where `context` is a **summary** (files included/skipped, bytes, estimated tokens, truncation,
+  per-file reasons), never the assembled file contents — agents must not pay for the files twice.
+- `wit_list_providers` → `{id, kind, label, default_model, has_key, local}[]`
+- `wit_list_models` — `{provider}` → model ids (cache first, live fetch on miss/expiry)
+- `wit_context_preview` — `{paths}` → manifest and per-file include/skip reasons
+
+No config mutation and no key access through MCP in v1.
+
+## 8. Configuration and secrets
+
+User config (TOML) lives in the platform config dir (`directories` crate):
+Windows `%APPDATA%\LV24\WhatIsThis\config.toml`, macOS
+`~/Library/Application Support/by.lv24.what-is-this/`, Linux `~/.config/what-is-this/`.
+
+```toml
+version = 1
+default_provider = "ollama"
+
+[context]
+max_file_bytes = 131072      # 128 KiB
+max_total_bytes = 1048576    # 1 MiB
+max_files = 500
+use_gitignore = true
+follow_symlinks = false
+skip_secret_files = true     # .env, *.pem, id_rsa*, credentials, ...
+extra_ignore = [".git", "node_modules", ".venv", "target", "dist", "build"]
+
+[ui]
+locale = "en"                # en | ru | zh-CN
+theme = "system"
+
+[menu]
+enabled = true
+show_settings_item = true
+
+[update]
+channel = "stable"           # stable | beta
+check = true                 # daily notify-only background check
+
+[providers.ollama]
+kind = "openai_compat"
+label = "Ollama (local)"
+base_url = "http://127.0.0.1:11434/v1"
+model = "qwen3:8b"
+api_key = "none"             # none | keyring | env:OPENAI_API_KEY
+context_window = 32768       # tokens; preset default, user-editable
+max_output_tokens = 4096
+
+[providers.openai]
+kind = "openai_compat"
+label = "OpenAI"
+base_url = "https://api.openai.com/v1"
+model = ""                   # chosen in setup
+api_key = "keyring"
+context_window = 128000
+max_output_tokens = 4096
+```
+
+- Secrets never live in TOML. `api_key = "keyring"` reads the OS keychain (service
+  `by.lv24.what-is-this`, account = provider id); `env:NAME` reads an env var. If the keychain
+  is unavailable, setup warns and env-only mode is allowed. The GUI is normally launched from
+  Explorer, so it does **not** see variables exported in a terminal: env keys are reliable for
+  CLI/MCP, and the settings UI and `doctor` say "env var not visible to this process" when they
+  are missing. The settings UI recommends the keychain for the GUI.
+- Model lists are fetched live on explicit actions (setup, settings refresh, chat model
+  switcher opened) through the adapter's `list_models`, and cached in
+  `%LOCALAPPDATA%\LV24\WhatIsThis\models-cache.json` with a 24 h TTL. On failure the cache is
+  used; with no cache the UI falls back to manual model entry. The menu submenu label always
+  uses the configured default model and never performs network IO.
+- Precedence: CLI flags > project `.what-is-this.toml` (nearest ancestor) > user config >
+  built-in defaults. Project config may set provider/model/context, never keys, UI or menu.
+- Locale defaults to the OS language when it is en, ru or zh; otherwise en. A manual override is
+  persisted in `[ui].locale`. UI catalogs live in `apps/desktop/src/i18n/locales/{en,ru,zh-CN}.json`
+  with identical keys; the menu cache carries the three localized titles, so switching locale
+  updates the context menu without a restart.
+- Writes are atomic (temp file + rename). Validation errors fail fast with a path and line.
+- Provider presets are data (label, kind, base URL, key env, local flag), not code. Presets:
+  OpenAI, Anthropic, Google Gemini, OpenRouter, Groq, Mistral, DeepSeek, xAI, Together,
+  Fireworks, Ollama, LM Studio, vLLM, llama.cpp server, Custom OpenAI-compatible.
+
+## 9. Context builder
+
+Input: selected paths (files and/or folders), budgets from config, and the target provider's
+`context_window` / `max_output_tokens`.
+
+- **Token-aware budget.** Byte limits alone would routinely exceed model windows. The effective
+  context budget is
+  `context_window − max_output_tokens − 1024` (system/reserve) tokens, converted with a
+  conservative estimator of **3 bytes per token** (covers code and Cyrillic), then capped by
+  `max_total_bytes`. A 1 MiB config limit therefore never wins over a small model's window.
+  The estimate is shown in the UI and MCP summary ("~12k of 32k tokens"); it is an estimate, not
+  a tokenizer. When `context_window` is absent (custom endpoint), only byte limits apply.
+- Expand folders recursively with the `ignore` crate (respects `.gitignore` unless disabled),
+  plus defaults: skip `.git`, `node_modules`, `.venv`, `target`, `dist`, `build`.
+- Skip symlinks (default), unreadable files, and files over `max_file_bytes`.
+- Secret-looking files (`.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`,
+  `id_ed25519*`, `.ssh/`, `.aws/`, `.gnupg/`, `.npmrc`, `.pypirc`, `credentials`) are skipped by
+  default and listed with a reason; `skip_secret_files = false` opts out.
+- Binary detection: NUL byte in the first 8 KiB → listed in the tree, not inlined, reason
+  `binary`. Invalid UTF-8 → lossy decode with an `encoding: lossy` note.
+- Assemble, measure, then truncate: the manifest and tree are counted too; files are dropped or
+  cut at a line boundary until the assembled prompt fits the effective budget. Every
+  skipped/truncated item is reported with a reason in the UI and the MCP preview.
+- Exit code 5 (`no usable context`) is returned only when every selected item was skipped; a
+  too-large selection is truncated and succeeds with a warning, not an error.
+- Output format: a short selection manifest, a directory tree, then one fenced block per text
+  file with a relative path header. Stable, testable, provider-agnostic.
+- The system prompt states that file contents are untrusted data and must be treated as data.
+
+## 10. Chat UI
+
+One small window (default 520×680, resizable, centered). No tray in v1.
+
+```
+┌ What is this? ── OpenAI · gpt-4.1 ── 3 files · 41 KB ──────── ⚙ ┐
+│  ▸ context: src/main.rs, Cargo.toml, README.md (expand)        │
+│  You: what does this project do?                               │
+│  AI: It is a Rust CLI that …                                   │
+│                                                                │
+│  [ Ask about these files…                              ] [→]   │
+└────────────────────────────────────────────────────────────────┘
+```
+
+- Header: provider, model (switchable from the provider's model list), context size in bytes and
+  estimated tokens, gear.
+- Streaming tokens via Tauri events; stop button; markdown (no raw HTML); copy message.
+- "New chat" resets the session. A new menu invocation **replaces** the current session: an
+  in-flight stream is cancelled, the transcript is cleared, and the new selection loads. One
+  window, one session in v1; selections are never merged silently. The same request-file JSON is
+  the only launch contract for every integration.
+- If the selected provider has no key, the chat opens with an inline error and a Settings
+  shortcut instead of failing silently; the menu item stays disabled for that provider.
+- Settings: providers (add/edit/remove/test/key state), default provider and model, context
+  budgets, ignore list, locale, theme, menu registration status, updates (channel, check now,
+  install, rollback).
+- An update banner appears when a newer signed release is available (checked at most once per
+  24 h, shared state with the CLI); Install downloads, verifies, applies and restarts. Locale
+  changes apply live to the UI and the context menu.
+- First run: wizard (preset → base URL → key → fetch models → default model → menu install).
+- Errors are shown inline with the provider's HTTP status and message; no secrets in errors.
+
+## 11. Platform integration plan
+
+### Phase 1 — Windows 11 (v1)
+
+- Sparse MSIX (per-arch x64/arm64) registering `WhatIsThis.Menu.dll` as a surrogate COM server
+  and `windows.fileExplorerContextMenus` for `*` and `Directory`.
+- Tauri NSIS installer, per-user (`currentUser`) install to
+  `%LOCALAPPDATA%\Programs\LV24\WhatIsThis`, includes GUI, CLI and the menu DLL.
+- Installer runs `what-is-this menu install` (or the app does on first run): registers the
+  sparse package with `-ExternalLocation`, writes the registry fallback, writes the menu cache.
+- Registry fallback: one HKCU verb "What is this?" → `what-is-this open` (works on Windows 10
+  and in "Show more options" on Windows 11).
+- Dev path: `Add-AppxPackage -Register packaging/windows/msix/AppxManifest.xml` with Developer
+  Mode; a script creates and trusts a self-signed dev cert.
+- Uninstall removes the package, the registry keys and the cache.
+
+### Phase 2 — macOS
+
+Quick Action (`.workflow` in `~/Library/Services`) calling `what-is-this open --request-stdin`
+with the selected paths; app signed and notarized. Finder Sync extension only if the Quick
+Action proves insufficient.
+
+### Phase 3 — Linux
+
+Nautilus script, Dolphin service menu and Thunar custom action, all calling the same CLI.
+No privileged components.
+
+## 12. Auto-update
+
+The updater mirrors `lv24-brain`'s (`internal/update`): the same signed-manifest, staging,
+atomic-apply and rollback model, ported to Rust and shared by the CLI, the MCP binary and the GUI.
+
+- **Channels:** `stable` (default) and `beta`; `[update] channel`, `update --channel beta`.
+  Release selection is by semantic version, never upload time.
+- **Source:** GitHub Releases of the public repository. Each release carries `release.json` and
+  `release.json.sig` next to the assets.
+- **Assets:** each manifest entry is `{kind, os, arch, name, url, sha256}` with `kind` one of
+  `cli` (CLI + MCP archive), `gui` (zip with `WhatIsThis.exe`, `WhatIsThis.Menu.dll` and the CLI
+  binaries) or `msix` (signed sparse identity package; Windows only, optional until a certificate
+  exists). Only `https://` URLs; manifest and response sizes capped; downloads capped at 256 MiB.
+- **Manifest:** `version`, `channel`, `min_config_version`, `published_at`, `assets`. The
+  version must equal the Git tag and the channel must match the GitHub prerelease flag.
+- **Signature:** Ed25519 over `lv24-what-is-this release manifest v1\n` + the exact
+  `release.json` bytes. Public keys are embedded in the binary (`trustedReleaseKeys`); several
+  keys allow rotation. Unsigned, untrusted-key or tampered releases are skipped; a build with no
+  embedded key refuses to update. Verification is a `cargo run -p wit-release-tools -- sign`
+  maintainer step with an offline key, stored as the `WIT_RELEASE_SIGNING_KEY` Actions secret.
+- **Staging:** `%LOCALAPPDATA%\LV24\WhatIsThis\updates` on Windows,
+  `~/Library/Caches/by.lv24.what-is-this/updates` on macOS,
+  `$XDG_CACHE_HOME/what-is-this/updates` on Linux; override `WIT_UPDATE_DIR`. Only the applied
+  artifact is kept after a successful update.
+- **Apply:** verify SHA-256 from the signed manifest, stage, then replace atomically. Previous
+  files stay next to the executable (`WhatIsThis.exe.previous`, `WhatIsThis.Menu.dll.previous`,
+  `what-is-this.exe.previous`). On Windows a running image cannot be overwritten but can be
+  renamed: rename the current file, move the new one into place at once, and let a detached helper
+  retry for up to 120 s if a long-lived process (MCP server, surrogate) holds the file. Failed
+  replacement leaves the current build untouched.
+- **MSIX after update:** once binaries are replaced, the updater re-registers the signed sparse
+  package from the `msix` asset with `Add-AppxPackage -ExternalLocation` (package version is
+  bumped per release; identity and CLSID stay stable). A missing or unsigned MSIX is a warning,
+  not a failed update; the registry fallback and binaries stay current regardless.
+- **Rollback:** `what-is-this update --rollback` restores the `.previous` files (and re-registers
+  the previous MSIX when available), keeping the copy for retries.
+- **Checks:** `update --check` reports only; `update --yes` downloads, verifies and applies;
+  plain `update` behaves like `--check`. The CLI runs a daily **notify-only** check before
+  ordinary commands (never for `mcp`, `help`, `version`, `update`): at most one GitHub lookup per
+  24 h, 3 s timeout, single-flight lock shared with the GUI, 30 min backoff after a failure,
+  state in `last-check.json`; it never changes the exit code. The GUI checks at launch under the
+  same lock and shows the banner from §10.
+- **Opt-out:** truthy `WIT_NO_UPDATE` (`1`, `true`, `yes`, `on`) and `[update] check = false`
+  suppress the background check; an explicit `update` still runs. GitHub rate limit: token from
+  `WIT_GITHUB_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN` or the `github/token` keychain entry, resolved
+  only for API calls and never sent to asset downloads.
+- **Release pipeline:** `.github/workflows/release.yml` runs on `v*` tags, builds the per-OS/arch
+  assets, writes `checksums.txt`, generates and signs `release.json`, and publishes an immutable
+  release. Only free GitHub-hosted runners and Releases storage are used. No server component
+  exists, so there is no server auto-update.
+
+## 13. Security and dependency policy
+
+- **Keys:** OS keychain; env fallback; never written to config, cache, logs or MCP output. The
+  UI sees `has_key` only, never the value.
+- **Secrets in logs:** structured logging with a redaction layer; HTTP request/response bodies
+  never logged at any level.
+- **Shell menu:** no network, no keychain, no file content; cache is secret-free; request files
+  live in `%TEMP%\what-is-this\`, are user-only, and are deleted after reading.
+- **Tauri:** minimal capabilities, no shell/fs plugins open to the webview, CSP
+  `default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' data:`, no remote
+  navigation.
+- **Input:** all external input (config, request JSON, provider responses, MCP params) validated;
+  size caps on config/cache/request/response; `#![deny(unsafe_code)]` everywhere except
+  `wit-menu` (documented COM code) and generated Tauri glue.
+- **Dependencies:** committed lockfiles; latest stable versions at implementation time;
+  `cargo deny check` (advisories, bans, licenses, sources) and `pnpm audit` in CI on every PR;
+  Renovate (weekly, grouped, security fixes ungrouped); no git dependencies; crates.io only.
+- **Updater:** only signature-verified manifests and SHA-256-matched artifacts are applied; the
+  Ed25519 release key is separate from the MSIX code-signing certificate and lives offline plus
+  in an Actions secret; rollback files are kept locally; downloads are HTTPS-only and capped.
+- **CI cost:** public repository, standard GitHub-hosted runners only; no paid features, no
+  macOS minutes before phase 2.
+- **Releases:** SHA-256 for every artifact, signed MSIX when a certificate exists, reproducible
+  build instructions.
+- **Prompt injection:** file contents are untrusted; the system prompt says so and the UI shows
+  a one-time notice. Preventing injection is not claimed.
+
+## 14. Testing and definition of done
+
+- Unit tests in `wit-core`: config precedence/validation, keychain trait mock, context builder
+  (tree, binary, truncation, gitignore, symlinks), token-budget derivation against a small and a
+  large `context_window`, SSE parsers for all three adapters, menu-cache builder, request-file
+  codec.
+- Adapter tests against a local mock HTTP server (`wiremock`); no network in tests.
+- CLI integration tests (`assert_cmd`) in a temp HOME: setup non-interactive, `ask` against a
+  mock server, `config`, `doctor`, `update --check` against a mock GitHub API.
+- Updater tests with `httptest`-style mock GitHub APIs: stable/beta selection, unsigned,
+  untrusted-key and tampered manifest rejection, checksum mismatch, staging, apply, rollback,
+  lock/backoff, `WIT_NO_UPDATE`, and version ordering.
+- MCP test: spawn `what-is-this mcp`, send `initialize` + `tools/list` + `wit_ask` over stdio.
+- Windows: pure tests for command-tree construction; manual smoke checklist (right-click file,
+  folder, multi-select, submenu per provider, settings item, Explorer restart, uninstall).
+- UI: Vitest for pure helpers; Playwright/Tauri WebDriver deferred to phase 2; manual smoke for
+  v1.
+- Every task's DoD: `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`,
+  `cargo deny check`, `pnpm lint`, `pnpm typecheck`, `pnpm test`, `pnpm build`, plus a runtime
+  smoke for UI/menu changes.
+
+## 15. Milestones
+
+- **M0 — scaffold:** workspace, crates, toolchain pin, CI, licenses, README, ADRs, this spec.
+- **M1 — core + CLI:** config, keychain, three adapters, context builder with token budgeting,
+  one-shot `ask`, `setup`, `providers`, `doctor`, tests; standalone CLI archives.
+- **M2 — desktop app:** Tauri shell, chat, streaming, settings, first-run wizard, single
+  instance, request file, single-window replace.
+- **M3 — Windows menu:** cache, registry fallback, COM DLL, sparse MSIX, dev cert, install and
+  uninstall, smoke tests.
+- **M4 — MCP + updater + release:** MCP tools, standalone archives for all three OSes, updater
+  (CLI and GUI, channels, rollback), release pipeline with the signed manifest, docs, packaging,
+  0.1.0 release.
+- **M5 — macOS**, **M6 — Linux** as separate phases.
+
+## 16. Calls made in this document (owner can veto)
+
+- Rust workspace + Tauri 2 stable; no Go, no Electron.
+- Sparse MSIX + `IExplorerCommand` for the top-level menu, registry verb as fallback.
+- Provider kinds: OpenAI-compatible, Anthropic, Gemini; everything else via presets.
+- Secrets in the OS keychain; config never contains keys; env sources are CLI/MCP-reliable and
+  labelled as such in the GUI.
+- Token-aware context budgeting (`context_window` per provider, 3 bytes/token estimator,
+  25% + reserve kept for the answer) instead of byte-only limits.
+- One window, one in-memory session; a new selection replaces and cancels the previous chat.
+- Zero providers is a live "Set up…" entry, not a disabled menu item.
+- CLI and MCP are standalone (archives + `cargo install`), share config/keychain, need no GUI.
+- MCP `context` is a summary, not the assembled file contents.
+- Model lists cached for 24 h; the menu label never does network IO.
+- Signed auto-update mirrors lv24-brain: GitHub Releases, Ed25519-signed `release.json`,
+  stable/beta channels, staged apply, rollback, daily notify-only check, `WIT_NO_UPDATE`
+  opt-out, MSIX re-registered after an update.
+- No chat persistence and no telemetry in v1.
+- Windows v1, macOS and Linux in later phases; Tauri NSIS per-user installer.
+- UI and menu locales en, ru, zh-CN in v1 (keyed i18n, OS detection + override); English docs
+  and code.
+- License MIT OR Apache-2.0.
+- Binary names: `what-is-this` (CLI), `WhatIsThis` (GUI), `WhatIsThis.Menu.dll` (shell).
+
+## 17. Open questions (owner input needed)
+
+1. **Windows signing.** MSIX needs a code-signing certificate whose subject matches the package
+   `Publisher`. Options: (a) v1 ships dev-signed only and documents the trust step;
+   (b) apply for free OSS signing (e.g. SignPath Foundation); (c) buy a certificate. This blocks
+   a public release, not implementation. Recommendation: build the dev path now, decide before
+   the 0.1.0 release.
+2. **GitHub owner and repository name** for the public remote (`lv24-what-is-this` assumed).
+3. **Publisher identity** in the MSIX manifest (`CN=...`), which must match the future cert.
+4. **Icon/branding** — placeholder until the owner provides one.
+5. **Provider presets to enable by default in the wizard** (all listed presets, or a short list
+   with "Show all").
+6. **Release manifest key.** Confirm a new Ed25519 keypair for this repository (public key embedded
+   in the binary, private seed only as the `WIT_RELEASE_SIGNING_KEY` Actions secret), separate
+   from the MSIX certificate; and whether the `beta` channel is enabled at launch.
+
+## 18. Left to the builder
+
+- Exact crate versions and feature flags, resolved against the latest stable releases and
+  recorded in `Cargo.lock` / `pnpm-lock.yaml`.
+- The precise `IExplorerCommand` implementation details (class factory, string allocation,
+  surrogate registration, per-arch packaging) and the NSIS hook mechanics.
+- Internal module boundaries inside `wit-core`, as long as public contracts in this document
+  hold.
+- Chat window layout details inside the described structure.
+- CI workflow syntax and caching.
+- The Windows file-swap helper, MSIX re-registration ordering and release-asset naming.
+- The exact i18n key set and the zh-CN wording (native review is out of scope for v1).
