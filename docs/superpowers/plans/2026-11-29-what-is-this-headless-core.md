@@ -596,7 +596,7 @@ The test must also assert the request body has `"stream": true`, `"model"`, `"me
 
 - [ ] **Step 5: Implement OpenAI streaming**
 
-POST `{base}/chat/completions` with `stream: true`; on success read `bytes_stream()`, feed `SseDecoder`, parse `data`; stop on `[DONE]`; send `ChatEvent::Done` once (usage from the final chunk); map malformed JSON to `WitError::Provider("malformed stream chunk: ...")`. Drop the receiver to cancel; `send` failure is not an error.
+POST `{base}/chat/completions` with `stream: true`; on success read `bytes_stream()`, feed `SseDecoder`, parse `data`; stop on `[DONE]`; send `ChatEvent::Done` once (usage from the final chunk, only updated when the chunk carries at least one token count); an in-band `{"error": ...}` chunk returns a redacted provider error instead of ending cleanly; empty `data:` blocks are ignored; map malformed JSON to `WitError::Provider("malformed stream chunk: ...")`. Drop the receiver to cancel; `send` failure is not an error. v1 does not send `stream_options.include_usage`; providers that omit usage yield `Done { usage: None }` (tracked as a provider-compatibility follow-up).
 
 - [ ] **Step 6: Run the tests to verify they pass**
 
