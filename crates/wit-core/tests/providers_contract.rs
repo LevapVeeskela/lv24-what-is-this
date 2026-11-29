@@ -39,8 +39,7 @@ use std::collections::{BTreeMap, HashSet};
 use wiremock::matchers::{header, method, path};
 use wiremock::{Match, Mock, MockServer, Request, ResponseTemplate};
 use wit_core::{
-    ApiKeySource, ProviderClient, ProviderConfig, ProviderKind, SecretString, WitError, preset,
-    presets,
+    ApiKeySource, ProviderClient, ProviderConfig, ProviderKind, SecretString, preset, presets,
 };
 
 /// A valid provider config pointing at `base_url`, suitable for mutation by
@@ -62,15 +61,6 @@ fn mock_cfg(base_url: &str) -> ProviderConfig {
 /// `list_models` must request `GET /v1/models`.
 fn v1_cfg(server: &MockServer) -> ProviderConfig {
     mock_cfg(&format!("{}/v1", server.uri()))
-}
-
-/// Extract the message from an expected `WitError::Provider`, panicking with
-/// the full error when another variant arrives.
-fn provider_message(err: &WitError) -> &str {
-    match err {
-        WitError::Provider(msg) => msg,
-        other => panic!("expected WitError::Provider, got {other:?}"),
-    }
 }
 
 /// Matcher accepting only requests that carry no `Authorization` header.
@@ -301,24 +291,5 @@ async fn http_error_body_is_capped() {
         text.len() < 9000,
         "error body must be capped at ~8 KiB, got {} chars",
         text.len()
-    );
-}
-
-#[test]
-fn build_rejects_gemini_as_not_implemented() {
-    // Anthropic was implemented in Task 6, so only Gemini (Task 7) remains a
-    // stub. The check stays exact.
-    let base = preset("gemini")
-        .expect("missing preset gemini")
-        .base_url
-        .to_string();
-    let mut cfg = mock_cfg(&base);
-    cfg.kind = ProviderKind::Gemini;
-    let err = ProviderClient::build(&cfg, None)
-        .expect_err("gemini adapter must be unimplemented until task 7");
-    assert_eq!(
-        provider_message(&err),
-        "adapter not implemented",
-        "wrong message for gemini"
     );
 }
