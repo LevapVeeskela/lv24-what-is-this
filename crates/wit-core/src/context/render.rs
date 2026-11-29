@@ -1,7 +1,7 @@
 //! Prompt assembly: selection manifest, file tree and fenced file contents.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -37,7 +37,8 @@ pub struct ContextBundle {
     pub total_bytes: usize,
     /// Conservative token estimate of [`ContextBundle::text`].
     pub estimated_tokens: usize,
-    /// True when a file or the tree was truncated to fit the budget.
+    /// True when a file/tree was truncated to fit the budget, or the
+    /// `max_files` cap dropped files.
     pub truncated: bool,
 }
 
@@ -84,26 +85,32 @@ pub enum SkipReason {
     Unreadable,
     /// Did not fit the effective byte budget.
     Budget,
+    /// Beyond `ContextConfig::max_files` (text files, walk order).
+    TooManyFiles,
 }
 
 /// Assemble the prompt for a walk result.
 ///
-/// Render order is `## Selected` (each root with its type), `## Tree`
-/// (nested, sorted, skipped files annotated with ` (skipped: <reason>)`),
-/// then `## Files` (one `### <relative> (<bytes> bytes)` header plus a
-/// fenced block per inlined file). The manifest and the tree count towards
-/// the [`effective_byte_budget`]; the tree itself is additionally capped at
-/// 4,000 bytes. Files are added in walk (path) order while the rendered
-/// byte count plus the file stays within the budget; a file that does not
-/// fit is truncated at the last newline with a `... [truncated]` marker, and
-/// a file that cannot fit even the marker is skipped with [`SkipReason::Budget`].
-/// A file that grew past `max_file_bytes` between the walk and the read is
-/// reported as [`SkipReason::TooLarge`]. A zero budget still renders the
-/// tree but no file contents.
+/// Render order is `## Selected` (each root with a display name and type),
+/// `## Tree` (nested, sorted, skipped files annotated with
+/// ` (skipped: <reason>)`), then `## Files` (one `### <relative>
+/// (<bytes> bytes)` header plus a fenced block per inlined file). The
+/// manifest and the tree count towards the [`effective_byte_budget`]; the
+/// tree itself is additionally capped at 4,000 bytes. Files are added in
+/// walk (path) order while the rendered byte count plus the file stays
+/// within the budget; a file that does not fit is truncated at the last
+/// newline with a `... [truncated]` marker, and a file that cannot fit even
+/// the marker is skipped with [`SkipReason::Budget`]. At most
+/// `cfg.max_files` text files are inlined (walk order); further text files
+/// are skipped with [`SkipReason::TooManyFiles`], stay listed in the tree,
+/// and set `truncated`. A file that grew past `max_file_bytes` between the
+/// walk and the read is reported as [`SkipReason::TooLarge`]. A zero budget
+/// still renders the tree but no file contents.
 ///
 /// Returns [`WitError::NoUsableContext`] only when every selected path is a
-/// file and every one has a skip status: a selected directory always makes
-/// the bundle usable.
+/// file and every one has a non-cap skip status: a selected directory, an
+/// included/truncated file, or a
+/// [`SkipReason::TooManyFiles`] cap skip always makes the bundle usable.
 pub fn assemble(
     walk: &WalkResult,
     cfg: &ContextConfig,
@@ -112,8 +119,23 @@ pub fn assemble(
 ) -> Result<ContextBundle> {
     let budget = effective_byte_budget(cfg, context_window, max_output_tokens);
 
+    // Pre-pass: only WalkStatus::Text files count toward max_files, in walk
+    // order. Over-cap files are decided here so the tree (rendered below)
+    // can already annotate them.
+    let mut text_seen = 0usize;
+    let mut over_cap = vec![false; walk.files.len()];
+    for (index, file) in walk.files.iter().enumerate() {
+        if file.status == WalkStatus::Text {
+            if text_seen >= cfg.max_files {
+                over_cap[index] = true;
+            } else {
+                text_seen += 1;
+            }
+        }
+    }
+
     let manifest = render_manifest(walk);
-    let (tree_body, tree_truncated) = render_tree(&walk.files);
+    let (tree_body, tree_truncated) = render_tree(&walk.files, &over_cap);
     let tree_section = format!("## Tree\n{tree_body}");
     let files_header = "## Files\n";
 
@@ -128,7 +150,12 @@ pub fn assemble(
     let mut files = Vec::with_capacity(walk.files.len());
     let mut truncated = tree_truncated;
 
-    for walked in &walk.files {
+    for (index, walked) in walk.files.iter().enumerate() {
+        if over_cap[index] {
+            files.push(skipped_file(walked, SkipReason::TooManyFiles));
+            truncated = true;
+            continue;
+        }
         if let Some(reason) = skip_reason_of(walked.status) {
             files.push(skipped_file(walked, reason));
             continue;
@@ -196,11 +223,15 @@ pub fn assemble(
         .roots
         .iter()
         .any(|root| std::fs::metadata(root).is_ok_and(|meta| meta.is_dir()));
-    let all_skipped = !files.is_empty()
-        && files
-            .iter()
-            .all(|file| matches!(file.status, ContextFileStatus::Skipped(_)));
-    if !any_dir_root && (files.is_empty() || all_skipped) {
+    // A cap skip alone never means "no usable context": it proves there was
+    // too much content, not none.
+    let has_usable = files.iter().any(|file| match file.status {
+        ContextFileStatus::Included
+        | ContextFileStatus::Truncated
+        | ContextFileStatus::Skipped(SkipReason::TooManyFiles) => true,
+        ContextFileStatus::Skipped(_) => false,
+    });
+    if !any_dir_root && !has_usable {
         return Err(WitError::NoUsableContext);
     }
 
@@ -215,24 +246,76 @@ pub fn assemble(
     })
 }
 
-/// `- <root> (file|directory)` lines under a `## Selected` header.
+/// `- <name> (file|directory)` lines under a `## Selected` header. Names
+/// are basenames, never absolute paths; duplicate basenames are qualified
+/// with the parent directory name (plus an index suffix on any residual
+/// collision). `WalkResult.roots` stays absolute internally.
 fn render_manifest(walk: &WalkResult) -> String {
+    let names = root_display_names(&walk.roots);
     let mut out = String::from("## Selected\n");
-    for root in &walk.roots {
+    for (root, name) in walk.roots.iter().zip(names) {
         let kind = if std::fs::metadata(root).is_ok_and(|meta| meta.is_dir()) {
             "directory"
         } else {
             "file"
         };
-        out.push_str(&format!("- {} ({kind})\n", root.display()));
+        out.push_str(&format!("- {name} ({kind})\n"));
     }
     out
 }
 
+/// Display names for selection roots: the basename, qualified with the
+/// parent directory name when basenames collide.
+fn root_display_names(roots: &[PathBuf]) -> Vec<String> {
+    fn base_name(path: &Path) -> String {
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "(root)".to_string())
+    }
+    fn parent_name(path: &Path) -> Option<String> {
+        path.parent()?
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+    }
+
+    let bases: Vec<String> = roots.iter().map(|root| base_name(root)).collect();
+    let mut base_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for base in &bases {
+        *base_counts.entry(base.as_str()).or_default() += 1;
+    }
+    let mut names: Vec<String> = bases
+        .iter()
+        .enumerate()
+        .map(|(index, base)| {
+            let duplicated = base_counts.get(base.as_str()).copied().unwrap_or(0) > 1;
+            if duplicated {
+                match parent_name(&roots[index]) {
+                    Some(parent) => format!("{parent}/{base}"),
+                    None => base.clone(),
+                }
+            } else {
+                base.clone()
+            }
+        })
+        .collect();
+    // Residual collisions (identical parent names) get an index suffix.
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    for name in &mut names {
+        let count = seen.entry(name.clone()).or_insert(0);
+        *count += 1;
+        if *count > 1 {
+            name.push_str(&format!(" ({count})"));
+        }
+    }
+    names
+}
+
 /// Nested, sorted tree body. Skipped files carry a ` (skipped: <reason>)`
-/// annotation using the snake_case [`SkipReason`] name. The body is capped
-/// at 4,000 bytes at a line boundary with a `... [tree truncated]` marker.
-fn render_tree(files: &[WalkedFile]) -> (String, bool) {
+/// annotation using the snake_case [`SkipReason`] name; `over_cap` (parallel
+/// to `files`, from the `max_files` pre-pass) overrides the walk reason.
+/// The body is capped at 4,000 bytes at a line boundary with a
+/// `... [tree truncated]` marker.
+fn render_tree(files: &[WalkedFile], over_cap: &[bool]) -> (String, bool) {
     #[derive(Default)]
     struct Node<'a> {
         dirs: BTreeMap<&'a str, Node<'a>>,
@@ -240,14 +323,19 @@ fn render_tree(files: &[WalkedFile]) -> (String, bool) {
     }
 
     let mut root = Node::default();
-    for file in files {
+    for (index, file) in files.iter().enumerate() {
         let mut node = &mut root;
         let parts: Vec<&str> = file.relative.split('/').collect();
         if let Some((name, parents)) = parts.split_last() {
             for parent in parents {
                 node = node.dirs.entry(parent).or_default();
             }
-            node.entries.push((name, skip_reason_of(file.status)));
+            let reason = if over_cap.get(index).copied().unwrap_or(false) {
+                Some(SkipReason::TooManyFiles)
+            } else {
+                skip_reason_of(file.status)
+            };
+            node.entries.push((name, reason));
         }
     }
 
@@ -313,17 +401,19 @@ fn render_tree(files: &[WalkedFile]) -> (String, bool) {
     (capped, true)
 }
 
-/// Full fenced block for a file that fits the budget.
+/// Full fenced block for a file that fits the budget. The fence adapts to
+/// the body: one more backtick than the longest run found, at least 3,
+/// capped at 12.
 fn file_block(relative: &str, bytes: usize, lossy: bool, content: &str) -> String {
-    let (header, open) = block_framing(relative, bytes, lossy);
-    let mut block = String::with_capacity(header.len() + open.len() + content.len() + 4);
+    let (header, open, close) = block_framing(relative, bytes, lossy, content);
+    let mut block = String::with_capacity(header.len() + open.len() + content.len() + close.len());
     block.push_str(&header);
     block.push_str(&open);
     block.push_str(content);
     if !content.ends_with('\n') {
         block.push('\n');
     }
-    block.push_str("```\n");
+    block.push_str(&close);
     block
 }
 
@@ -337,8 +427,9 @@ fn truncated_block(
     content: &str,
     available: usize,
 ) -> Option<(String, usize)> {
-    let (header, open) = block_framing(relative, bytes, lossy);
-    let close = "```\n";
+    // The fence is sized from the full content: the kept prefix can only
+    // contain shorter runs, so the fence always suffices.
+    let (header, open, close) = block_framing(relative, bytes, lossy, content);
     let overhead = header.len() + open.len() + TRUNCATED_MARKER_LINE.len() + close.len();
     if available < overhead {
         return None;
@@ -355,20 +446,44 @@ fn truncated_block(
     block.push_str(&open);
     block.push_str(kept);
     block.push_str(TRUNCATED_MARKER_LINE);
-    block.push_str(close);
+    block.push_str(&close);
     Some((block, kept.len()))
 }
 
 /// `### <relative> (<bytes> bytes[, encoding: lossy])` header plus the
-/// opening fence (with language when the extension is a known one).
-fn block_framing(relative: &str, bytes: usize, lossy: bool) -> (String, String) {
+/// opening and closing fences (extension language on the opening fence,
+/// backtick width adapted to the body).
+fn block_framing(
+    relative: &str,
+    bytes: usize,
+    lossy: bool,
+    content: &str,
+) -> (String, String, String) {
     let mut header = format!("### {relative} ({bytes} bytes");
     if lossy {
         header.push_str(", encoding: lossy");
     }
     header.push_str(")\n");
-    let open = format!("```{}\n", fence_language(relative));
-    (header, open)
+    let fence = fence_for(content);
+    let open = format!("{fence}{}\n", fence_language(relative));
+    let close = format!("{fence}\n");
+    (header, open, close)
+}
+
+/// Fence for a body: one more backtick than the longest backtick run
+/// found in it, at least 3, capped at 12.
+fn fence_for(body: &str) -> String {
+    let mut longest = 0usize;
+    let mut run = 0usize;
+    for ch in body.chars() {
+        if ch == '`' {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    "`".repeat((longest + 1).clamp(3, 12))
 }
 
 /// Longest prefix of `content` within `allowance` bytes that ends at a line
@@ -423,6 +538,7 @@ impl SkipReason {
             Self::Symlink => "symlink",
             Self::Unreadable => "unreadable",
             Self::Budget => "budget",
+            Self::TooManyFiles => "too_many_files",
         }
     }
 }
@@ -666,6 +782,130 @@ mod tests {
     }
 
     #[test]
+    fn max_files_cap_skips_extra_text_files() {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(&dir, "a.txt", b"aaa\n");
+        write_file(&dir, "b.txt", b"bbb\n");
+        write_file(&dir, "c.txt", b"ccc\n");
+        // A secret file must not consume the text-file cap.
+        write_file(&dir, ".env", b"SECRET=1\n");
+        let cfg = ContextConfig {
+            max_files: 2,
+            ..ContextConfig::default()
+        };
+        let walked = walk(&[dir.path().to_path_buf()], &cfg).unwrap();
+        let bundle = assemble(&walked, &cfg, None, 4_096).unwrap();
+        // Walk order: .env, a.txt, b.txt, c.txt — the cap hits c.txt.
+        for name in ["a.txt", "b.txt"] {
+            let entry = bundle.files.iter().find(|f| f.path == name).unwrap();
+            assert_eq!(entry.status, ContextFileStatus::Included, "{name}");
+        }
+        let capped = bundle.files.iter().find(|f| f.path == "c.txt").unwrap();
+        assert_eq!(
+            capped.status,
+            ContextFileStatus::Skipped(SkipReason::TooManyFiles)
+        );
+        let env = bundle.files.iter().find(|f| f.path == ".env").unwrap();
+        assert_eq!(env.status, ContextFileStatus::Skipped(SkipReason::Secret));
+        assert!(bundle.truncated);
+        assert!(
+            bundle.tree.contains("c.txt (skipped: too_many_files)"),
+            "tree:\n{}",
+            bundle.tree
+        );
+        assert!(!bundle.text.contains("### c.txt"));
+    }
+
+    #[test]
+    fn too_many_files_alone_is_not_no_usable_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let only = write_file(&dir, "only.txt", b"hi\n");
+        let cfg = ContextConfig {
+            max_files: 0,
+            ..ContextConfig::default()
+        };
+        let walked = walk(std::slice::from_ref(&only), &cfg).unwrap();
+        let bundle = assemble(&walked, &cfg, None, 4_096).unwrap();
+        let entry = bundle.files.iter().find(|f| f.path == "only.txt").unwrap();
+        assert_eq!(
+            entry.status,
+            ContextFileStatus::Skipped(SkipReason::TooManyFiles)
+        );
+        assert!(bundle.truncated);
+    }
+
+    #[test]
+    fn selected_roots_use_disambiguated_basenames() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj_a = dir.path().join("teamA").join("proj");
+        let proj_b = dir.path().join("teamB").join("proj");
+        fs::create_dir_all(&proj_a).unwrap();
+        fs::create_dir_all(&proj_b).unwrap();
+        fs::write(proj_a.join("f.txt"), b"a\n").unwrap();
+        fs::write(proj_b.join("f.txt"), b"b\n").unwrap();
+        let cfg = ContextConfig::default();
+        let walked = walk(&[proj_a, proj_b], &cfg).unwrap();
+        let bundle = assemble(&walked, &cfg, None, 4_096).unwrap();
+        assert!(
+            bundle.text.contains("- teamA/proj (directory)"),
+            "text:\n{}",
+            bundle.text
+        );
+        assert!(
+            bundle.text.contains("- teamB/proj (directory)"),
+            "text:\n{}",
+            bundle.text
+        );
+        let tmp = dir.path().to_string_lossy();
+        assert!(
+            !bundle.text.contains(tmp.as_ref()),
+            "absolute path leaked into prompt:\n{}",
+            bundle.text
+        );
+    }
+
+    #[test]
+    fn selected_unique_root_uses_plain_basename() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("teamA").join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(proj.join("f.txt"), b"a\n").unwrap();
+        let cfg = ContextConfig::default();
+        let walked = walk(std::slice::from_ref(&proj), &cfg).unwrap();
+        let bundle = assemble(&walked, &cfg, None, 4_096).unwrap();
+        assert!(
+            bundle.text.contains("- proj (directory)"),
+            "text:\n{}",
+            bundle.text
+        );
+        assert!(!bundle.text.contains("teamA/proj"));
+    }
+
+    #[test]
+    fn fences_adapt_to_backtick_runs_in_content() {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(&dir, "triple.md", b"before\n```\ncode\n```\nafter\n");
+        write_file(&dir, "quad.md", b"before\n````\ncode\n````\nafter\n");
+        let cfg = ContextConfig::default();
+        let walked = walk(&[dir.path().to_path_buf()], &cfg).unwrap();
+        let bundle = assemble(&walked, &cfg, None, 4_096).unwrap();
+        let lines: Vec<&str> = bundle.text.lines().collect();
+        assert!(
+            lines.contains(&"````md"),
+            "triple run needs a 4-backtick fence:\n{}",
+            bundle.text
+        );
+        assert!(
+            lines.contains(&"`````md"),
+            "quad run needs a 5-backtick fence:\n{}",
+            bundle.text
+        );
+        assert!(lines.contains(&"````"));
+        assert!(lines.contains(&"`````"));
+        assert!(bundle.text.contains("code"));
+    }
+
+    #[test]
     fn status_serialization_uses_snake_case() {
         assert_eq!(
             serde_json::to_string(&ContextFileStatus::Included).unwrap(),
@@ -679,5 +919,10 @@ mod tests {
             serde_json::to_string(&SkipReason::TooLarge).unwrap(),
             "\"too_large\""
         );
+        assert_eq!(
+            serde_json::to_string(&SkipReason::TooManyFiles).unwrap(),
+            "\"too_many_files\""
+        );
+        assert_eq!(SkipReason::TooManyFiles.as_str(), "too_many_files");
     }
 }

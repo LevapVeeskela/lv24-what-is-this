@@ -403,6 +403,161 @@ fn tree_is_nested_and_sorted() {
 }
 
 #[test]
+fn max_files_marks_extras_too_many_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        fs::write(root.join(name), format!("content of {name}\n")).unwrap();
+    }
+
+    let mut cfg = base_config();
+    cfg.max_files = 2;
+    let walked = walk_one(&root, &cfg);
+    assert_eq!(
+        walked.files.len(),
+        3,
+        "the walk lists all files; the cap is enforced at assembly"
+    );
+    // Two files are usable, so this must not collapse into NoUsableContext.
+    let bundle = assemble(&walked, &cfg, None, 4_096).unwrap();
+
+    assert_eq!(bundle.files.len(), 3);
+    for name in ["a.txt", "b.txt"] {
+        let file = find_file(&bundle, name);
+        assert!(
+            matches!(file.status, ContextFileStatus::Included),
+            "{name} must be Included within the cap"
+        );
+    }
+    let extra = find_file(&bundle, "c.txt");
+    assert!(
+        matches!(
+            extra.status,
+            ContextFileStatus::Skipped(SkipReason::TooManyFiles)
+        ),
+        "the file past the cap must be Skipped(TooManyFiles)"
+    );
+    assert!(
+        bundle.truncated,
+        "capping files at max_files must set the truncated flag"
+    );
+    assert!(
+        bundle.tree.contains("c.txt (skipped: too_many_files)"),
+        "the tree must annotate the over-cap file; got:\n{}",
+        bundle.tree
+    );
+}
+
+#[test]
+fn selected_manifest_uses_basenames() {
+    let tmp = tempfile::tempdir().unwrap();
+    // A user-looking project path nested under the temp dir.
+    let project = tmp.path().join("my-project");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(project.join("main.txt"), "hello\n").unwrap();
+
+    let cfg = base_config();
+    let walked = walk_one(&project, &cfg);
+    let bundle = assemble(&walked, &cfg, None, 4_096).unwrap();
+
+    let manifest = bundle
+        .text
+        .split("## Tree")
+        .next()
+        .expect("text must have a ## Selected section before ## Tree");
+    assert!(
+        manifest.contains("## Selected"),
+        "manifest section must be present"
+    );
+    assert!(
+        manifest.contains("my-project"),
+        "manifest must show the root basename; got:\n{manifest}"
+    );
+    assert!(
+        manifest.contains("(directory)"),
+        "manifest must show the root type; got:\n{manifest}"
+    );
+    let absolute = project.to_string_lossy();
+    assert!(
+        !manifest.contains(absolute.as_ref()),
+        "manifest must not leak the absolute path; got:\n{manifest}"
+    );
+
+    // Two roots with the same basename must be parent-disambiguated.
+    let alpha = tmp.path().join("alpha").join("shared");
+    let beta = tmp.path().join("beta").join("shared");
+    for dir in [&alpha, &beta] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(alpha.join("one.txt"), "one\n").unwrap();
+    fs::write(beta.join("two.txt"), "two\n").unwrap();
+    let walked = walk(&[alpha.clone(), beta.clone()], &cfg).unwrap();
+    let bundle = assemble(&walked, &cfg, None, 4_096).unwrap();
+    let manifest = bundle
+        .text
+        .split("## Tree")
+        .next()
+        .expect("text must have a ## Selected section before ## Tree");
+    assert!(
+        manifest.contains("shared"),
+        "manifest must show the shared basename; got:\n{manifest}"
+    );
+    assert!(
+        manifest.contains("alpha") && manifest.contains("beta"),
+        "duplicate basenames must be parent-disambiguated; got:\n{manifest}"
+    );
+    let tmp_absolute = tmp.path().to_string_lossy();
+    assert!(
+        !manifest.contains(tmp_absolute.as_ref()),
+        "manifest must not leak the absolute temp path; got:\n{manifest}"
+    );
+}
+
+#[test]
+fn fence_length_adapts_to_backticks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    fs::write(root.join("ticks3.txt"), "before\n```\nafter\n").unwrap();
+    fs::write(root.join("ticks4.txt"), "before\n````\nafter\n").unwrap();
+
+    let cfg = base_config();
+    let walked = walk_one(&root, &cfg);
+    let bundle = assemble(&walked, &cfg, None, 4_096).unwrap();
+
+    for (name, min_run) in [("ticks3.txt", 4), ("ticks4.txt", 5)] {
+        let header = format!("### {name}");
+        let start = bundle
+            .text
+            .find(header.as_str())
+            .unwrap_or_else(|| panic!("text must have a {header} section"));
+        let mut lines = bundle.text[start..].lines();
+        lines.next().expect("section must have a header line");
+        let open = lines
+            .next()
+            .expect("file section must have an opening fence");
+        let open_run = open.chars().take_while(|c| *c == '`').count();
+        assert!(
+            open_run >= min_run,
+            "{name} needs a fence longer than its longest backtick run; got: {open:?}"
+        );
+        let close = lines
+            .find(|line| line.len() == open_run && line.chars().all(|c| c == '`'))
+            .unwrap_or_else(|| panic!("{name} block must have a matching closing fence"));
+        assert_eq!(
+            close.len(),
+            open_run,
+            "opening and closing fence runs must match"
+        );
+    }
+}
+
+#[test]
+fn too_many_files_reason_serializes_snake_case() {
+    let value = serde_json::to_value(ContextFileStatus::Skipped(SkipReason::TooManyFiles)).unwrap();
+    assert_eq!(value, serde_json::json!({"skipped": "too_many_files"}));
+}
+
+#[test]
 fn fence_language_matches_extension() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().to_path_buf();
