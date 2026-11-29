@@ -444,7 +444,7 @@ Expected: FAIL.
 
 - [ ] **Step 3: Implement the store and resolver**
 
-`KeyringStore` uses `keyring::Entry::new(&service, account)` and maps `keyring::Error::NoEntry` to `Ok(None)`; any other error becomes `WitError::Secret` with the provider id only. `MemoryStore` uses `Mutex<HashMap<String, String>>`. The resolver order is exactly the `ApiKeySource` variant: `None` → none, `Keyring` → store, `Env(name)` → env closure. It never falls back from keyring to env.
+`KeyringStore` uses `keyring::Entry::new(&service, account)`, exposes `pub const KEYRING_SERVICE: &str = "by.lv24.what-is-this"` for call sites, and maps `keyring::Error::NoEntry` to `Ok(None)` on reads and `Ok(())` on deletes (idempotent); any other error becomes `WitError::Secret` with the account id only. `MemoryStore` uses `Mutex<HashMap<String, String>>` and a redacted `Debug` (`MemoryStore(***)`), never the derived one. The resolver order is exactly the `ApiKeySource` variant: `None` → none, `Keyring` → store, `Env(name)` → env closure; empty or whitespace-only env values are `None`; it never falls back from keyring to env.
 
 - [ ] **Step 4: Run the tests to verify they pass**
 
