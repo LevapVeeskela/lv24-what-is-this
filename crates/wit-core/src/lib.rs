@@ -7,6 +7,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub mod config;
 pub mod error;
 pub mod paths;
+pub mod providers;
 pub mod secrets;
 
 pub use config::{
@@ -15,6 +16,10 @@ pub use config::{
 };
 pub use error::{Result, WitError};
 pub use paths::AppPaths;
+pub use providers::{
+    ChatEvent, ChatMessage, ChatRequest, ChatRole, ModelInfo, OpenAiProvider, ProviderClient,
+    ProviderPreset, Usage, preset, presets,
+};
 pub use secrets::{
     KEYRING_SERVICE, KeyringStore, MemoryStore, SecretStore, SecretString, resolve_api_key,
 };
