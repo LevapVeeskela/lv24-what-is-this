@@ -90,7 +90,7 @@ futures-util = "0.3.34"
 globset = "0.4"
 ignore = "0.4.35"
 keyring = { version = "4.2.0", features = ["v1"] }
-reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls-tls"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls"] }
 rmcp = { version = "3.12.0", default-features = false, features = ["base64", "macros", "server", "transport-io", "schemars"] }
 schemars = "1.2.3"
 serde = { version = "1", features = ["derive"] }
