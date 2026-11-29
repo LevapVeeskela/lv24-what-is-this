@@ -3,6 +3,7 @@
 mod http;
 pub mod openai;
 pub mod preset;
+pub mod sse;
 
 use tokio::sync::mpsc;
 
@@ -12,6 +13,7 @@ use crate::secrets::SecretString;
 
 pub use openai::OpenAiProvider;
 pub use preset::{ProviderPreset, preset, presets};
+pub use sse::{SseDecoder, SseEvent};
 
 /// A model id as reported by a provider's model-listing endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,13 +104,14 @@ impl ProviderClient {
         }
     }
 
-    /// Stream a chat completion. Stub in Task 4: always returns
-    /// `WitError::Provider("streaming not implemented")` (Task 5 fills it).
+    /// Stream a chat completion, dispatching to the provider adapter.
     pub async fn stream_chat(
         &self,
-        _req: ChatRequest,
-        _tx: mpsc::Sender<Result<ChatEvent>>,
+        req: ChatRequest,
+        tx: mpsc::Sender<Result<ChatEvent>>,
     ) -> Result<()> {
-        Err(WitError::Provider("streaming not implemented".to_string()))
+        match self {
+            Self::OpenAi(provider) => provider.stream_chat(req, tx).await,
+        }
     }
 }

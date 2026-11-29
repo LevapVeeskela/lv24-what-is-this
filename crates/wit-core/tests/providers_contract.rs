@@ -6,8 +6,11 @@
 //! are: `presets()`, `preset(id)`, `ProviderPreset { id, label, kind,
 //! base_url, local, key_env, context_window, max_output_tokens }`,
 //! `ModelInfo { id }`, `ProviderClient::build`, `ProviderClient::list_models`,
-//! `ProviderClient::stream_chat`, `ChatRequest`, `ChatMessage`, `ChatRole`,
 //! and `WitError::Provider`.
+//!
+//! Streaming is NOT covered here: the Task-4 `stream_chat` stub test was
+//! removed after Task 5 implemented real streaming (controller ruling);
+//! streaming is covered by `tests/streaming_contract.rs`.
 //!
 //! Assumptions (also recorded in `task-4-b-report.md`):
 //! - `presets() -> &'static [ProviderPreset]` and
@@ -20,11 +23,6 @@
 //! - `ProviderClient::build(cfg: &ProviderConfig, key: Option<SecretString>)`
 //!   returns `Result<ProviderClient>`; `list_models(&self)` returns
 //!   `Result<Vec<ModelInfo>>` with `ModelInfo { id: String }`.
-//! - `stream_chat(&self, req: ChatRequest, tx:
-//!   tokio::sync::mpsc::Sender<Result<ChatEvent>>)` returns `Result<()>`.
-//! - `ChatRequest { model: String, messages: Vec<ChatMessage>,
-//!   max_output_tokens: u32 }`, `ChatMessage { role: ChatRole, content:
-//!   String }`, `ChatRole::{System, User, Assistant}`.
 //! - `list_models` issues `GET {base_url}/models` with no double slash when
 //!   `base_url` ends in `/`, sends `Authorization: Bearer <key>` only when a
 //!   key is given, and forwards configured `ProviderConfig::headers`.
@@ -41,8 +39,8 @@ use std::collections::{BTreeMap, HashSet};
 use wiremock::matchers::{header, method, path};
 use wiremock::{Match, Mock, MockServer, Request, ResponseTemplate};
 use wit_core::{
-    ApiKeySource, ChatMessage, ChatRequest, ChatRole, ProviderClient, ProviderConfig, ProviderKind,
-    SecretString, WitError, preset, presets,
+    ApiKeySource, ProviderClient, ProviderConfig, ProviderKind, SecretString, WitError, preset,
+    presets,
 };
 
 /// A valid provider config pointing at `base_url`, suitable for mutation by
@@ -326,28 +324,4 @@ fn build_rejects_anthropic_and_gemini_as_not_implemented() {
             "wrong message for {id}"
         );
     }
-}
-
-#[tokio::test]
-async fn stream_chat_returns_not_implemented() {
-    let server = MockServer::start().await;
-    let cfg = v1_cfg(&server);
-    let client = ProviderClient::build(&cfg, None).expect("build works");
-    let req = ChatRequest {
-        model: "test-model".to_string(),
-        messages: vec![ChatMessage {
-            role: ChatRole::User,
-            content: "hi".to_string(),
-        }],
-        max_output_tokens: 4096,
-    };
-    let (tx, _rx) = tokio::sync::mpsc::channel(8);
-    let err = client
-        .stream_chat(req, tx)
-        .await
-        .expect_err("streaming is not implemented in task 4");
-    assert!(
-        err.to_string().to_lowercase().contains("not implemented"),
-        "wrong streaming error: {err}"
-    );
 }
