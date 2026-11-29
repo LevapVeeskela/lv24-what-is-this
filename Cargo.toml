@@ -16,8 +16,8 @@ unsafe_code = "deny"
 all = "warn"
 
 [workspace.dependencies]
-wit-core = { path = "crates/wit-core" }
-wit-mcp = { path = "crates/wit-mcp" }
+wit-core = { path = "crates/wit-core", version = "0.1.0" }
+wit-mcp = { path = "crates/wit-mcp", version = "0.1.0" }
 anyhow = "1"
 clap = { version = "4.6.10", features = ["derive"] }
 directories = "6.0.0"

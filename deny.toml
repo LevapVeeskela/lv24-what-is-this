@@ -1,11 +1,15 @@
 [advisories]
 version = 2
 yanked = "deny"
-ignore = []
+unmaintained = "all"
+# Transitive Linux-only keyring -> secret-service -> zbus crates (merged into
+# zbus 6.0, no safe upgrade in the current keyring stack; unmaintained, not
+# vulnerabilities).
+ignore = ["RUSTSEC-2026-0370", "RUSTSEC-2026-0371", "RUSTSEC-2026-0372"]
 
 [licenses]
 version = 2
-allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib", "MPL-2.0"]
+allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib", "MPL-2.0", "CDLA-Permissive-2.0"]
 confidence-threshold = 0.8
 
 [bans]

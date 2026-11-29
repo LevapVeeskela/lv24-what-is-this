@@ -80,8 +80,8 @@ unsafe_code = "deny"
 all = "warn"
 
 [workspace.dependencies]
-wit-core = { path = "crates/wit-core" }
-wit-mcp = { path = "crates/wit-mcp" }
+wit-core = { path = "crates/wit-core", version = "0.1.0" }
+wit-mcp = { path = "crates/wit-mcp", version = "0.1.0" }
 anyhow = "1"
 clap = { version = "4.6.10", features = ["derive"] }
 directories = "6.0.0"
@@ -158,7 +158,7 @@ components = ["rustfmt", "clippy"]
 profile = "minimal"
 ```
 
-`deny.toml`: allow the licenses `MIT`, `Apache-2.0`, `BSD-3-Clause`, `ISC`, `Unicode-3.0`, `Zlib`, `MPL-2.0`; deny unknown registries and git sources; advisories deny vulnerabilities and unmaintained crates; `wildcards = "deny"` for dependencies.
+`deny.toml`: allow the licenses `MIT`, `Apache-2.0`, `BSD-3-Clause`, `ISC`, `Unicode-3.0`, `Zlib`, `MPL-2.0`, `CDLA-Permissive-2.0` (the last is the root-cert data license pulled by `rustls-platform-verifier`); deny unknown registries and git sources; advisories deny vulnerabilities and unmaintained crates; document the three Linux-only keyring/Secret-Service unmaintained advisories (`RUSTSEC-2026-0370/0371/0372`, no safe upgrade) in `ignore`; `wildcards = "deny"` for dependencies, with workspace path dependencies carrying an explicit `version`.
 
 `.gitattributes`: `* text=auto eol=lf`, `*.ps1 text eol=crlf`, `*.bat text eol=crlf`.
 
