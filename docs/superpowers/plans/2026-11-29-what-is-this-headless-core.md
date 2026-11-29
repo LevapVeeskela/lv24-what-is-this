@@ -370,7 +370,7 @@ pub struct ProviderConfig {
 
 - [ ] **Step 4: Implement layered loading and validation**
 
-`load.rs` reads the user file if present (missing file means defaults), then searches `cwd` and its ancestors for the nearest `.what-is-this.toml`. `ProjectConfig` is strict and only has `default_provider: Option<String>`, `context: Option<ContextConfig>`, `providers: Option<BTreeMap<String, ProviderOverride>>`. `ProviderOverride` has optional `kind`, `label`, `base_url`, `model`, `context_window`, `max_output_tokens`, `headers`; the absence of `api_key` is deliberate. Applying the overlay merges fields; a project provider that does not exist yet must define `kind`, `base_url`, `label` (default = id) and `model`.
+`load.rs` reads the user file if present (missing file means defaults), then searches `cwd` and its ancestors for the nearest `.what-is-this.toml`. `ProjectConfig` is strict and only has `default_provider: Option<String>`, `context: Option<ContextOverride>`, `providers: Option<BTreeMap<String, ProviderOverride>>`. `ContextOverride` has the same fields as `ContextConfig` but each is `Option<T>`; it merges field-by-field into the user context, so a project that sets only `context.max_files = 7` leaves every other user value intact (serde defaults on `ContextConfig` would silently reset them). `ProviderOverride` has optional `kind`, `label`, `base_url`, `model`, `context_window`, `max_output_tokens`, `headers`; the absence of `api_key` is deliberate. Applying the overlay merges fields; a project provider that does not exist yet must define `kind`, `base_url`, `label` (default = id) and `model`.
 
 `validate.rs` checks:
 - `version == 1`;
