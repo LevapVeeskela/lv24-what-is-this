@@ -792,12 +792,14 @@ git commit -m "feat(providers): cache model lists for 24 hours with stale fallba
 ```rust
 #[test]
 fn classifies_text_binary_large_secret_and_ignored_files() {
-    // temp tree: a.txt, bin.dat (NUL), big.txt (> max_file_bytes), .env, target/out.txt
+    // temp tree: a.txt, bin.dat (NUL), big.txt (> max_file_bytes),
+    // .env (Secret), debug.log (Ignored via extra_ignore ["*.log"]),
+    // target/out.txt (target dir is pruned; out.txt is absent)
     // assert statuses Text, Binary, TooLarge, Secret, Ignored
 }
 
 #[test]
-fn gitignore_is_respected_and_can_be_disabled() { /* .gitignore "ignored.txt" */ }
+fn gitignore_is_respected_and_can_be_disabled() { /* ignored.txt is absent when true, Text when false */ }
 
 #[test]
 fn missing_path_is_an_error_with_the_path_in_the_message() { /* Context error */ }
@@ -817,7 +819,7 @@ Expected: FAIL.
 
 - [ ] **Step 3: Implement the walk**
 
-For every selected path: reject missing paths with `WitError::Context("path does not exist: <path>")`. Files are classified directly; directories use `ignore::WalkBuilder` with `hidden(false)`, `follow_links(cfg.follow_symlinks)`, and gitignore flags tied to `cfg.use_gitignore`. Symlinks are `Symlink` unless enabled. The `extra_ignore` globs and the secret globs are matched against the file name and the relative path; the secret globs are the spec list (`.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`, `.ssh`, `.aws`, `.gnupg`, `.npmrc`, `.pypirc`, `credentials`) and apply to directories too, so their contents are not walked. Classification reads at most `max_file_bytes + 8192` bytes: size > limit → `TooLarge`; NUL in the first 8192 → `Binary`; read error → `Unreadable`; secrets/ignored before reading. Deduplicate by canonical path. Sort files by relative path (case-sensitive, stable). `relative` is relative to the selected root; for a single file it is the file name.
+For every selected path: reject missing paths with `WitError::Context("path does not exist: <path>")`. Files are classified directly; directories use `ignore::WalkBuilder` with `hidden(false)`, `follow_links(cfg.follow_symlinks)`, and gitignore flags tied to `cfg.use_gitignore`. `.git_ignore` and `.git_exclude` follow the flag; `.git_global` is always disabled so a machine's personal global ignore cannot change what the app sees (deterministic across machines). Standard ignore filters (and the configured extra-ignore/secret directory globs) prune directories and gitignored files entirely, so their contents are not walked or listed; `Ignored` is reported for files that match `extra_ignore` but are still yielded (e.g. `*.log`), and `Secret` for secret-named files. Symlinks are `Symlink` unless enabled. The `extra_ignore` globs and the secret globs are matched against the file name and the relative path; the secret globs are the spec list (`.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`, `.ssh`, `.aws`, `.gnupg`, `.npmrc`, `.pypirc`, `credentials`). Classification reads at most `max_file_bytes + 8192` bytes: size > limit → `TooLarge`; NUL in the first 8192 → `Binary`; read error → `Unreadable`; secrets/ignored before reading. Deduplicate by canonical path. Sort files by relative path (case-sensitive, stable). `relative` is relative to the selected root; for a single file it is the file name.
 
 - [ ] **Step 4: Run the tests to verify they pass**
 
