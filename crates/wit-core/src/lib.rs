@@ -17,8 +17,10 @@ pub use config::{
 pub use error::{Result, WitError};
 pub use paths::AppPaths;
 pub use providers::{
-    AnthropicProvider, ChatEvent, ChatMessage, ChatRequest, ChatRole, GeminiProvider, ModelInfo,
-    OpenAiProvider, ProviderClient, ProviderPreset, SseDecoder, SseEvent, Usage, preset, presets,
+    AnthropicProvider, CachedModels, ChatEvent, ChatMessage, ChatRequest, ChatRole, GeminiProvider,
+    MODELS_CACHE_VERSION, MODELS_TTL_SECS, ModelInfo, ModelsCacheFile, OpenAiProvider,
+    ProviderClient, ProviderPreset, SseDecoder, SseEvent, Usage, list_models_cached, preset,
+    presets,
 };
 pub use secrets::{
     KEYRING_SERVICE, KeyringStore, MemoryStore, SecretStore, SecretString, resolve_api_key,

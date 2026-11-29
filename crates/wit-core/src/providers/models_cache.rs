@@ -1,0 +1,533 @@
+//! Model-list cache with TTL and stale fallback.
+//!
+//! The cache file (`models-cache.json`, schema version 1) maps provider ids
+//! to their last successfully fetched model lists. It is best-effort: read
+//! failures behave like an empty cache and write failures never fail the
+//! command.
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::ProviderConfig;
+use crate::error::Result;
+use crate::providers::{ModelInfo, ProviderClient};
+use crate::secrets::SecretString;
+
+/// Schema version of [`ModelsCacheFile`].
+pub const MODELS_CACHE_VERSION: u32 = 1;
+
+/// Time-to-live of a cached model list, in seconds (24 hours).
+pub const MODELS_TTL_SECS: u64 = 86_400;
+
+/// Persisted model-list cache: one entry per provider id.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelsCacheFile {
+    /// Schema version; always [`MODELS_CACHE_VERSION`].
+    #[serde(default)]
+    pub version: u32,
+    /// Cached model lists keyed by provider id.
+    #[serde(default)]
+    pub providers: BTreeMap<String, CachedModels>,
+}
+
+/// Cached model list of a single provider.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedModels {
+    /// Unix timestamp (seconds) of the successful fetch.
+    pub fetched_at_unix: u64,
+    /// Sorted, deduplicated model ids.
+    pub models: Vec<String>,
+}
+
+/// List models, serving from the on-disk cache when it is fresh.
+///
+/// The cache file is loaded best-effort: a missing, unreadable or corrupt
+/// file behaves like an empty cache and never fails the command.
+///
+/// A cached entry for `provider_id` is fresh when
+/// `now_unix - fetched_at_unix <= MODELS_TTL_SECS` (timestamps in the
+/// future count as fresh, tolerating clock skew) and `!force`. Fresh
+/// entries are returned with `from_cache = true` without touching the
+/// network.
+///
+/// Otherwise the provider is queried. On success only this provider's entry
+/// is updated (`fetched_at_unix = now_unix`, ids sorted and deduplicated);
+/// every other provider's entry is preserved and the file is written
+/// atomically. A cache-write failure is best-effort: the fresh models are
+/// still returned with `from_cache = false`. On fetch error the stale
+/// cached entry (when any) is returned with `from_cache = true`; without a
+/// cached entry the original provider error is returned.
+pub async fn list_models_cached(
+    cfg: &ProviderConfig,
+    provider_id: &str,
+    key: Option<SecretString>,
+    cache_path: &Path,
+    now_unix: u64,
+    force: bool,
+) -> Result<(Vec<ModelInfo>, bool)> {
+    let cached = load_cache(cache_path);
+    let stale = cached.providers.get(provider_id).cloned();
+    if !force
+        && let Some(entry) = &stale
+        && is_fresh(entry.fetched_at_unix, now_unix)
+    {
+        return Ok((to_model_infos(entry), true));
+    }
+    let client = ProviderClient::build(cfg, key)?;
+    match client.list_models().await {
+        Ok(models) => {
+            let mut ids: Vec<String> = models.iter().map(|model| model.id.clone()).collect();
+            ids.sort();
+            ids.dedup();
+            let mut file = cached;
+            file.version = MODELS_CACHE_VERSION;
+            file.providers.insert(
+                provider_id.to_string(),
+                CachedModels {
+                    fetched_at_unix: now_unix,
+                    models: ids.clone(),
+                },
+            );
+            if let Err(error) = store_cache(cache_path, &file) {
+                tracing::debug!(
+                    path = %cache_path.display(),
+                    %error,
+                    "model-list cache write failed; returning fresh models anyway"
+                );
+            }
+            Ok((ids.into_iter().map(|id| ModelInfo { id }).collect(), false))
+        }
+        Err(error) => {
+            if let Some(entry) = stale {
+                Ok((to_model_infos(&entry), true))
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
+
+/// A cached entry is fresh when its age is within the TTL.
+///
+/// `saturating_sub` maps timestamps in the future to age zero, so clock
+/// skew between the writer and the caller never marks an entry stale.
+fn is_fresh(fetched_at_unix: u64, now_unix: u64) -> bool {
+    now_unix.saturating_sub(fetched_at_unix) <= MODELS_TTL_SECS
+}
+
+/// Cached ids as [`ModelInfo`] values.
+fn to_model_infos(entry: &CachedModels) -> Vec<ModelInfo> {
+    entry
+        .models
+        .iter()
+        .map(|id| ModelInfo { id: id.clone() })
+        .collect()
+}
+
+/// Load the cache file; any failure behaves like an empty cache.
+///
+/// The schema version is not gated on read: unknown versions are parsed
+/// tolerantly and always rewritten as [`MODELS_CACHE_VERSION`] on the next
+/// successful fetch. Only structurally unreadable JSON falls back to empty.
+fn load_cache(path: &Path) -> ModelsCacheFile {
+    let raw = match std::fs::read(path) {
+        Ok(raw) => raw,
+        Err(_) => return ModelsCacheFile::default(),
+    };
+    match serde_json::from_slice(&raw) {
+        Ok(file) => file,
+        Err(error) => {
+            tracing::debug!(
+                path = %path.display(),
+                %error,
+                "model-list cache is corrupt; treating it as empty"
+            );
+            ModelsCacheFile::default()
+        }
+    }
+}
+
+/// Write the cache file atomically: a temp file in the target directory is
+/// renamed over the destination. Creates the parent directory as needed.
+fn store_cache(path: &Path, file: &ModelsCacheFile) -> Result<()> {
+    let raw = serde_json::to_string_pretty(file)?;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(dir) = parent {
+        std::fs::create_dir_all(dir)?;
+    }
+    let dir: &Path = parent.unwrap_or_else(|| Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(raw.as_bytes())?;
+    tmp.persist(path).map(|_| ()).map_err(|error| error.error)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::config::{ApiKeySource, ProviderKind};
+
+    fn cfg(server_uri: &str) -> ProviderConfig {
+        ProviderConfig {
+            kind: ProviderKind::OpenAiCompat,
+            label: "test".to_string(),
+            base_url: format!("{server_uri}/v1"),
+            model: "m1".to_string(),
+            api_key: ApiKeySource::None,
+            context_window: None,
+            max_output_tokens: 4096,
+            headers: BTreeMap::new(),
+        }
+    }
+
+    fn write_cache(path: &Path, file: &ModelsCacheFile) {
+        let raw = serde_json::to_string_pretty(file).unwrap();
+        std::fs::write(path, raw).unwrap();
+    }
+
+    fn fresh_file(now_unix: u64, models: &[&str]) -> ModelsCacheFile {
+        ModelsCacheFile {
+            version: MODELS_CACHE_VERSION,
+            providers: BTreeMap::from([(
+                "main".to_string(),
+                CachedModels {
+                    fetched_at_unix: now_unix - 100,
+                    models: models.iter().map(|m| (*m).to_string()).collect(),
+                },
+            )]),
+        }
+    }
+
+    #[tokio::test]
+    async fn fresh_cache_avoids_http() {
+        use wiremock::{MockServer, Request};
+
+        let server = MockServer::start().await;
+        // No mock is mounted: any HTTP request falls through to a 404 and
+        // would fail the call, so success proves the network was untouched.
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache_path = dir.path().join("models-cache.json");
+        write_cache(&cache_path, &fresh_file(1_000_000, &["m1"]));
+
+        let (models, from_cache) = list_models_cached(
+            &cfg(&server.uri()),
+            "main",
+            None,
+            &cache_path,
+            1_000_000,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["m1"]
+        );
+        assert!(from_cache);
+        let received: Option<Vec<Request>> = server.received_requests().await;
+        assert!(
+            received.is_none_or(|requests| requests.is_empty()),
+            "fresh cache must not issue HTTP requests"
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_cache_fetches_and_persists() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"data": [{"id": "m2"}, {"id": "m1"}]})),
+            )
+            .mount(&server)
+            .await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache_path = dir.path().join("models-cache.json");
+        let mut stale = fresh_file(1_000_000, &["old"]);
+        stale.providers.get_mut("main").unwrap().fetched_at_unix = 1_000_000 - 90_000;
+        write_cache(&cache_path, &stale);
+
+        let (models, from_cache) = list_models_cached(
+            &cfg(&server.uri()),
+            "main",
+            None,
+            &cache_path,
+            1_000_000,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["m1", "m2"]
+        );
+        assert!(!from_cache);
+        let raw = std::fs::read_to_string(&cache_path).unwrap();
+        let persisted: ModelsCacheFile = serde_json::from_str(&raw).unwrap();
+        assert_eq!(persisted.version, MODELS_CACHE_VERSION);
+        let entry = persisted.providers.get("main").unwrap();
+        assert_eq!(entry.fetched_at_unix, 1_000_000);
+        assert_eq!(entry.models, vec!["m1".to_string(), "m2".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn fetch_failure_falls_back_to_stale_cache() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+            .mount(&server)
+            .await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache_path = dir.path().join("models-cache.json");
+        let mut stale = fresh_file(1_000_000, &["m9"]);
+        stale.providers.get_mut("main").unwrap().fetched_at_unix = 1_000_000 - 90_000;
+        write_cache(&cache_path, &stale);
+
+        let (models, from_cache) = list_models_cached(
+            &cfg(&server.uri()),
+            "main",
+            None,
+            &cache_path,
+            1_000_000,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["m9"]
+        );
+        assert!(from_cache);
+    }
+
+    #[tokio::test]
+    async fn fetch_failure_without_cache_is_an_error() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        use crate::error::WitError;
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+            .mount(&server)
+            .await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache_path = dir.path().join("models-cache.json");
+
+        let err = list_models_cached(
+            &cfg(&server.uri()),
+            "main",
+            None,
+            &cache_path,
+            1_000_000,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, WitError::Provider(_)),
+            "expected a provider error, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn corrupt_cache_is_treated_as_empty() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"data": [{"id": "m1"}]})),
+            )
+            .mount(&server)
+            .await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache_path = dir.path().join("models-cache.json");
+        std::fs::write(&cache_path, "{not valid json").unwrap();
+
+        let (models, from_cache) = list_models_cached(
+            &cfg(&server.uri()),
+            "main",
+            None,
+            &cache_path,
+            1_000_000,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["m1"]
+        );
+        assert!(!from_cache);
+    }
+
+    #[tokio::test]
+    async fn missing_cache_file_fetches_from_network() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"data": [{"id": "m1"}]})),
+            )
+            .mount(&server)
+            .await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache_path = dir.path().join("models-cache.json");
+
+        let (models, from_cache) = list_models_cached(
+            &cfg(&server.uri()),
+            "main",
+            None,
+            &cache_path,
+            1_000_000,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["m1"]
+        );
+        assert!(!from_cache);
+    }
+
+    #[tokio::test]
+    async fn force_refresh_bypasses_fresh_cache() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"data": [{"id": "m2"}]})),
+            )
+            .mount(&server)
+            .await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache_path = dir.path().join("models-cache.json");
+        write_cache(&cache_path, &fresh_file(1_000_000, &["m1"]));
+
+        let (models, from_cache) = list_models_cached(
+            &cfg(&server.uri()),
+            "main",
+            None,
+            &cache_path,
+            1_000_000,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["m2"]
+        );
+        assert!(!from_cache);
+    }
+
+    #[tokio::test]
+    async fn other_providers_are_preserved_on_write() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"data": [{"id": "m1"}]})),
+            )
+            .mount(&server)
+            .await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache_path = dir.path().join("models-cache.json");
+        let mut file = fresh_file(1_000_000, &["old"]);
+        file.providers.insert(
+            "other".to_string(),
+            CachedModels {
+                fetched_at_unix: 999_000,
+                models: vec!["z1".to_string()],
+            },
+        );
+        file.providers.get_mut("main").unwrap().fetched_at_unix = 1_000_000 - 90_000;
+        write_cache(&cache_path, &file);
+
+        list_models_cached(
+            &cfg(&server.uri()),
+            "main",
+            None,
+            &cache_path,
+            1_000_000,
+            false,
+        )
+        .await
+        .unwrap();
+        let raw = std::fs::read_to_string(&cache_path).unwrap();
+        let persisted: ModelsCacheFile = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            persisted.providers.get("other"),
+            Some(&CachedModels {
+                fetched_at_unix: 999_000,
+                models: vec!["z1".to_string()],
+            }),
+            "other providers must be preserved byte-for-byte"
+        );
+        assert_eq!(
+            persisted.providers.get("main").unwrap().models,
+            vec!["m1".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn future_timestamp_counts_as_fresh() {
+        use wiremock::MockServer;
+
+        let server = MockServer::start().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache_path = dir.path().join("models-cache.json");
+        let mut file = fresh_file(1_000_000, &["m1"]);
+        // Clock skew: the entry was written "in the future".
+        file.providers.get_mut("main").unwrap().fetched_at_unix = 1_000_000 + 3_600;
+        write_cache(&cache_path, &file);
+
+        let (models, from_cache) = list_models_cached(
+            &cfg(&server.uri()),
+            "main",
+            None,
+            &cache_path,
+            1_000_000,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["m1"]
+        );
+        assert!(from_cache);
+    }
+}

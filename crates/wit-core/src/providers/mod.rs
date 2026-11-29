@@ -3,6 +3,7 @@
 pub mod anthropic;
 pub mod gemini;
 mod http;
+pub mod models_cache;
 pub mod openai;
 pub mod preset;
 pub mod sse;
@@ -15,6 +16,9 @@ use crate::secrets::SecretString;
 
 pub use anthropic::AnthropicProvider;
 pub use gemini::GeminiProvider;
+pub use models_cache::{
+    CachedModels, MODELS_CACHE_VERSION, MODELS_TTL_SECS, ModelsCacheFile, list_models_cached,
+};
 pub use openai::OpenAiProvider;
 pub use preset::{ProviderPreset, preset, presets};
 pub use sse::{SseDecoder, SseEvent};

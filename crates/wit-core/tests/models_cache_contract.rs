@@ -1,0 +1,337 @@
+//! Independent contract tests for Task 8: model-list cache with TTL and
+//! stale fallback.
+//!
+//! Written from `task-8-brief.md` and `task-8-b-contract.md`, not from the
+//! implementation (package A owns `src/`). The exact interface under test
+//! is: `MODELS_TTL_SECS: u64 = 86_400`,
+//! `ModelsCacheFile { version: u32, providers: BTreeMap<String, CachedModels> }`,
+//! `CachedModels { fetched_at_unix: u64, models: Vec<String> }`, and
+//! `async fn list_models_cached(cfg: &ProviderConfig, provider_id: &str,
+//! key: Option<SecretString>, cache_path: &Path, now_unix: u64, force: bool)
+//! -> Result<(Vec<ModelInfo>, bool)>` where the bool is `from_cache`.
+//!
+//! Assumptions (also recorded in `task-8-b-report.md`):
+//! - The items above are re-exported from the `wit_core` root.
+//! - `ModelInfo { id: String }` and `ProviderClient::build` / `list_models`
+//!   behave as in Task 4 (fresh fetch issues `GET {base_url}/models`,
+//!   OpenAI-compatible `{"data": [{"id": ...}]}` body).
+//! - Fresh means `now_unix - fetched_at_unix <= MODELS_TTL_SECS` (the exact
+//!   TTL boundary is still fresh); `force = true` always hits the network.
+//! - All tests use explicit `now_unix`; no real network, no env mutation.
+//! - Public structs serialize with the field names from the brief
+//!   (`version`, `providers`, `fetched_at_unix`, `models`) and schema
+//!   version 1.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+use wit_core::{
+    ApiKeySource, CachedModels, MODELS_TTL_SECS, ModelInfo, ModelsCacheFile, ProviderConfig,
+    ProviderKind, WitError, list_models_cached,
+};
+
+/// Fixed instant used as `now_unix` by every test (2023-11-14T22:13:20Z).
+const NOW: u64 = 1_700_000_000;
+
+/// Provider id used by most tests.
+const PROVIDER_ID: &str = "contract-provider";
+
+/// A provider config pointing at `server` with the `/v1` version segment, so
+/// a network fetch must request `GET /v1/models`.
+fn mock_cfg(server: &MockServer) -> ProviderConfig {
+    ProviderConfig {
+        kind: ProviderKind::OpenAiCompat,
+        label: "contract-test".to_string(),
+        base_url: format!("{}/v1", server.uri()),
+        model: "test-model".to_string(),
+        api_key: ApiKeySource::None,
+        context_window: None,
+        max_output_tokens: 4096,
+        headers: BTreeMap::new(),
+    }
+}
+
+/// OpenAI-compatible models body for `ids`.
+fn models_body(ids: &[&str]) -> serde_json::Value {
+    let data: Vec<serde_json::Value> = ids.iter().map(|id| serde_json::json!({"id": id})).collect();
+    serde_json::json!({"data": data})
+}
+
+/// Mount a `GET /v1/models` mock returning `ids` with status 200.
+async fn mock_models_ok(server: &MockServer, ids: &[&str]) {
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(models_body(ids)))
+        .mount(server)
+        .await;
+}
+
+/// Mount a `GET /v1/models` mock returning HTTP 500.
+async fn mock_models_500(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+        .mount(server)
+        .await;
+}
+
+/// Write `file` to `path` as JSON.
+fn write_cache(path: &Path, file: &ModelsCacheFile) {
+    let text = serde_json::to_string(file).expect("cache file serializes");
+    std::fs::write(path, text).expect("seed cache file writes");
+}
+
+/// Read the cache file at `path` back through the public structs.
+fn read_cache(path: &Path) -> ModelsCacheFile {
+    let text = std::fs::read_to_string(path).expect("cache file was persisted");
+    serde_json::from_str(&text).expect("cache file parses via public structs")
+}
+
+/// Seed a single-provider cache entry and return its path inside a temp dir
+/// that must be kept alive for the duration of the test.
+fn seed_cache(dir: &tempfile::TempDir, provider: &str, age_secs: u64, ids: &[&str]) -> PathBuf {
+    let path = dir.path().join("models.json");
+    let mut providers = BTreeMap::new();
+    providers.insert(
+        provider.to_string(),
+        CachedModels {
+            fetched_at_unix: NOW - age_secs,
+            models: ids.iter().map(ToString::to_string).collect(),
+        },
+    );
+    write_cache(
+        &path,
+        &ModelsCacheFile {
+            version: 1,
+            providers,
+        },
+    );
+    path
+}
+
+fn ids_of(models: &[ModelInfo]) -> Vec<&str> {
+    models.iter().map(|m| m.id.as_str()).collect()
+}
+
+#[test]
+fn ttl_is_24_hours() {
+    assert_eq!(MODELS_TTL_SECS, 86_400);
+}
+
+#[tokio::test]
+async fn fresh_cache_avoids_http() {
+    let server = MockServer::start().await;
+    // No mock is mounted: any HTTP request would 404 and fail or fall back,
+    // so the received-request count below is the real assertion.
+    let dir = tempfile::tempdir().expect("temp dir works");
+    let path = seed_cache(&dir, PROVIDER_ID, 100, &["cached-a", "cached-b"]);
+
+    let (models, from_cache) =
+        list_models_cached(&mock_cfg(&server), PROVIDER_ID, None, &path, NOW, false)
+            .await
+            .expect("fresh cache hits");
+    assert!(from_cache, "fresh entry must come from cache");
+    assert_eq!(ids_of(&models), ["cached-a", "cached-b"]);
+
+    let received = server.received_requests().await.unwrap_or_default();
+    assert!(
+        received.is_empty(),
+        "fresh cache must avoid HTTP, got {} request(s)",
+        received.len()
+    );
+}
+
+#[tokio::test]
+async fn stale_cache_fetches_and_persists() {
+    let server = MockServer::start().await;
+    mock_models_ok(&server, &["fresh-b", "fresh-a"]).await;
+    let dir = tempfile::tempdir().expect("temp dir works");
+    let path = seed_cache(&dir, PROVIDER_ID, 90_000, &["stale"]);
+
+    let (models, from_cache) =
+        list_models_cached(&mock_cfg(&server), PROVIDER_ID, None, &path, NOW, false)
+            .await
+            .expect("stale cache refetches");
+    assert!(!from_cache, "refetch must not be marked from_cache");
+    // Provider listing sorts and dedups (Task 4 contract).
+    assert_eq!(ids_of(&models), ["fresh-a", "fresh-b"]);
+
+    let stored = read_cache(&path);
+    let entry = stored
+        .providers
+        .get(PROVIDER_ID)
+        .expect("provider entry persisted");
+    assert_eq!(entry.fetched_at_unix, NOW);
+    assert_eq!(
+        entry.models,
+        vec!["fresh-a".to_string(), "fresh-b".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn fetch_failure_falls_back_to_stale_cache() {
+    let server = MockServer::start().await;
+    mock_models_500(&server).await;
+    let dir = tempfile::tempdir().expect("temp dir works");
+    let path = seed_cache(&dir, PROVIDER_ID, 90_000, &["stale-a", "stale-b"]);
+
+    let (models, from_cache) =
+        list_models_cached(&mock_cfg(&server), PROVIDER_ID, None, &path, NOW, false)
+            .await
+            .expect("stale fallback must not error");
+    assert!(from_cache, "fallback must be marked from_cache");
+    assert_eq!(ids_of(&models), ["stale-a", "stale-b"]);
+}
+
+#[tokio::test]
+async fn fetch_failure_without_cache_is_an_error() {
+    let server = MockServer::start().await;
+    mock_models_500(&server).await;
+    let dir = tempfile::tempdir().expect("temp dir works");
+    let path = dir.path().join("models.json");
+
+    let err = list_models_cached(&mock_cfg(&server), PROVIDER_ID, None, &path, NOW, false)
+        .await
+        .expect_err("500 with no cache must fail");
+    assert!(
+        matches!(err, WitError::Provider(_)),
+        "must be WitError::Provider, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn missing_cache_file_fetches_from_network() {
+    let server = MockServer::start().await;
+    mock_models_ok(&server, &["m1"]).await;
+    let dir = tempfile::tempdir().expect("temp dir works");
+    let path = dir.path().join("models.json");
+    assert!(!path.exists(), "precondition: no cache file");
+
+    let (models, from_cache) =
+        list_models_cached(&mock_cfg(&server), PROVIDER_ID, None, &path, NOW, false)
+            .await
+            .expect("missing cache must fetch");
+    assert!(!from_cache, "network fetch must not be marked from_cache");
+    assert_eq!(ids_of(&models), ["m1"]);
+    let stored = read_cache(&path);
+    assert_eq!(stored.providers[PROVIDER_ID].fetched_at_unix, NOW);
+}
+
+#[tokio::test]
+async fn corrupt_cache_file_behaves_like_empty_cache() {
+    let server = MockServer::start().await;
+    mock_models_ok(&server, &["m1"]).await;
+    let dir = tempfile::tempdir().expect("temp dir works");
+    let path = dir.path().join("models.json");
+    std::fs::write(&path, "{ not valid json").expect("corrupt seed writes");
+
+    let (models, from_cache) =
+        list_models_cached(&mock_cfg(&server), PROVIDER_ID, None, &path, NOW, false)
+            .await
+            .expect("corrupt cache must not error");
+    assert!(!from_cache, "corrupt cache must fetch, not serve cache");
+    assert_eq!(ids_of(&models), ["m1"]);
+}
+
+#[tokio::test]
+async fn other_providers_are_preserved_on_refresh() {
+    let server = MockServer::start().await;
+    mock_models_ok(&server, &["new-a"]).await;
+    let dir = tempfile::tempdir().expect("temp dir works");
+    let path = dir.path().join("models.json");
+    let mut providers = BTreeMap::new();
+    providers.insert(
+        "a".to_string(),
+        CachedModels {
+            fetched_at_unix: NOW - 90_000,
+            models: vec!["old-a".to_string()],
+        },
+    );
+    providers.insert(
+        "b".to_string(),
+        CachedModels {
+            fetched_at_unix: NOW - 100,
+            models: vec!["keep-b".to_string()],
+        },
+    );
+    write_cache(
+        &path,
+        &ModelsCacheFile {
+            version: 1,
+            providers,
+        },
+    );
+
+    let (models, from_cache) = list_models_cached(&mock_cfg(&server), "a", None, &path, NOW, false)
+        .await
+        .expect("refresh of a works");
+    assert!(!from_cache);
+    assert_eq!(ids_of(&models), ["new-a"]);
+
+    let stored = read_cache(&path);
+    assert_eq!(stored.providers["a"].models, vec!["new-a".to_string()]);
+    assert_eq!(stored.providers["a"].fetched_at_unix, NOW);
+    assert_eq!(stored.providers["b"].models, vec!["keep-b".to_string()]);
+    assert_eq!(stored.providers["b"].fetched_at_unix, NOW - 100);
+}
+
+#[tokio::test]
+async fn force_true_bypasses_fresh_cache() {
+    let server = MockServer::start().await;
+    mock_models_ok(&server, &["live"]).await;
+    let dir = tempfile::tempdir().expect("temp dir works");
+    let path = seed_cache(&dir, PROVIDER_ID, 100, &["cached"]);
+
+    let (models, from_cache) =
+        list_models_cached(&mock_cfg(&server), PROVIDER_ID, None, &path, NOW, true)
+            .await
+            .expect("force refresh works");
+    assert!(!from_cache, "force must hit the network");
+    assert_eq!(ids_of(&models), ["live"]);
+
+    let received = server.received_requests().await.unwrap_or_default();
+    assert_eq!(received.len(), 1, "force must issue exactly one request");
+}
+
+#[tokio::test]
+async fn exact_ttl_boundary_is_still_fresh() {
+    let server = MockServer::start().await;
+    // No mock: any HTTP request would 404, so success proves no fetch.
+    let dir = tempfile::tempdir().expect("temp dir works");
+    let path = seed_cache(&dir, PROVIDER_ID, MODELS_TTL_SECS, &["edge"]);
+
+    let (models, from_cache) =
+        list_models_cached(&mock_cfg(&server), PROVIDER_ID, None, &path, NOW, false)
+            .await
+            .expect("boundary-age cache hits");
+    assert!(from_cache, "age == TTL must still count as fresh");
+    assert_eq!(ids_of(&models), ["edge"]);
+
+    let received = server.received_requests().await.unwrap_or_default();
+    assert!(
+        received.is_empty(),
+        "boundary-fresh cache must avoid HTTP, got {} request(s)",
+        received.len()
+    );
+}
+
+#[tokio::test]
+async fn cache_write_failure_still_returns_fresh_models() {
+    let server = MockServer::start().await;
+    mock_models_ok(&server, &["live"]).await;
+    // Portable unwritable location: `path` is a child of a regular file, so
+    // no implementation can create or write it on any platform.
+    let dir = tempfile::tempdir().expect("temp dir works");
+    let blocker = dir.path().join("blocker");
+    std::fs::write(&blocker, b"not a directory").expect("blocker file writes");
+    let path = blocker.join("models.json");
+
+    let (models, from_cache) =
+        list_models_cached(&mock_cfg(&server), PROVIDER_ID, None, &path, NOW, false)
+            .await
+            .expect("unwritable cache must still return fresh models");
+    assert!(!from_cache);
+    assert_eq!(ids_of(&models), ["live"]);
+}
