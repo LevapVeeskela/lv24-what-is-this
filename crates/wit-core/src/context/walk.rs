@@ -53,7 +53,7 @@ pub struct WalkedFile {
 pub struct WalkResult {
     /// The selected roots, preserved as passed.
     pub roots: Vec<PathBuf>,
-    /// Classified files, sorted by `relative` (case-sensitive, stable).
+    /// Classified files, sorted by `(relative, absolute)`.
     pub files: Vec<WalkedFile>,
 }
 
@@ -83,8 +83,10 @@ const SNIFF_LEN: u64 = 8192;
 ///
 /// Missing selections are an error naming the path. Directly selected files
 /// are always listed and classified; directories are traversed with ignore
-/// rules applied. Results are deduplicated by canonical path and sorted by
-/// `relative`.
+/// rules applied. Results are sorted by `(relative, absolute)` and then
+/// deduplicated: regular and followed entries collapse onto their canonical
+/// target, while non-followed symlinks keep their own unresolved path so a
+/// link and its target both survive.
 pub fn walk(paths: &[PathBuf], cfg: &ContextConfig) -> Result<WalkResult> {
     for path in paths {
         if std::fs::symlink_metadata(path).is_err() {
@@ -99,14 +101,6 @@ pub fn walk(paths: &[PathBuf], cfg: &ContextConfig) -> Result<WalkResult> {
     let secrets = build_secret_matcher()?;
 
     let mut files: Vec<WalkedFile> = Vec::new();
-    let mut seen: HashSet<PathBuf> = HashSet::new();
-    let mut push = |walked: WalkedFile| {
-        if is_duplicate(&mut seen, dedupe_key(&walked.absolute)) {
-            return;
-        }
-        files.push(walked);
-    };
-
     for root in paths {
         if is_symlink(root) && !cfg.follow_symlinks {
             let absolute = absolutize(root);
@@ -114,7 +108,7 @@ pub fn walk(paths: &[PathBuf], cfg: &ContextConfig) -> Result<WalkResult> {
             let bytes = std::fs::symlink_metadata(root)
                 .map(|meta| meta.len())
                 .unwrap_or(0);
-            push(WalkedFile {
+            files.push(WalkedFile {
                 absolute,
                 relative,
                 bytes,
@@ -125,22 +119,43 @@ pub fn walk(paths: &[PathBuf], cfg: &ContextConfig) -> Result<WalkResult> {
         if std::fs::metadata(root).is_ok_and(|meta| meta.is_file()) {
             let absolute = absolutize(root);
             let relative = file_name(root);
-            push(classify_file(&absolute, &relative, cfg, &extra, &secrets));
+            files.push(classify_file(&absolute, &relative, cfg, &extra, &secrets));
             continue;
         }
-        for walked in walk_dir(root, cfg, &extra, &secrets) {
-            push(walked);
+        if cfg.skip_secret_files && secret_root(root, &secrets) {
+            // An explicitly selected secret directory yields no files.
+            continue;
         }
+        files.extend(walk_dir(root, cfg, &extra, &secrets));
     }
 
     files.sort_by(|left, right| {
         (left.relative.as_str(), left.absolute.as_path())
             .cmp(&(right.relative.as_str(), right.absolute.as_path()))
     });
+    let mut seen: HashSet<DedupeKey> = HashSet::new();
+    files.retain(|walked| {
+        let key = if walked.status == WalkStatus::Symlink {
+            DedupeKey::Link(walked.absolute.clone())
+        } else {
+            DedupeKey::Target(dedupe_key(&walked.absolute))
+        };
+        seen.insert(key)
+    });
+
     Ok(WalkResult {
         roots: paths.to_vec(),
         files,
     })
+}
+
+/// Dedupe key: regular and followed entries collapse onto their canonical
+/// target; non-followed symlinks keep their own unresolved path so a link
+/// and its target both survive instead of collapsing order-dependently.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum DedupeKey {
+    Link(PathBuf),
+    Target(PathBuf),
 }
 
 /// Walk a single directory root, classifying files but not the root itself.
@@ -179,11 +194,21 @@ fn walk_dir(
                 return true;
             }
             let path = entry.path();
-            if is_symlink(path) {
-                // Never prune symlinks here; the classifier decides.
+            let link = is_symlink(path);
+            if link && !follow {
+                // Non-followed symlinks are never pruned here; the
+                // classifier lists them as Symlink.
                 return true;
             }
-            if !entry.file_type().is_some_and(|kind| kind.is_dir()) {
+            // When following, a symlink may be a directory: resolve it the
+            // same way the walker descends (`Path::is_dir` follows links)
+            // so symlinked `target`/`.ssh` directories are pruned too.
+            let is_dir = if link {
+                path.is_dir()
+            } else {
+                entry.file_type().is_some_and(|kind| kind.is_dir())
+            };
+            if !is_dir {
                 return true;
             }
             let name = file_name(path);
@@ -256,19 +281,18 @@ fn classify_file(
     }
 
     // Secret and extra-ignore checks happen before any content is read.
-    let name = file_name(absolute);
-    let secret = cfg.skip_secret_files && matches(secrets, &name, relative);
-    let ignored = matches(extra, &name, relative);
-    if secret || ignored {
+    // With `skip_secret_files = false` secret matching is disabled entirely.
+    if cfg.skip_secret_files && secret_match(absolute, relative, secrets) {
         let bytes = std::fs::metadata(absolute)
             .map(|meta| meta.len())
             .unwrap_or(0);
-        let status = if secret {
-            WalkStatus::Secret
-        } else {
-            WalkStatus::Ignored
-        };
-        return sized(bytes, status);
+        return sized(bytes, WalkStatus::Secret);
+    }
+    if matches(extra, &file_name(absolute), relative) {
+        let bytes = std::fs::metadata(absolute)
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        return sized(bytes, WalkStatus::Ignored);
     }
 
     let bytes = match std::fs::metadata(absolute) {
@@ -286,6 +310,43 @@ fn classify_file(
         },
         Err(_) => sized(bytes, WalkStatus::Unreadable),
     }
+}
+
+/// True when the file is secret: the link-side name/relative matches, or the
+/// resolved target's file name or any ancestor directory name matches (a
+/// followed `notes.txt -> ~/.ssh/id_rsa`), or an unresolved ancestor does
+/// (a directly selected `~/.ssh/config`).
+fn secret_match(absolute: &Path, relative: &str, secrets: &GlobSet) -> bool {
+    if matches(secrets, &file_name(absolute), relative) {
+        return true;
+    }
+    if absolute.ancestors().skip(1).any(|ancestor| {
+        let name = file_name(ancestor);
+        !name.is_empty() && secrets.is_match(&name)
+    }) {
+        return true;
+    }
+    if let Ok(target) = std::fs::canonicalize(absolute)
+        && secret_components(&target, secrets)
+    {
+        return true;
+    }
+    false
+}
+
+/// True when the selected root is itself secret-named or sits under (or
+/// resolves into) a secret directory.
+fn secret_root(root: &Path, secrets: &GlobSet) -> bool {
+    if secret_components(root, secrets) {
+        return true;
+    }
+    std::fs::canonicalize(root).is_ok_and(|target| secret_components(&target, secrets))
+}
+
+/// True when the file name or any ancestor directory name matches.
+fn secret_components(path: &Path, secrets: &GlobSet) -> bool {
+    path.components()
+        .any(|component| secrets.is_match(component.as_os_str().to_string_lossy().as_ref()))
 }
 
 /// Build a [`GlobSet`] from glob pattern strings.
@@ -353,14 +414,9 @@ fn head_contains_nul(file: std::fs::File) -> std::io::Result<bool> {
     Ok(head.contains(&0))
 }
 
-/// Key used to deduplicate files that resolve to the same target.
+/// Canonical target used to deduplicate regular and followed entries.
 fn dedupe_key(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| absolutize(path))
-}
-
-/// True when `key` was already seen.
-fn is_duplicate(seen: &mut HashSet<PathBuf>, key: PathBuf) -> bool {
-    !seen.insert(key)
 }
 
 #[cfg(test)]
@@ -483,5 +539,179 @@ mod tests {
         };
         let result = walk(&[root.to_path_buf()], &enabled).unwrap();
         assert_eq!(status_of(&result, "link.txt"), Some(WalkStatus::Text));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_and_target_both_survive_regardless_of_selection_order() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        fs::write(root.join("real.txt"), "real\n").unwrap();
+        symlink(root.join("real.txt"), root.join("link.txt")).unwrap();
+
+        let disabled = ContextConfig {
+            follow_symlinks: false,
+            ..ContextConfig::default()
+        };
+        let from_root = walk(std::slice::from_ref(&root), &disabled).unwrap();
+        assert_eq!(status_of(&from_root, "link.txt"), Some(WalkStatus::Symlink));
+        assert_eq!(status_of(&from_root, "real.txt"), Some(WalkStatus::Text));
+
+        // Selection order must not decide which entry survives.
+        let link_first = walk(&[root.join("link.txt"), root.join("real.txt")], &disabled).unwrap();
+        let real_first = walk(&[root.join("real.txt"), root.join("link.txt")], &disabled).unwrap();
+        assert_eq!(link_first.files, real_first.files);
+        assert_eq!(
+            status_of(&link_first, "link.txt"),
+            Some(WalkStatus::Symlink)
+        );
+        assert_eq!(status_of(&link_first, "real.txt"), Some(WalkStatus::Text));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_ignored_and_secret_directories_are_pruned_when_following() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        fs::create_dir(root.join("real-src")).unwrap();
+        fs::write(root.join("real-src").join("inner.txt"), "inner\n").unwrap();
+        fs::create_dir(root.join("ssh-src")).unwrap();
+        fs::write(root.join("ssh-src").join("config"), "Host x\n").unwrap();
+        // Link names match the prune globs (`target` is a default
+        // extra-ignore; `.ssh` is a secret glob).
+        symlink(root.join("real-src"), root.join("target")).unwrap();
+        symlink(root.join("ssh-src"), root.join(".ssh")).unwrap();
+
+        let enabled = ContextConfig {
+            follow_symlinks: true,
+            ..ContextConfig::default()
+        };
+        let result = walk(std::slice::from_ref(&root), &enabled).unwrap();
+        for walked in &result.files {
+            let rel = walked.relative.as_str();
+            assert!(
+                !rel.starts_with("target/") && rel != "target",
+                "followed `target` symlink must be pruned; got {rel}"
+            );
+            assert!(
+                !rel.starts_with(".ssh/") && rel != ".ssh",
+                "followed `.ssh` symlink must be pruned; got {rel}"
+            );
+        }
+        assert_eq!(
+            status_of(&result, "real-src/inner.txt"),
+            Some(WalkStatus::Text)
+        );
+
+        let disabled = ContextConfig {
+            follow_symlinks: false,
+            ..ContextConfig::default()
+        };
+        let result = walk(std::slice::from_ref(&root), &disabled).unwrap();
+        assert_eq!(status_of(&result, "target"), Some(WalkStatus::Symlink));
+        assert_eq!(status_of(&result, ".ssh"), Some(WalkStatus::Symlink));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn link_to_secret_target_is_secret_when_following() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let outside = tempfile::tempdir().unwrap();
+        fs::create_dir(outside.path().join(".ssh")).unwrap();
+        fs::write(outside.path().join("id_rsa"), "fake-key\n").unwrap();
+        fs::write(outside.path().join(".ssh").join("config"), "Host x\n").unwrap();
+        // Target file name matches (`id_rsa`) and target ancestor matches
+        // (`.ssh`), while neither link name does.
+        symlink(outside.path().join("id_rsa"), root.join("keylink")).unwrap();
+        symlink(
+            outside.path().join(".ssh").join("config"),
+            root.join("agent"),
+        )
+        .unwrap();
+
+        let enabled = ContextConfig {
+            follow_symlinks: true,
+            ..ContextConfig::default()
+        };
+        let result = walk(std::slice::from_ref(&root), &enabled).unwrap();
+        assert_eq!(status_of(&result, "keylink"), Some(WalkStatus::Secret));
+        assert_eq!(status_of(&result, "agent"), Some(WalkStatus::Secret));
+
+        let disabled = ContextConfig {
+            follow_symlinks: false,
+            ..ContextConfig::default()
+        };
+        let result = walk(std::slice::from_ref(&root), &disabled).unwrap();
+        assert_eq!(status_of(&result, "keylink"), Some(WalkStatus::Symlink));
+        assert_eq!(status_of(&result, "agent"), Some(WalkStatus::Symlink));
+    }
+
+    #[test]
+    fn explicit_secret_directory_yields_no_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = dir.path().join(".ssh");
+        fs::create_dir(&ssh).unwrap();
+        fs::write(ssh.join("config"), "Host example\n").unwrap();
+
+        let cfg = ContextConfig::default();
+        assert!(cfg.skip_secret_files);
+        let result = walk(std::slice::from_ref(&ssh), &cfg).unwrap();
+        assert_eq!(result.roots, vec![ssh]);
+        assert!(
+            result.files.is_empty(),
+            "explicit .ssh selection must yield no files; got: {:?}",
+            result
+                .files
+                .iter()
+                .map(|file| &file.relative)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn explicit_file_under_secret_ancestor_is_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = dir.path().join(".ssh");
+        fs::create_dir(&ssh).unwrap();
+        let file = ssh.join("config");
+        fs::write(&file, "Host example\n").unwrap();
+
+        let cfg = ContextConfig::default();
+        assert!(cfg.skip_secret_files);
+        let result = walk(std::slice::from_ref(&file), &cfg).unwrap();
+        assert_eq!(result.files.len(), 1);
+        assert_eq!(result.files[0].relative, "config");
+        assert_eq!(result.files[0].status, WalkStatus::Secret);
+    }
+
+    #[test]
+    fn skip_secret_files_false_lists_secret_paths_as_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = dir.path().join(".ssh");
+        fs::create_dir(&ssh).unwrap();
+        fs::write(ssh.join("config"), "Host example\n").unwrap();
+        fs::write(dir.path().join(".env"), "SECRET=1\n").unwrap();
+
+        let cfg = ContextConfig {
+            skip_secret_files: false,
+            ..ContextConfig::default()
+        };
+        // Secret matching is disabled entirely: directory, file under a
+        // secret ancestor, and secret-named file are all listed as Text.
+        let from_dir = walk(std::slice::from_ref(&ssh), &cfg).unwrap();
+        assert_eq!(status_of(&from_dir, "config"), Some(WalkStatus::Text));
+
+        let from_file = walk(std::slice::from_ref(&ssh.join("config")), &cfg).unwrap();
+        assert_eq!(status_of(&from_file, "config"), Some(WalkStatus::Text));
+
+        let env = walk(std::slice::from_ref(&dir.path().join(".env")), &cfg).unwrap();
+        assert_eq!(status_of(&env, ".env"), Some(WalkStatus::Text));
     }
 }

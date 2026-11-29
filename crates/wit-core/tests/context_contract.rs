@@ -312,3 +312,174 @@ fn roots_preserve_the_selected_roots() {
     let result = walk(&wanted, &cfg).unwrap();
     assert_eq!(result.roots, wanted);
 }
+
+#[cfg(unix)]
+#[test]
+fn symlink_and_target_are_both_listed_when_not_followed() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    fs::write(root.join("real.txt"), "real content\n").unwrap();
+    symlink(root.join("real.txt"), root.join("link.txt")).unwrap();
+
+    let cfg = test_config(&default_ignores_plus(&[]));
+    let result = walk(std::slice::from_ref(&root), &cfg).unwrap();
+
+    // Order-independent: both entries must be present with their own status.
+    let real = by_relative(&result, "real.txt");
+    assert!(
+        matches!(real.status, WalkStatus::Text),
+        "symlink target must be Text"
+    );
+    let link = by_relative(&result, "link.txt");
+    assert!(
+        matches!(link.status, WalkStatus::Symlink),
+        "link.txt must be Symlink when follow_symlinks=false"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn followed_symlinked_ignored_directory_is_pruned() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    fs::create_dir_all(root.join("real-dir")).unwrap();
+    fs::write(root.join("real-dir").join("inner.txt"), "inner\n").unwrap();
+    symlink(root.join("real-dir"), root.join("target")).unwrap();
+
+    let mut cfg = test_config(&default_ignores_plus(&["target"]));
+    cfg.follow_symlinks = true;
+    let result = walk(std::slice::from_ref(&root), &cfg).unwrap();
+
+    // Nothing may be listed through the ignored `target` symlink path.
+    assert!(
+        result
+            .files
+            .iter()
+            .all(|f| norm(&f.relative) != "target" && !norm(&f.relative).starts_with("target/")),
+        "followed symlinked ignored dir must be pruned; got: {:?}",
+        result.files.iter().map(|f| &f.relative).collect::<Vec<_>>()
+    );
+    // Sanity: the real directory itself is still walked.
+    let inner = by_relative(&result, "real-dir/inner.txt");
+    assert!(matches!(inner.status, WalkStatus::Text));
+}
+
+#[cfg(unix)]
+#[test]
+fn followed_symlink_to_secret_target_is_secret() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    fs::write(root.join("id_rsa"), "fake-private-key\n").unwrap();
+    symlink(root.join("id_rsa"), root.join("notes.txt")).unwrap();
+
+    let mut cfg = test_config(&default_ignores_plus(&[]));
+    cfg.follow_symlinks = true;
+    let result = walk(std::slice::from_ref(&root), &cfg).unwrap();
+
+    let notes = by_relative(&result, "notes.txt");
+    assert!(
+        matches!(notes.status, WalkStatus::Secret),
+        "symlink resolving to a secret target must be Secret, not Text"
+    );
+}
+
+#[test]
+fn explicit_secret_directory_yields_no_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ssh = tmp.path().join(".ssh");
+    fs::create_dir_all(&ssh).unwrap();
+    fs::write(ssh.join("config"), "Host example\n").unwrap();
+
+    let cfg = test_config(&default_ignores_plus(&[]));
+    assert!(cfg.skip_secret_files);
+    let result = walk(std::slice::from_ref(&ssh), &cfg).unwrap();
+    assert_eq!(result.roots, vec![ssh.clone()]);
+    assert!(
+        result.files.is_empty(),
+        "explicit .ssh selection must yield no files; got: {:?}",
+        result.files.iter().map(|f| &f.relative).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn explicit_secret_file_is_secret() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ssh = tmp.path().join(".ssh");
+    fs::create_dir_all(&ssh).unwrap();
+    let file = ssh.join("config");
+    fs::write(&file, "Host example\n").unwrap();
+
+    let cfg = test_config(&default_ignores_plus(&[]));
+    assert!(cfg.skip_secret_files);
+    let result = walk(std::slice::from_ref(&file), &cfg).unwrap();
+    assert_eq!(result.files.len(), 1);
+    assert_eq!(norm(&result.files[0].relative), "config");
+    assert!(
+        matches!(result.files[0].status, WalkStatus::Secret),
+        "directly selected secret file must be Secret"
+    );
+}
+
+#[test]
+fn skip_secret_files_false_includes_secret_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ssh = tmp.path().join(".ssh");
+    fs::create_dir_all(&ssh).unwrap();
+    let file = ssh.join("config");
+    fs::write(&file, "Host example\n").unwrap();
+
+    let mut cfg = test_config(&default_ignores_plus(&[]));
+    cfg.skip_secret_files = false;
+    let result = walk(std::slice::from_ref(&file), &cfg).unwrap();
+    assert_eq!(result.files.len(), 1);
+    assert!(
+        matches!(result.files[0].status, WalkStatus::Text),
+        "with skip_secret_files=false the opt-out must be honored (Text)"
+    );
+}
+
+#[test]
+fn secret_filename_table_is_classified_secret() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    // File-shaped entries from the spec secret-glob list.
+    let names = [
+        ".env",
+        ".env.local",
+        "cert.pem",
+        "key.key",
+        "bundle.p12",
+        "bundle.pfx",
+        "id_rsa",
+        "id_ed25519",
+        ".npmrc",
+        ".pypirc",
+        "credentials",
+    ];
+    for name in names {
+        fs::write(root.join(name), "sensitive\n").unwrap();
+    }
+
+    let cfg = test_config(&default_ignores_plus(&[]));
+    assert!(cfg.skip_secret_files);
+    let result = walk(std::slice::from_ref(&root), &cfg).unwrap();
+    assert_eq!(
+        result.files.len(),
+        names.len(),
+        "every secret-named file must be listed (as Secret), got: {:?}",
+        result.files.iter().map(|f| &f.relative).collect::<Vec<_>>()
+    );
+    for name in names {
+        let file = by_relative(&result, name);
+        assert!(
+            matches!(file.status, WalkStatus::Secret),
+            "{name} must be Secret"
+        );
+    }
+}
