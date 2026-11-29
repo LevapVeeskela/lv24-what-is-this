@@ -18,7 +18,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use wit_core::{ApiKeySource, AppPaths, Config, ProviderConfig, ProviderKind, WitError};
 
@@ -337,4 +337,95 @@ fn api_key_source_string_serde_round_trip() {
 fn api_key_source_rejects_empty_env_name() {
     assert!(serde_json::from_str::<ApiKeySource>("\"env:\"").is_err());
     assert!(serde_json::from_str::<ApiKeySource>("\"env\"").is_err());
+}
+
+#[test]
+fn from_config_file_preserves_custom_name() {
+    let paths = AppPaths::from_config_file(Path::new("/cfg/custom.toml"));
+    assert_same_path(paths.config_file(), "/cfg/custom.toml", "config_file");
+    assert_same_path(paths.cache_dir, "/cfg/cache", "cache_dir");
+}
+
+#[test]
+fn platform_layout_matches_spec() {
+    let paths = AppPaths::discover().expect("discover must succeed");
+    #[cfg(target_os = "windows")]
+    let tail: PathBuf = ["LV24", "WhatIsThis", "config.toml"].iter().collect();
+    #[cfg(target_os = "linux")]
+    let tail: PathBuf = ["what-is-this", "config.toml"].iter().collect();
+    #[cfg(target_os = "macos")]
+    let tail: PathBuf = ["by.lv24.what-is-this", "config.toml"].iter().collect();
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    let tail: PathBuf = ["config.toml"].iter().collect();
+    assert!(
+        paths.config_file().ends_with(&tail),
+        "discovered config path {} does not end with {}",
+        paths.config_file().display(),
+        tail.display()
+    );
+}
+
+const USER_CONFIG_KEYRING_A: &str = r#"
+version = 1
+default_provider = "a"
+
+[providers.a]
+kind = "openai_compat"
+label = "Provider A"
+base_url = "https://api.example.com/v1"
+model = "model-a"
+api_key = "keyring"
+"#;
+
+#[test]
+fn project_overlay_preserves_user_api_key() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config_dir = tmp.path().join("user-config");
+    let paths = AppPaths::with_roots(config_dir.clone(), tmp.path().join("user-cache"));
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(config_dir.join("config.toml"), USER_CONFIG_KEYRING_A).unwrap();
+
+    let work = tmp.path().join("work");
+    fs::create_dir_all(&work).unwrap();
+    fs::write(
+        work.join(".what-is-this.toml"),
+        "[providers.a]\nmodel = \"model-b\"\n",
+    )
+    .unwrap();
+
+    let loaded = Config::load(&paths, &work).unwrap();
+    let provider = loaded
+        .config
+        .providers
+        .get("a")
+        .expect("provider a must survive the overlay");
+    assert_eq!(provider.model, "model-b");
+    assert_eq!(provider.api_key, ApiKeySource::Keyring);
+    assert_eq!(provider.base_url, "https://api.example.com/v1");
+}
+
+#[test]
+fn project_config_rejects_menu_section() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = AppPaths::with_roots(tmp.path().join("user-config"), tmp.path().join("cache"));
+
+    let work = tmp.path().join("work");
+    fs::create_dir_all(&work).unwrap();
+    fs::write(work.join(".what-is-this.toml"), "[menu]\nenabled = false\n").unwrap();
+
+    let result = Config::load(&paths, &work);
+    assert!(
+        result.is_err(),
+        "project config with [menu] must fail to load"
+    );
+}
+
+#[test]
+fn validation_rejects_version_2() {
+    let mut cfg = single_provider_config("a");
+    cfg.version = 2;
+    assert!(
+        matches!(cfg.validate(), Err(WitError::Config(_))),
+        "version != 1 must fail with WitError::Config"
+    );
 }

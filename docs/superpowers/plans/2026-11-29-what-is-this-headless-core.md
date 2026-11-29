@@ -281,7 +281,7 @@ Expected: FAIL — `Config` does not exist yet.
 
 - [ ] **Step 3: Implement paths and the config model**
 
-`paths.rs` uses `directories::ProjectDirs::from("by", "LV24", "WhatIsThis")`. `WIT_CONFIG_DIR` overrides the config root and puts the cache in `<root>/cache`; `AppPaths::from_config_file(path)` sets the cache to `<parent>/cache`. Config paths: `config.toml`, `menu-cache.json`, `models-cache.json`, `updates/`.
+`paths.rs` composes the roots explicitly with `directories::BaseDirs` so they match spec §8: Windows config `%APPDATA%\LV24\WhatIsThis`, cache `%LOCALAPPDATA%\LV24\WhatIsThis`; macOS `~/Library/Application Support/by.lv24.what-is-this`, cache `~/Library/Caches/by.lv24.what-is-this`; Linux `~/.config/what-is-this`, cache `$XDG_CACHE_HOME/what-is-this`. `WIT_CONFIG_DIR` overrides the config root and puts the cache in `<root>/cache`; `AppPaths::from_config_file(path)` keeps the exact supplied file path (so `--config custom.toml` never touches `config.toml`) and sets the cache to `<parent>/cache`. Config paths: `config.toml` by default, `menu-cache.json`, `models-cache.json`, `updates/`.
 
 `config/model.rs` (all config structs derive `Serialize`, `Deserialize`, `PartialEq`; implement `Default` manually for `ContextConfig`, `UiConfig`, `MenuConfig`, `UpdateConfig` and `Config` with the values in the comments):
 
