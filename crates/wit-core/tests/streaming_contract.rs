@@ -28,6 +28,15 @@
 //!   whether the decoder emits an empty event for it.
 //! - Dropping the receiver makes `send` fail, which is not an error, so
 //!   `stream_chat` still returns `Ok(())`.
+//! - Tests that expect `stream_chat` to reach an in-stream condition must
+//!   hold the receiver alive across the await; dropping it turns the first
+//!   send into a cancellation `Ok(())`.
+//! - An in-band `{"error": {...}}` data chunk fails the call with
+//!   `WitError::Provider` mentioning `stream error`, rather than ending with
+//!   a clean `Done`.
+//! - Empty `data:` blocks are ignored by the streaming layer, and a usage
+//!   chunk with an empty `usage` object does not erase previously seen
+//!   counts.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -395,5 +404,113 @@ async fn stream_ending_without_done_marker_still_yields_one_done() {
             ChatEvent::Done { usage: None },
         ],
         "a stream ending without [DONE] must still end with exactly one Done"
+    );
+}
+
+#[tokio::test]
+async fn stream_in_band_error_object_returns_provider_error() {
+    let body = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n",
+        "data: {\"error\":{\"message\":\"boom\"}}\n\n",
+        "data: [DONE]\n\n",
+    )
+    .to_string();
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(sse_response(body))
+        .mount(&server)
+        .await;
+
+    let client = ProviderClient::build(&v1_cfg(&server), None).expect("build works");
+    // The receiver must stay alive: dropping it would turn the delta send
+    // into a cancellation Ok(()) before the error chunk is reached.
+    let (tx, _rx) = mpsc::channel(8);
+    let err = run_stream(&client, chat_req(), tx)
+        .await
+        .expect_err("an in-band error object must fail the stream");
+    let text = provider_message(&err).to_string();
+    assert!(
+        text.contains("stream error"),
+        "must report a stream error, got: {text}"
+    );
+    assert!(text.contains("boom"), "must keep the message, got: {text}");
+}
+
+#[tokio::test]
+async fn stream_empty_data_block_is_ignored() {
+    let body = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n",
+        "data:\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\n",
+        "data: [DONE]\n\n",
+    )
+    .to_string();
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(sse_response(body))
+        .mount(&server)
+        .await;
+
+    let client = ProviderClient::build(&v1_cfg(&server), None).expect("build works");
+    let (tx, rx) = mpsc::channel(8);
+    run_stream(&client, chat_req(), tx)
+        .await
+        .expect("streaming works");
+    let events = collect_ok(rx).await;
+
+    assert_eq!(
+        events,
+        vec![
+            ChatEvent::Delta("Hel".to_string()),
+            ChatEvent::Delta("lo".to_string()),
+            ChatEvent::Done {
+                usage: Some(Usage {
+                    input_tokens: Some(3),
+                    output_tokens: Some(2),
+                }),
+            },
+        ],
+        "an empty data block between deltas must not disturb the stream"
+    );
+}
+
+#[tokio::test]
+async fn stream_usage_object_does_not_erase_counts() {
+    let body = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\n",
+        "data: {\"choices\":[],\"usage\":{}}\n\n",
+        "data: [DONE]\n\n",
+    )
+    .to_string();
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(sse_response(body))
+        .mount(&server)
+        .await;
+
+    let client = ProviderClient::build(&v1_cfg(&server), None).expect("build works");
+    let (tx, rx) = mpsc::channel(8);
+    run_stream(&client, chat_req(), tx)
+        .await
+        .expect("streaming works");
+    let events = collect_ok(rx).await;
+
+    assert_eq!(
+        events,
+        vec![
+            ChatEvent::Delta("Hel".to_string()),
+            ChatEvent::Done {
+                usage: Some(Usage {
+                    input_tokens: Some(3),
+                    output_tokens: Some(2),
+                }),
+            },
+        ],
+        "an empty usage object must not erase previously seen counts"
     );
 }

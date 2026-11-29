@@ -1,4 +1,4 @@
-//! Provider presets, HTTP layer and model listing (Task 4, package A).
+//! Provider presets, HTTP layer, model listing and streaming chat.
 
 mod http;
 pub mod openai;

@@ -1,4 +1,4 @@
-//! OpenAI-compatible provider: `GET {base}/models`.
+//! OpenAI-compatible provider: model listing and streaming chat.
 
 use std::collections::BTreeMap;
 
@@ -128,13 +128,17 @@ impl OpenAiProvider {
                 .map_err(|error| http::transport_error(error, self.key.as_ref()))?;
             let Some(bytes) = chunk else { break };
             for event in decoder.push(&bytes) {
-                if handle_stream_event(&event, &tx, &mut usage, &mut done_sent).await? {
+                if handle_stream_event(&event, &tx, &mut usage, &mut done_sent, self.key.as_ref())
+                    .await?
+                {
                     return Ok(());
                 }
             }
         }
         for event in decoder.finish() {
-            if handle_stream_event(&event, &tx, &mut usage, &mut done_sent).await? {
+            if handle_stream_event(&event, &tx, &mut usage, &mut done_sent, self.key.as_ref())
+                .await?
+            {
                 return Ok(());
             }
         }
@@ -155,6 +159,9 @@ fn role_name(role: ChatRole) -> &'static str {
 }
 
 /// Token usage from a stream-chunk payload, when the provider reported it.
+///
+/// Only `Some` when at least one token count is present: an empty `{}`
+/// object must not overwrite counts captured from an earlier chunk.
 fn parse_usage(payload: &serde_json::Value) -> Option<Usage> {
     let usage = payload.get("usage")?;
     if !usage.is_object() {
@@ -166,15 +173,34 @@ fn parse_usage(payload: &serde_json::Value) -> Option<Usage> {
             .and_then(serde_json::Value::as_u64)
             .and_then(|value| u32::try_from(value).ok())
     };
-    Some(Usage {
+    let reported = Usage {
         input_tokens: tokens("prompt_tokens"),
         output_tokens: tokens("completion_tokens"),
-    })
+    };
+    if reported.input_tokens.is_none() && reported.output_tokens.is_none() {
+        return None;
+    }
+    Some(reported)
+}
+
+/// In-band stream error message (`{"error": {"message": …}}` or
+/// `{"error": "…"}`), sent by some proxies mid-stream with HTTP 200.
+fn stream_error_message(payload: &serde_json::Value) -> Option<String> {
+    match payload.get("error") {
+        Some(serde_json::Value::String(text)) => Some(text.clone()),
+        Some(entry) => entry
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+        None => None,
+    }
 }
 
 /// Process one SSE event: `data: [DONE]` ends the stream with a single
-/// `Done`; otherwise each `choices[0].delta.content` string becomes a
-/// `Delta` and any `usage` is remembered for the final `Done`.
+/// `Done`; an in-band `error` payload aborts with `WitError::Provider`;
+/// otherwise each `choices[0].delta.content` string becomes a `Delta` and
+/// any `usage` is remembered for the final `Done`. Empty data blocks (stray
+/// keepalives) are skipped.
 ///
 /// Returns `Ok(true)` when streaming must stop: `[DONE]` was consumed or
 /// the receiver was dropped (cancellation, not an error).
@@ -183,6 +209,7 @@ async fn handle_stream_event(
     tx: &mpsc::Sender<Result<ChatEvent>>,
     usage: &mut Option<Usage>,
     done_sent: &mut bool,
+    key: Option<&SecretString>,
 ) -> Result<bool> {
     if event.data.trim() == "[DONE]" {
         if !*done_sent {
@@ -199,8 +226,20 @@ async fn handle_stream_event(
         }
         return Ok(true);
     }
+    if event.data.trim().is_empty() {
+        return Ok(false);
+    }
     let payload: serde_json::Value = serde_json::from_str(&event.data)
         .map_err(|error| WitError::Provider(format!("malformed stream chunk: {error}")))?;
+    if let Some(message) = stream_error_message(&payload) {
+        let message = http::redact(message.trim(), key);
+        let message = if message.is_empty() {
+            "unknown stream error".to_string()
+        } else {
+            message
+        };
+        return Err(WitError::Provider(format!("stream error: {message}")));
+    }
     if let Some(reported) = parse_usage(&payload) {
         *usage = Some(reported);
     }
@@ -432,6 +471,110 @@ mod tests {
             vec![
                 ChatEvent::Delta("Hel".to_string()),
                 ChatEvent::Delta("lo".to_string()),
+                ChatEvent::Done {
+                    usage: Some(Usage {
+                        input_tokens: Some(3),
+                        output_tokens: Some(2),
+                    }),
+                },
+            ]
+        );
+    }
+
+    fn stream_req() -> ChatRequest {
+        use crate::providers::{ChatMessage, ChatRequest, ChatRole};
+
+        ChatRequest {
+            model: "m1".to_string(),
+            messages: vec![ChatMessage {
+                role: ChatRole::User,
+                content: "hi".to_string(),
+            }],
+            max_output_tokens: 64,
+        }
+    }
+
+    #[tokio::test]
+    async fn in_band_stream_error_aborts_with_redacted_message() {
+        use tokio::sync::mpsc;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        use crate::providers::ChatEvent;
+
+        let server = MockServer::start().await;
+        let sse_body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n",
+            "data: {\"error\":{\"message\":\"boom sk-secret\"}}\n\n",
+        );
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse_body),
+            )
+            .mount(&server)
+            .await;
+        let client =
+            ProviderClient::build(&cfg(&server.uri()), Some(SecretString::new("sk-secret")))
+                .unwrap();
+        let (tx, mut rx) = mpsc::channel(8);
+        let err = client.stream_chat(stream_req(), tx).await.unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.contains("stream error"),
+            "must name the failure: {text}"
+        );
+        assert!(text.contains("boom"), "must keep the message: {text}");
+        assert!(
+            !text.contains("sk-secret"),
+            "must never leak the key: {text}"
+        );
+        // The partial delta arrived before the error aborted the stream.
+        let mut events = Vec::new();
+        while let Some(event) = rx.recv().await {
+            events.push(event.unwrap());
+        }
+        assert_eq!(events, vec![ChatEvent::Delta("Hi".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn empty_keepalive_and_empty_usage_do_not_break_stream() {
+        use tokio::sync::mpsc;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        use crate::providers::{ChatEvent, Usage};
+
+        let server = MockServer::start().await;
+        let sse_body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n",
+            "data:\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\n",
+            "data: {\"choices\":[],\"usage\":{}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse_body),
+            )
+            .mount(&server)
+            .await;
+        let client = ProviderClient::build(&cfg(&server.uri()), None).unwrap();
+        let (tx, mut rx) = mpsc::channel(8);
+        client.stream_chat(stream_req(), tx).await.unwrap();
+        let mut events = Vec::new();
+        while let Some(event) = rx.recv().await {
+            events.push(event.unwrap());
+        }
+        assert_eq!(
+            events,
+            vec![
+                ChatEvent::Delta("Hi".to_string()),
                 ChatEvent::Done {
                     usage: Some(Usage {
                         input_tokens: Some(3),

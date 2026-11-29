@@ -194,4 +194,42 @@ mod tests {
             }]
         );
     }
+
+    #[test]
+    fn invalid_utf8_is_lossy_not_panic() {
+        let mut d = SseDecoder::default();
+        let events = d.push(b"data: \xff\xfe\n\n");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event, None);
+        assert!(
+            events[0].data.contains('\u{FFFD}'),
+            "invalid bytes become U+FFFD: {:?}",
+            events[0].data
+        );
+    }
+
+    #[test]
+    fn mixed_line_endings_split_correctly() {
+        let mut d = SseDecoder::default();
+        assert_eq!(
+            d.push(b"data: a\r\n\ndata: b\n\n"),
+            vec![
+                SseEvent {
+                    event: None,
+                    data: "a".into()
+                },
+                SseEvent {
+                    event: None,
+                    data: "b".into()
+                },
+            ]
+        );
+        assert_eq!(
+            d.push(b"data: c\n\r\n\r\n"),
+            vec![SseEvent {
+                event: None,
+                data: "c".into()
+            }]
+        );
+    }
 }
