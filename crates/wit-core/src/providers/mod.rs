@@ -1,5 +1,6 @@
 //! Provider presets, HTTP layer, model listing and streaming chat.
 
+pub mod anthropic;
 mod http;
 pub mod openai;
 pub mod preset;
@@ -11,6 +12,7 @@ use crate::config::{ProviderConfig, ProviderKind};
 use crate::error::{Result, WitError};
 use crate::secrets::SecretString;
 
+pub use anthropic::AnthropicProvider;
 pub use openai::OpenAiProvider;
 pub use preset::{ProviderPreset, preset, presets};
 pub use sse::{SseDecoder, SseEvent};
@@ -76,24 +78,25 @@ pub enum ChatEvent {
 
 /// Client for a configured provider.
 ///
-/// Task 4 defines only the [`ProviderClient::OpenAi`] variant; the
-/// `Anthropic` and `Gemini` adapters arrive in Tasks 6 and 7.
+/// OpenAI-compatible and Anthropic adapters exist; only `Gemini` still
+/// reports "adapter not implemented".
 #[derive(Debug, Clone)]
 pub enum ProviderClient {
     /// OpenAI-compatible (`openai_compat`) provider.
     OpenAi(OpenAiProvider),
+    /// Anthropic (`anthropic`) provider.
+    Anthropic(AnthropicProvider),
 }
 
 impl ProviderClient {
     /// Build a client for `cfg`. Returns
     /// `WitError::Provider("adapter not implemented")` for kinds whose
-    /// adapter does not exist yet (Anthropic/Gemini).
+    /// adapter does not exist yet (Gemini).
     pub fn build(cfg: &ProviderConfig, key: Option<SecretString>) -> Result<Self> {
         match cfg.kind {
             ProviderKind::OpenAiCompat => Ok(Self::OpenAi(OpenAiProvider::new(cfg, key)?)),
-            ProviderKind::Anthropic | ProviderKind::Gemini => {
-                Err(WitError::Provider("adapter not implemented".to_string()))
-            }
+            ProviderKind::Anthropic => Ok(Self::Anthropic(AnthropicProvider::new(cfg, key)?)),
+            ProviderKind::Gemini => Err(WitError::Provider("adapter not implemented".to_string())),
         }
     }
 
@@ -101,6 +104,7 @@ impl ProviderClient {
     pub async fn list_models(&self) -> Result<Vec<ModelInfo>> {
         match self {
             Self::OpenAi(provider) => provider.list_models().await,
+            Self::Anthropic(provider) => provider.list_models().await,
         }
     }
 
@@ -112,6 +116,7 @@ impl ProviderClient {
     ) -> Result<()> {
         match self {
             Self::OpenAi(provider) => provider.stream_chat(req, tx).await,
+            Self::Anthropic(provider) => provider.stream_chat(req, tx).await,
         }
     }
 }

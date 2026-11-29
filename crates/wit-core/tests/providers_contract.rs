@@ -305,23 +305,20 @@ async fn http_error_body_is_capped() {
 }
 
 #[test]
-fn build_rejects_anthropic_and_gemini_as_not_implemented() {
-    for (kind, id) in [
-        (ProviderKind::Anthropic, "anthropic"),
-        (ProviderKind::Gemini, "gemini"),
-    ] {
-        let base = preset(id)
-            .unwrap_or_else(|| panic!("missing preset {id}"))
-            .base_url
-            .to_string();
-        let mut cfg = mock_cfg(&base);
-        cfg.kind = kind;
-        let err = ProviderClient::build(&cfg, None)
-            .expect_err(&format!("{id} adapter must be unimplemented in task 4"));
-        assert_eq!(
-            provider_message(&err),
-            "adapter not implemented",
-            "wrong message for {id}"
-        );
-    }
+fn build_rejects_gemini_as_not_implemented() {
+    // Anthropic was implemented in Task 6, so only Gemini (Task 7) remains a
+    // stub. The check stays exact.
+    let base = preset("gemini")
+        .expect("missing preset gemini")
+        .base_url
+        .to_string();
+    let mut cfg = mock_cfg(&base);
+    cfg.kind = ProviderKind::Gemini;
+    let err = ProviderClient::build(&cfg, None)
+        .expect_err("gemini adapter must be unimplemented until task 7");
+    assert_eq!(
+        provider_message(&err),
+        "adapter not implemented",
+        "wrong message for gemini"
+    );
 }
