@@ -757,7 +757,7 @@ Expected: FAIL.
 
 - [ ] **Step 3: Implement the cache**
 
-JSON schema version 1. Read failures (missing/corrupt) behave like an empty cache; do not fail the command. Write atomically through `tempfile::NamedTempFile`. TTL uses the caller-provided `now_unix` (no clock in tests). On fetch error: return stale models with `from_cache = true` if any; otherwise return the original error. Merge only the requested provider's entry; preserve other providers.
+JSON schema version 1. Read failures (missing/corrupt) behave like an empty cache; do not fail the command. Write atomically through `tempfile::NamedTempFile`. TTL uses the caller-provided `now_unix` (no clock in tests). Future timestamps are tolerated only within `MAX_FUTURE_SKEW_SECS` (300 s); anything further in the future is stale and gets refetched. On fetch error: return stale models with `from_cache = true` if any; otherwise return the original error. Merge only the requested provider's entry; preserve other providers.
 
 - [ ] **Step 4: Run the tests to verify they pass**
 
