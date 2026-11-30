@@ -69,6 +69,7 @@ fn is_non_interactive(args: &SetupArgs) -> bool {
         || args.api_key_stdin
         || args.skip_verify
         || args.no_menu
+        || args.allow_insecure_http
 }
 
 /// Non-interactive mode: `--preset` + `--provider` with overrides.
@@ -151,6 +152,7 @@ async fn run_non_interactive(args: &SetupArgs, cli: &Cli) -> wit_core::Result<()
         api_key,
         context_window: Some(spec.context_window),
         max_output_tokens: spec.max_output_tokens,
+        allow_insecure_http: args.allow_insecure_http,
         headers: BTreeMap::new(),
     };
     // Seam-aware: a key already stored in the keychain counts, so only warn
@@ -231,6 +233,7 @@ async fn run_interactive(args: &SetupArgs, cli: &Cli) -> wit_core::Result<()> {
         api_key,
         context_window: Some(spec.context_window),
         max_output_tokens: spec.max_output_tokens,
+        allow_insecure_http: false,
         headers: BTreeMap::new(),
     };
 

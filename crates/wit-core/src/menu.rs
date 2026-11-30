@@ -147,6 +147,7 @@ mod tests {
             api_key: ApiKeySource::Env("WIT_TEST_KEY".to_string()),
             context_window: None,
             max_output_tokens: 4096,
+            allow_insecure_http: false,
             headers: BTreeMap::new(),
         }
     }

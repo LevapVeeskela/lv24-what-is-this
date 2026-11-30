@@ -41,7 +41,8 @@ becomes a third copy. `#![forbid(unsafe_code)]` holds workspace-wide.
   nearest-ancestor `.what-is-this.toml` project overlay (provider/model/context only —
   never keys, UI or menu). Atomic writes (temp file + rename).
 - `config::validate` — fail-fast rules: version 1, provider-id charset `[a-z0-9_-]`,
-  base-URL scheme (`https` anywhere; plain `http` only for loopback hosts), no userinfo,
+  base-URL scheme (`https` anywhere; plain `http` only for loopback hosts unless the
+  provider opts in with `allow_insecure_http = true` for a trusted private network), no userinfo,
   query or fragment in `base_url` (credentials never live in config), non-empty
   model, `context_window > max_output_tokens`, no reserved header overrides, valid
   `env:NAME` references, dangling `default_provider` rejected.

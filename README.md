@@ -167,6 +167,8 @@ api_key = "keyring"            # OS keychain, service by.lv24.what-is-this
 - `WIT_KEYRING_DISABLED=1` disables keychain access: reads resolve to no key and
   `setup --api-key-stdin` refuses to store one. It is a **test/CI seam**, not a user
   feature — never set it in production.
+- Plain HTTP is rejected for non-loopback hosts unless the provider sets
+  `allow_insecure_http = true` (trusted private networks only; prefer HTTPS).
 
 ## MCP clients
 

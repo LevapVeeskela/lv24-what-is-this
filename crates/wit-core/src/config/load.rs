@@ -178,6 +178,7 @@ fn apply_overlay(config: &mut Config, overlay: ProjectConfig, project_path: &Pat
                         max_output_tokens: item
                             .max_output_tokens
                             .unwrap_or_else(default_max_output_tokens),
+                        allow_insecure_http: false,
                         headers: item.headers.unwrap_or_default(),
                     },
                 );
@@ -372,6 +373,7 @@ locale = "ru"
                 api_key: crate::ApiKeySource::Keyring,
                 context_window: Some(128_000),
                 max_output_tokens: 4096,
+                allow_insecure_http: false,
                 headers: BTreeMap::new(),
             },
         );

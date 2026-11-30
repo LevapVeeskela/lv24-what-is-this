@@ -104,6 +104,10 @@ pub struct SetupArgs {
     /// Skip the model-list network check (requires `--model`).
     #[arg(long, requires = "model")]
     pub skip_verify: bool,
+    /// Allow plain HTTP to a non-loopback host (trusted private networks
+    /// only; prefer HTTPS).
+    #[arg(long)]
+    pub allow_insecure_http: bool,
     /// Skip writing the secret-free menu cache.
     #[arg(long)]
     pub no_menu: bool,

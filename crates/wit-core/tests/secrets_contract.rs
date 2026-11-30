@@ -36,6 +36,7 @@ fn provider_with_source(source: ApiKeySource) -> ProviderConfig {
         api_key: source,
         context_window: None,
         max_output_tokens: 4096,
+        allow_insecure_http: false,
         headers: BTreeMap::new(),
     }
 }

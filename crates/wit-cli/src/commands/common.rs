@@ -302,6 +302,7 @@ mod tests {
             api_key: ApiKeySource::None,
             context_window: None,
             max_output_tokens: 8,
+            allow_insecure_http: false,
             headers: std::collections::BTreeMap::new(),
         }
     }

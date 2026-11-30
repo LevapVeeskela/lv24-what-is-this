@@ -201,6 +201,7 @@ mod tests {
             api_key: source,
             context_window: None,
             max_output_tokens: 16,
+            allow_insecure_http: false,
             headers: BTreeMap::new(),
         }
     }

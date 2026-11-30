@@ -298,6 +298,10 @@ max_output_tokens = 4096
   with identical keys; the menu cache carries the three localized titles, so switching locale
   updates the context menu without a restart.
 - Writes are atomic (temp file + rename). Validation errors fail fast with a path and line.
+- A provider may set `allow_insecure_http = true` (default false) to permit a plain-HTTP
+  `base_url` to a non-loopback host, only for trusted private networks (e.g. a corporate
+  gateway); loopback HTTP needs no flag, and HTTPS is otherwise required. This is an
+  explicit opt-in, not a recommendation.
 - Provider presets are data (label, kind, base URL, key env, local flag), not code. Presets:
   OpenAI, Anthropic, Google Gemini, OpenRouter, Groq, Mistral, DeepSeek, xAI, Together,
   Fireworks, Ollama, LM Studio, vLLM, llama.cpp server, Custom OpenAI-compatible.

@@ -31,6 +31,7 @@ selection exits `5`.
 ```
 what-is-this setup [--preset ID --provider ID --model MODEL --base-url URL
   --key-env VAR | --api-key-stdin] [--skip-verify] [--no-menu]
+  [--allow-insecure-http]
 ```
 
 - No flags: interactive TUI (preset list with `(local)` badges, provider-id prompt,
@@ -49,6 +50,10 @@ what-is-this setup [--preset ID --provider ID --model MODEL --base-url URL
   checked against the live list; a model missing from the list keeps the value
   with a stderr warning (registries may filter).
 - `--no-menu`: skip refreshing the secret-free menu cache.
+- `--allow-insecure-http`: record `allow_insecure_http = true` so a plain-`http`
+  `base_url` to a non-loopback host validates. Non-interactive only (the
+  interactive wizard never sets it); trusted private networks only — prefer
+  HTTPS, and never use it for a provider reached over the public internet.
 - Writes only the **user** layer (a project overlay is never promoted into it),
   sets `default_provider` only when the user layer leaves it empty, validates
   before saving, and rolls back when a project overlay makes the merged result

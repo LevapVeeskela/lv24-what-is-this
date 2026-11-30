@@ -64,6 +64,7 @@ fn mock_cfg(base_url: &str) -> ProviderConfig {
         api_key: ApiKeySource::None,
         context_window: None,
         max_output_tokens: 4096,
+        allow_insecure_http: false,
         headers: BTreeMap::new(),
     }
 }

@@ -622,3 +622,77 @@ fn setup_api_key_stdin_under_disabled_keyring_refuses_with_hint() {
         "no config may be written when setup refuses the key"
     );
 }
+
+/// `allow_insecure_http`: non-interactive setup records the opt-in for a
+/// plain-HTTP corporate gateway; without the flag the same URL is rejected
+/// (exit 3) and no config is written.
+#[test]
+fn setup_allow_insecure_http_gates_plain_http_gateway() {
+    // With the flag: succeeds and records the opt-in.
+    let home = TestHome::new();
+    let work = clean_workdir();
+    home.cmd()
+        .current_dir(work.path())
+        .env("WIT_KEYRING_DISABLED", "1")
+        .env("TEST_KEY", "sk-test-sentinel")
+        .args([
+            "setup",
+            "--preset",
+            "openai",
+            "--provider",
+            "corp",
+            "--model",
+            "corp-model",
+            "--base-url",
+            "http://100.64.0.1:8080/v1",
+            "--key-env",
+            "TEST_KEY",
+            "--skip-verify",
+            "--allow-insecure-http",
+        ])
+        .assert()
+        .success();
+
+    let raw = fs::read_to_string(home.config_file()).expect("config.toml was written");
+    assert!(
+        raw.contains("allow_insecure_http = true"),
+        "config must record the opt-in, got:\n{raw}"
+    );
+
+    // The written config validates through the CLI as well.
+    home.cmd()
+        .current_dir(work.path())
+        .args(["config", "validate"])
+        .assert()
+        .success();
+
+    // Without the flag: the same gateway URL is rejected (exit 3) and no
+    // config is written.
+    let bare = TestHome::new();
+    let bare_work = clean_workdir();
+    bare.cmd()
+        .current_dir(bare_work.path())
+        .env("WIT_KEYRING_DISABLED", "1")
+        .env("TEST_KEY", "sk-test-sentinel")
+        .args([
+            "setup",
+            "--preset",
+            "openai",
+            "--provider",
+            "corp",
+            "--model",
+            "corp-model",
+            "--base-url",
+            "http://100.64.0.1:8080/v1",
+            "--key-env",
+            "TEST_KEY",
+            "--skip-verify",
+        ])
+        .assert()
+        .failure()
+        .code(3);
+    assert!(
+        !bare.config_file().exists(),
+        "no config may be written when validation rejects the URL"
+    );
+}

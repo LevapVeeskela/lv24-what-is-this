@@ -64,11 +64,15 @@ impl Config {
                         .trim_start_matches('[')
                         .trim_end_matches(']')
                         .to_ascii_lowercase();
-                    if normalized != "127.0.0.1" && normalized != "localhost" && normalized != "::1"
+                    if normalized != "127.0.0.1"
+                        && normalized != "localhost"
+                        && normalized != "::1"
+                        && !provider.allow_insecure_http
                     {
                         return Err(WitError::Config(format!(
                             "provider {id:?}: plain http is only allowed for \
-                             127.0.0.1, localhost or ::1, got {host:?}"
+                             127.0.0.1, localhost or ::1, got {host:?}; \
+                             set allow_insecure_http = true only for a trusted private host"
                         )));
                     }
                 }
@@ -149,6 +153,7 @@ mod tests {
             api_key: ApiKeySource::None,
             context_window: Some(8000),
             max_output_tokens: 4096,
+            allow_insecure_http: false,
             headers: BTreeMap::new(),
         }
     }
@@ -320,5 +325,106 @@ mod tests {
                 "error must not echo the raw URL for {url:?}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn non_loopback_http_rejected_by_default_with_hint() {
+        let cfg = config_with(|c| {
+            c.providers.get_mut("good").unwrap().base_url =
+                "http://100.92.194.44:8080/v1".to_string();
+        });
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("plain http is only allowed"),
+            "unexpected message: {err}"
+        );
+        assert!(
+            err.contains("allow_insecure_http = true"),
+            "rejection must hint at the opt-in flag, got: {err}"
+        );
+    }
+
+    #[test]
+    fn non_loopback_http_accepted_with_opt_in() {
+        for url in [
+            "http://100.92.194.44:8080/v1",
+            "http://gateway.corp.example/v1",
+        ] {
+            let cfg = config_with(|c| {
+                let p = c.providers.get_mut("good").unwrap();
+                p.base_url = url.to_string();
+                p.allow_insecure_http = true;
+            });
+            assert!(
+                cfg.validate().is_ok(),
+                "url {url} must validate with opt-in"
+            );
+        }
+    }
+
+    #[test]
+    fn https_and_loopback_http_unaffected_by_opt_in() {
+        // https anywhere and loopback http validate with or without the flag.
+        for url in [
+            "https://api.example.com/v1",
+            "http://127.0.0.1:11434/v1",
+            "http://localhost:11434/v1",
+            "http://[::1]:11434/v1",
+        ] {
+            for allow in [false, true] {
+                let cfg = config_with(|c| {
+                    let p = c.providers.get_mut("good").unwrap();
+                    p.base_url = url.to_string();
+                    p.allow_insecure_http = allow;
+                });
+                assert!(
+                    cfg.validate().is_ok(),
+                    "url {url} (allow={allow}) must validate"
+                );
+            }
+        }
+        // Unsupported schemes are still rejected even with the flag.
+        let cfg = config_with(|c| {
+            let p = c.providers.get_mut("good").unwrap();
+            p.base_url = "ftp://example.com/v1".to_string();
+            p.allow_insecure_http = true;
+        });
+        assert!(cfg.validate().is_err(), "ftp must stay rejected");
+    }
+
+    #[test]
+    fn insecure_http_flag_round_trips_and_validates() {
+        // A user config with the flag loads, validates and serializes back.
+        let raw = r#"
+version = 1
+
+[providers.corp]
+kind = "openai_compat"
+label = "Corporate gateway"
+base_url = "http://100.92.194.44:8080/v1"
+model = "corp-model"
+api_key = "none"
+allow_insecure_http = true
+"#;
+        let cfg: Config = toml::from_str(raw).expect("flagged config must parse");
+        assert!(cfg.providers["corp"].allow_insecure_http);
+        cfg.validate().expect("flagged config must validate");
+        let back = toml::to_string(&cfg).expect("config must serialize");
+        assert!(
+            back.contains("allow_insecure_http = true"),
+            "flag must survive serialization, got:\n{back}"
+        );
+        let again: Config = toml::from_str(&back).expect("re-parse must work");
+        assert_eq!(again, cfg);
+        // The flag defaults to false when absent.
+        let plain = r#"
+[providers.x]
+kind = "openai_compat"
+label = "X"
+base_url = "https://api.example.com/v1"
+model = "m"
+"#;
+        let cfg: Config = toml::from_str(plain).expect("minimal provider must parse");
+        assert!(!cfg.providers["x"].allow_insecure_http);
     }
 }

@@ -240,6 +240,10 @@ pub struct ProviderConfig {
     pub context_window: Option<u32>,
     #[serde(default = "default_max_output_tokens")]
     pub max_output_tokens: u32,
+    /// Allow plain `http` for a non-loopback host. Intended only for
+    /// trusted private networks (e.g. a corporate gateway); prefer HTTPS.
+    #[serde(default)]
+    pub allow_insecure_http: bool,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
 }
