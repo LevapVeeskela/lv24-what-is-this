@@ -2,12 +2,12 @@
 
 //! Command-line surface for `what-is-this`.
 //!
-//! The binary takes a global `--config <FILE>` override plus one subcommand.
-//! Only `config` exists in Task 12; later tasks add their own subcommands.
+//! The binary takes a global `--config <FILE>` override plus one subcommand:
+//! `config`, `providers`, `doctor` or `ask`.
 
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 
 /// Global CLI options.
 #[derive(Debug, Parser)]
@@ -29,6 +29,9 @@ pub struct Cli {
 /// Top-level subcommands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Run the provider setup wizard (interactive, or non-interactive with
+    /// `--preset` + `--provider`).
+    Setup(SetupArgs),
     /// Inspect and modify the user configuration.
     Config {
         /// Config action to run.
@@ -65,6 +68,42 @@ pub enum Command {
         #[arg(value_name = "PATH", num_args(1..))]
         paths: Vec<PathBuf>,
     },
+}
+
+/// `setup` subcommand options.
+///
+/// Without any flag `setup` runs interactively (preset picker, base-URL
+/// prompt, key prompt, model picker). Passing any flag switches to
+/// non-interactive mode, which requires `--preset` and `--provider`.
+/// `--skip-verify` skips the model-list network check and requires
+/// `--model` (a clap usage error, exit 2, otherwise).
+#[derive(Debug, Args)]
+pub struct SetupArgs {
+    /// Built-in preset to configure from (e.g. `openai`, `ollama`, `custom`).
+    #[arg(long, value_name = "ID")]
+    pub preset: Option<String>,
+    /// Provider id to write into the config.
+    #[arg(long, value_name = "ID")]
+    pub provider: Option<String>,
+    /// Model id (defaults to the fetched list choice; required with
+    /// `--skip-verify`).
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+    /// Override the preset's base URL (required for the `custom` preset).
+    #[arg(long, value_name = "URL")]
+    pub base_url: Option<String>,
+    /// Record `api_key = "env:VAR"` without touching the keychain.
+    #[arg(long, value_name = "VAR", conflicts_with = "api_key_stdin")]
+    pub key_env: Option<String>,
+    /// Read one line from stdin and store it in the keychain.
+    #[arg(long, conflicts_with = "key_env")]
+    pub api_key_stdin: bool,
+    /// Skip the model-list network check (requires `--model`).
+    #[arg(long, requires = "model")]
+    pub skip_verify: bool,
+    /// Skip writing the secret-free menu cache.
+    #[arg(long)]
+    pub no_menu: bool,
 }
 
 /// `config` subcommand actions.

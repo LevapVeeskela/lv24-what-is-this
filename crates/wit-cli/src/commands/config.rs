@@ -16,9 +16,10 @@
 //!   When a project overlay is in effect the merged config is re-verified
 //!   after the write and rolled back on failure (the overlay merge lives in
 //!   `wit-core`, so the true merged result can only be observed post-write).
-//! - After a successful write Task 15 will call
-//!   `wit_core::menu::write_menu_cache`; that module does not exist yet, so
-//!   the call is skipped here and must be added there.
+//! - After a successful write the secret-free menu cache is refreshed
+//!   from the freshly reloaded merged config (`wit_core::menu`),
+//!   so project overlays are reflected; a cache failure warns on stderr
+//!   instead of failing the command.
 //! - `edit` is best-effort and prints nothing on success.
 
 use std::fs;
@@ -138,7 +139,15 @@ fn cmd_set(cli: &Cli, key: &str, value: &str) -> wit_core::Result<()> {
             return Err(err);
         }
     }
-    // Task 15 adds `wit_core::menu::write_menu_cache` here; skipped until then.
+    // Refresh the secret-free menu cache from the freshly reloaded
+    // merged config, so project overlays are reflected. A stale cache is
+    // worse than a warning, so a cache failure warns instead of failing.
+    let cwd = std::env::current_dir()
+        .map_err(|e| WitError::Config(format!("cannot determine working directory: {e}")))?;
+    let merged = Config::load(&paths, &cwd)?;
+    if let Err(err) = wit_core::menu::write_menu_cache(&paths, &merged.config) {
+        eprintln!("warn: could not refresh the menu cache: {err}");
+    }
     Ok(())
 }
 

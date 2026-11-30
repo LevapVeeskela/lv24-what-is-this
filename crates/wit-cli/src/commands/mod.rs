@@ -7,12 +7,14 @@ pub mod common;
 pub mod config;
 pub mod doctor;
 pub mod providers;
+pub mod setup;
 
 use crate::cli::{Cli, Command};
 
 /// Run the subcommand selected on the command line.
 pub async fn dispatch(cli: &Cli) -> wit_core::Result<()> {
     match &cli.command {
+        Command::Setup(args) => setup::run(args, cli).await,
         Command::Config { action } => config::run(action, cli).await,
         Command::Providers { action } => providers::run(action, cli).await,
         Command::Doctor { network } => doctor::run(cli, *network).await,

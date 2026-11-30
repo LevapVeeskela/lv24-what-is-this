@@ -8,6 +8,7 @@ pub mod chat;
 pub mod config;
 pub mod context;
 pub mod error;
+pub mod menu;
 pub mod paths;
 pub mod providers;
 pub mod secrets;
@@ -22,6 +23,10 @@ pub use context::{
     assemble, effective_byte_budget, estimate_tokens, walk,
 };
 pub use error::{Result, WitError};
+pub use menu::{
+    MENU_CACHE_VERSION, MenuCache, MenuProvider, MenuTitles, build_menu_cache, default_titles,
+    write_menu_cache,
+};
 pub use paths::AppPaths;
 pub use providers::{
     AnthropicProvider, CachedModels, ChatEvent, ChatMessage, ChatRequest, ChatRole, GeminiProvider,
