@@ -12,9 +12,9 @@
 //!
 //! Assumptions (see the package-B report):
 //! - `providers list` shows the key *source* (`keyring`, `env:NAME`,
-//!   `none`); an unresolvable keyring account may surface as `missing` on
-//!   machines with a working keychain or as `keyring (unavailable)` where
-//!   the store errors — either is accepted.
+//!   `none`); keyring-source tests run with `WIT_KEYRING_DISABLED=1`, so the
+//!   label is exactly `keyring (unavailable)` and no real keychain is
+//!   touched.
 //! - `doctor` prints `ok:`/`warn:`/`fail:` lines to stdout and returns the
 //!   brief's exit map (0 ok, 3 invalid config, 4 unreachable `--network`
 //!   provider).
@@ -59,9 +59,12 @@ api_key = "env:WIT_TEST_API_KEY"
 "#,
     );
 
+    // The keyring seam forces the store-unavailable branch: deterministic
+    // on any machine, and no real keychain is touched.
     let output = home
         .cmd()
         .env(KEY_ENV, KEY_VALUE)
+        .env("WIT_KEYRING_DISABLED", "1")
         .args(["providers", "list"])
         .output()
         .expect("run providers list");
@@ -82,11 +85,11 @@ api_key = "env:WIT_TEST_API_KEY"
             "list must show {needle:?}, got:\n{stdout}"
         );
     }
-    // Keyring state depends on the machine (working keychain with no entry
-    // vs. store error); both spellings name the source, never a value.
+    // With the keychain seam on, the keyring source degrades to the
+    // store-unavailable label; values are never printed.
     assert!(
-        stdout.contains("keyring") || stdout.contains("missing"),
-        "list must show the openai key state, got:\n{stdout}"
+        stdout.contains("keyring (unavailable)"),
+        "list must show the degraded keyring state, got:\n{stdout}"
     );
     assert!(
         !stdout.contains(KEY_VALUE),
@@ -291,7 +294,14 @@ fn doctor_with_valid_local_provider_exits_0() {
     let home = TestHome::new();
     home.write_local_provider("ollama");
 
-    let output = home.cmd().args(["doctor"]).output().expect("run doctor");
+    // The keychain seam forces the reachability probe to warn instead of
+    // touching the real keychain; warnings never fail a usable config.
+    let output = home
+        .cmd()
+        .env("WIT_KEYRING_DISABLED", "1")
+        .args(["doctor"])
+        .output()
+        .expect("run doctor");
     assert!(
         output.status.success(),
         "doctor must succeed for a valid local provider: {}",
@@ -301,6 +311,14 @@ fn doctor_with_valid_local_provider_exits_0() {
     assert!(
         stdout.contains("ok:"),
         "doctor must print ok: lines, got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("warn:"),
+        "doctor must warn about the disabled keychain, got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("env:NAME"),
+        "the keychain warning must hint at env keys, got:\n{stdout}"
     );
 }
 
@@ -336,5 +354,89 @@ api_key = "none"
         "unreachable provider must exit 4, got {:?}: {}",
         output.status.code(),
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn doctor_missing_cloud_key_exits_3_and_names_the_var() {
+    let home = TestHome::new();
+    // Cloud provider whose env key is absent: the check fails and the
+    // message names the exact variable that is not visible.
+    home.write_mock_provider(
+        "openai",
+        "https://api.example.com/v1",
+        "gpt-x",
+        "WIT_TEST_DOCTOR_MISSING",
+    );
+
+    let output = home
+        .cmd()
+        .env_remove("WIT_TEST_DOCTOR_MISSING")
+        .env("WIT_KEYRING_DISABLED", "1")
+        .args(["doctor"])
+        .output()
+        .expect("run doctor");
+    assert!(!output.status.success(), "doctor must fail");
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "missing cloud key must exit 3, got {:?}: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        combined.contains("env var WIT_TEST_DOCTOR_MISSING not visible to this process"),
+        "doctor must name the missing env var, got:\n{combined}"
+    );
+}
+
+#[test]
+fn doctor_network_success_with_local_mock_exits_0() {
+    let mock = MockProvider::start();
+    let home = TestHome::new();
+    // Local `none`-key provider pointed at the mock: no key, no network
+    // beyond loopback, fetch must succeed.
+    home.write_config(&format!(
+        r#"
+default_provider = "ollama"
+
+[providers.ollama]
+kind = "openai_compat"
+label = "Local"
+base_url = "{}/v1"
+model = "local-model"
+api_key = "none"
+"#,
+        mock.base_uri()
+    ));
+    mock.mount(
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"data": [{"id": "local-model"}]})),
+            ),
+    );
+
+    let output = home
+        .cmd()
+        .env("WIT_KEYRING_DISABLED", "1")
+        .args(["doctor", "--network"])
+        .output()
+        .expect("run doctor --network");
+    assert!(
+        output.status.success(),
+        "doctor --network must succeed against the mock: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("reachable"),
+        "doctor --network must report reachability, got:\n{stdout}"
     );
 }

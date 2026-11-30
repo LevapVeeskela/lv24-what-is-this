@@ -8,6 +8,9 @@
 //! `config path` works on a broken config). Keyring failures never
 //! hard-fail the read-only commands: [`key_state`] reports them as
 //! [`KeyState::StoreUnavailable`] and callers degrade gracefully.
+//!
+//! [`KEYRING_DISABLED_ENV`] is a test/CI seam: when truthy, keyring-backed
+//! lookups never touch the OS keychain (see its docs).
 
 use std::env;
 use std::future::Future;
@@ -20,6 +23,32 @@ use wit_core::{
 };
 
 use crate::cli::Cli;
+
+/// Env var disabling OS-keychain access: a test/CI seam.
+///
+/// When set to a truthy value (`1`, `true`, `yes` or `on`, any case),
+/// keyring-backed lookups never touch the OS keychain: [`key_state`]
+/// reports [`KeyState::StoreUnavailable`] and [`resolve_api_key`]
+/// resolves a keyring source to "no key". This lets integration tests
+/// exercise keychain-failure paths deterministically (e.g. a cloud `ask`
+/// with a keyring source gets [`missing_key_error`] without a real
+/// keychain). Never set in production.
+pub const KEYRING_DISABLED_ENV: &str = "WIT_KEYRING_DISABLED";
+
+/// True when [`KEYRING_DISABLED_ENV`] holds a truthy value.
+///
+/// Public so commands honour the seam without touching the keychain
+/// themselves (e.g. `doctor`'s reachability probe).
+pub fn keyring_disabled() -> bool {
+    env::var(KEYRING_DISABLED_ENV)
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
 
 /// Resolve paths: `--config <FILE>` wins, otherwise `WIT_CONFIG_DIR`/platform discovery.
 pub fn paths_for(cli: &Cli) -> wit_core::Result<AppPaths> {
@@ -85,13 +114,48 @@ pub fn lookup_provider(
 /// Resolve a provider API key from its configured source (keychain or env).
 ///
 /// A keychain failure is a [`WitError::Secret`]; read-only commands
-/// (`providers`, `doctor`) degrade to "no key" instead of failing.
+/// (`providers`, `doctor`) degrade to "no key" instead of failing. When
+/// the [`KEYRING_DISABLED_ENV`] seam is active, a keyring source resolves
+/// to "no key" without touching the OS keychain.
 pub fn resolve_api_key(
     cfg: &ProviderConfig,
     provider_id: &str,
 ) -> wit_core::Result<Option<SecretString>> {
+    resolve_api_key_inner(cfg, provider_id, keyring_disabled())
+}
+
+/// [`resolve_api_key`] with an explicit seam flag (the flag cannot come
+/// from the process environment in unit tests: `unsafe` is forbidden in
+/// this crate, so env mutation is untestable here).
+fn resolve_api_key_inner(
+    cfg: &ProviderConfig,
+    provider_id: &str,
+    keyring_disabled: bool,
+) -> wit_core::Result<Option<SecretString>> {
+    // Seam: pretend the keychain holds nothing without touching it. Cloud
+    // callers turn the resulting "no key" into [`missing_key_error`];
+    // local providers proceed keyless.
+    if keyring_disabled && matches!(cfg.api_key, ApiKeySource::Keyring) {
+        return Ok(None);
+    }
     let store = KeyringStore::new(KEYRING_SERVICE);
     core_resolve_api_key(cfg, provider_id, &store, &|name| env::var(name).ok())
+}
+
+/// Resolve a key for commands that must have one (`ask`).
+///
+/// A keychain failure degrades to "no key" for local providers (they never
+/// need a key) but stays a [`WitError::Secret`] for cloud providers, which
+/// the caller turns into [`missing_key_error`].
+pub fn resolve_key_or_none_if_local(
+    cfg: &ProviderConfig,
+    provider_id: &str,
+) -> wit_core::Result<Option<SecretString>> {
+    match resolve_api_key(cfg, provider_id) {
+        Ok(key) => Ok(key),
+        Err(_) if is_local_provider(cfg) => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 /// Error for a cloud provider with no key: names `what-is-this setup`.
@@ -120,10 +184,19 @@ pub enum KeyState {
 }
 
 /// Determine key presence; a keychain failure becomes
-/// [`KeyState::StoreUnavailable`], never an error.
+/// [`KeyState::StoreUnavailable`], never an error. When the
+/// [`KEYRING_DISABLED_ENV`] seam is active, a keyring source reports
+/// [`KeyState::StoreUnavailable`] without touching the OS keychain.
 pub fn key_state(cfg: &ProviderConfig, provider_id: &str) -> KeyState {
+    key_state_inner(cfg, provider_id, keyring_disabled())
+}
+
+/// [`key_state`] with an explicit seam flag (see [`resolve_api_key_inner`]
+/// for why the flag is a parameter).
+fn key_state_inner(cfg: &ProviderConfig, provider_id: &str, keyring_disabled: bool) -> KeyState {
     match &cfg.api_key {
         ApiKeySource::None => KeyState::NoneSource,
+        ApiKeySource::Keyring if keyring_disabled => KeyState::StoreUnavailable,
         ApiKeySource::Keyring => {
             let store = KeyringStore::new(KEYRING_SERVICE);
             match store.get(provider_id) {
@@ -287,5 +360,39 @@ mod tests {
     fn missing_key_error_names_setup() {
         let err = missing_key_error("openai");
         assert!(err.to_string().contains("what-is-this setup"), "{err}");
+        assert!(
+            matches!(err, WitError::Secret(_)),
+            "missing cloud key is a secret error (exit 4), got: {err}"
+        );
+    }
+
+    #[test]
+    fn keyring_disabled_seam_never_touches_the_keychain() {
+        let keyring = ProviderConfig {
+            api_key: ApiKeySource::Keyring,
+            ..provider_with("https://api.example.com/v1")
+        };
+        // Disabled: presence is unknown even if the OS keychain would
+        // answer, and resolution yields "no key" without an error.
+        assert_eq!(
+            key_state_inner(&keyring, "x", true),
+            KeyState::StoreUnavailable
+        );
+        assert!(
+            resolve_api_key_inner(&keyring, "x", true)
+                .expect("seam never errors")
+                .is_none()
+        );
+        // Enabled flag off: a non-keyring source behaves exactly as before.
+        let none = ProviderConfig {
+            api_key: ApiKeySource::None,
+            ..provider_with("https://api.example.com/v1")
+        };
+        assert_eq!(key_state_inner(&none, "x", true), KeyState::NoneSource);
+        assert!(
+            resolve_api_key_inner(&none, "x", true)
+                .expect("none never errors")
+                .is_none()
+        );
     }
 }

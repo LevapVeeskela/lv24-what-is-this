@@ -7,7 +7,9 @@
 //! `--network` finds an unreachable provider. A broken keychain is a
 //! warning (with an env-key hint), never a failure.
 
-use wit_core::{KEYRING_SERVICE, KeyringStore, ProviderClient, SecretStore, WitError};
+use wit_core::{
+    ApiKeySource, KEYRING_SERVICE, KeyringStore, ProviderClient, SecretStore, WitError,
+};
 
 use super::common;
 use crate::cli::Cli;
@@ -72,6 +74,11 @@ pub async fn run(cli: &Cli, network: bool) -> wit_core::Result<()> {
             );
         } else if common::is_local_provider(cfg) {
             println!("ok: provider {id:?}: local server, no key needed");
+        } else if let ApiKeySource::Env(name) = &cfg.api_key {
+            println!(
+                "fail: provider {id:?}: env var {name} not visible to this process (use keyring or export it)"
+            );
+            failures += 1;
         } else {
             println!("fail: provider {id:?}: no API key; store one with `what-is-this setup`");
             failures += 1;
@@ -79,15 +86,36 @@ pub async fn run(cli: &Cli, network: bool) -> wit_core::Result<()> {
     }
 
     // (e) Keychain reachability: read an account that is never stored.
-    match KeyringStore::new(KEYRING_SERVICE).get("__wit_doctor_probe__") {
-        Ok(_) => println!("ok: keychain reachable"),
-        Err(err) => println!("warn: keychain unavailable ({err}); use env:NAME keys instead"),
+    // Under the test seam the probe is skipped entirely: the keychain
+    // counts as unavailable without touching the OS.
+    if common::keyring_disabled() {
+        println!(
+            "warn: keychain disabled via WIT_KEYRING_DISABLED (test seam); use env:NAME keys instead"
+        );
+    } else {
+        match KeyringStore::new(KEYRING_SERVICE).get("__wit_doctor_probe__") {
+            Ok(_) => println!("ok: keychain reachable"),
+            Err(err) => println!("warn: keychain unavailable ({err}); use env:NAME keys instead"),
+        }
     }
 
     // (f) With --network, every provider's model list must fetch in time.
     let mut network_failures = 0u32;
     if network {
         for (id, cfg) in &loaded.config.providers {
+            // A cloud provider known to have no key must not hit the
+            // network: the key failure is already reported and counted in
+            // (d); fetching would only mislabel a 401 as "unreachable"
+            // (and flip the pinned exit 3 to 4). Local providers and
+            // unknown keychain states still attempt the fetch.
+            let known_keyless = matches!(
+                common::key_state(cfg, id),
+                common::KeyState::Missing | common::KeyState::NoneSource
+            ) && !common::is_local_provider(cfg);
+            if known_keyless {
+                println!("fail: provider {id:?}: no API key, skipping network check");
+                continue;
+            }
             let key = common::resolve_api_key(cfg, id).unwrap_or(None);
             let client = match ProviderClient::build(cfg, key) {
                 Ok(client) => client,
@@ -109,6 +137,10 @@ pub async fn run(cli: &Cli, network: bool) -> wit_core::Result<()> {
         }
     }
 
+    // Exit pin: check failures (no providers, no default, missing keys)
+    // are Config errors (exit 3); only --network fetch failures are
+    // Provider errors (exit 4). A missing cloud key therefore exits 3 even
+    // with --network: its fetch is skipped above, never mislabelled.
     if network_failures > 0 {
         return Err(WitError::Provider(format!(
             "doctor: {network_failures} provider(s) unreachable"

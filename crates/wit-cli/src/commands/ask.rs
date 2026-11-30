@@ -32,7 +32,7 @@ pub async fn run(
     };
     let model = model.unwrap_or(&pcfg.model).to_string();
 
-    let key = common::resolve_api_key(&pcfg, &provider_id)?;
+    let key = common::resolve_key_or_none_if_local(&pcfg, &provider_id)?;
     if key.is_none() && !common::is_local_provider(&pcfg) {
         return Err(common::missing_key_error(&provider_id));
     }
@@ -69,6 +69,10 @@ pub async fn run(
 /// Exactly one JSON object for `--json`: identity, answer, usage and the
 /// context *summary* (per-file accounting, never full text; paths are the
 /// relative [`ContextBundle::files`] entries, so no absolute paths leak).
+///
+/// Never serialize `bundle.text` (the full prompt) here or anywhere on the
+/// CLI/MCP path: the JSON carries the summary only. Keep [`ContextBundle`]
+/// serialization out of any future MCP surface as well.
 pub fn answer_json(
     provider_id: &str,
     model: &str,

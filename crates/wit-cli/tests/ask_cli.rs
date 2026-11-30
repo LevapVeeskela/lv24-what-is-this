@@ -20,7 +20,7 @@ mod common;
 use common::{MockProvider, TestHome, chat_sse};
 use predicates::prelude::*;
 use serde_json::Value;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, ResponseTemplate};
 
 const KEY_ENV: &str = "WIT_TEST_API_KEY";
@@ -35,17 +35,21 @@ fn mock_openai(home: &TestHome, mock: &MockProvider) {
     );
 }
 
-fn ask_args(target: &std::path::Path, extra: &[&str]) -> Vec<String> {
+fn ask_args_for(provider: &str, target: &std::path::Path, extra: &[&str]) -> Vec<String> {
     let mut args = vec![
         "ask".to_string(),
         "-q".to_string(),
         "What is this?".to_string(),
         "--provider".to_string(),
-        "openai".to_string(),
+        provider.to_string(),
     ];
     args.extend(extra.iter().map(ToString::to_string));
     args.push(target.to_string_lossy().into_owned());
     args
+}
+
+fn ask_args(target: &std::path::Path, extra: &[&str]) -> Vec<String> {
+    ask_args_for("openai", target, extra)
 }
 
 #[test]
@@ -275,5 +279,185 @@ fn ask_invalid_config_exits_3() {
         "config failure must exit 3, got {:?}: {}",
         output.status.code(),
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn ask_provider_flag_selects_the_other_provider() {
+    let mock_a = MockProvider::start();
+    let mock_b = MockProvider::start();
+    let home = TestHome::new();
+    // Two providers, default A. Only B serves chat: if the CLI used the
+    // default instead of `--provider b`, the request would 404 and fail.
+    home.write_config(&format!(
+        r#"
+default_provider = "a"
+
+[providers.a]
+kind = "openai_compat"
+label = "A"
+base_url = "{}/v1"
+model = "gpt-a"
+api_key = "env:{KEY_ENV}"
+
+[providers.b]
+kind = "openai_compat"
+label = "B"
+base_url = "{}/v1"
+model = "gpt-b"
+api_key = "env:{KEY_ENV}"
+"#,
+        mock_a.base_uri(),
+        mock_b.base_uri()
+    ));
+    let target = home.work_file("a.txt", "hello context");
+    mock_b.mount(
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(chat_sse(&["answer-b"], None)),
+            ),
+    );
+
+    let output = home
+        .cmd()
+        .env(KEY_ENV, KEY_VALUE)
+        .args(ask_args_for("b", &target, &["--json"]))
+        .output()
+        .expect("run ask --provider b --json");
+    assert!(
+        output.status.success(),
+        "ask --provider b must succeed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim())
+        .expect("stdout must parse as one JSON object");
+    assert_eq!(value["provider"], "b");
+    assert_eq!(value["model"], "gpt-b");
+    assert_eq!(value["answer"], "answer-b");
+}
+
+#[test]
+fn ask_model_flag_overrides_the_request_and_the_report() {
+    let mock = MockProvider::start();
+    let home = TestHome::new();
+    mock_openai(&home, &mock);
+    let target = home.work_file("a.txt", "hello context");
+    // The mock only matches when the request actually sends model "other",
+    // so a hit proves the flag reached the wire; the JSON report must agree.
+    mock.mount(
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_string_contains("\"model\":\"other\""))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(chat_sse(&["model-other"], None)),
+            ),
+    );
+
+    let output = home
+        .cmd()
+        .env(KEY_ENV, KEY_VALUE)
+        .args(ask_args(&target, &["--model", "other", "--json"]))
+        .output()
+        .expect("run ask --model other --json");
+    assert!(
+        output.status.success(),
+        "ask --model other must succeed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim())
+        .expect("stdout must parse as one JSON object");
+    assert_eq!(value["model"], "other");
+    assert_eq!(value["answer"], "model-other");
+}
+
+#[test]
+fn ask_partial_output_is_kept_but_the_command_still_fails() {
+    let mock = MockProvider::start();
+    let home = TestHome::new();
+    mock_openai(&home, &mock);
+    let target = home.work_file("a.txt", "hello context");
+    // One SSE delta, then an in-band stream error (no [DONE]): the CLI has
+    // already printed the delta, then must fail with the error on stderr.
+    mock.mount(
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"partial-text\"}}]}\n\n",
+                        "data: {\"error\":{\"message\":\"boom mid-stream\"}}\n\n",
+                    )),
+            ),
+    );
+
+    let output = home
+        .cmd()
+        .env(KEY_ENV, KEY_VALUE)
+        .args(ask_args(&target, &[]))
+        .output()
+        .expect("run ask");
+    assert!(!output.status.success(), "mid-stream error must fail");
+    assert_eq!(
+        output.status.code(),
+        Some(4),
+        "stream failure must exit 4, got {:?}: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // The partial delta stays on stdout with no trailing newline (the final
+    // newline only prints on Done); the error goes to stderr alone.
+    assert_eq!(
+        output.stdout,
+        b"partial-text",
+        "stdout must be exactly the partial text, got: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("boom mid-stream"),
+        "stderr must carry the stream error, got: {stderr}"
+    );
+}
+
+#[test]
+fn ask_nonexistent_path_exits_1_and_names_it() {
+    let mock = MockProvider::start();
+    let home = TestHome::new();
+    mock_openai(&home, &mock);
+    // Never created on disk.
+    let missing = home.root().join("work").join("nope.txt");
+
+    let output = home
+        .cmd()
+        .env(KEY_ENV, KEY_VALUE)
+        .args(ask_args(&missing, &[]))
+        .output()
+        .expect("run ask");
+    assert!(
+        !output.status.success(),
+        "ask with a missing path must fail"
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "unreadable path must exit 1, got {:?}: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "errors go to stderr, stdout must be empty, got: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("nope.txt"),
+        "stderr must name the missing path, got: {stderr}"
     );
 }
