@@ -35,6 +35,8 @@ what-is-this setup [--preset ID --provider ID --model MODEL --base-url URL
 
 - No flags: interactive TUI (preset list with `(local)` badges, provider-id prompt,
   base-URL prompt, key prompt for non-local presets, model picker from the live list).
+  Leaving the key empty saves the provider without a key and asks for the model id
+  manually, so a hosted setup can be completed and the key added later.
 - Any flag switches to **non-interactive** mode, which requires `--preset` and
   `--provider` (exit `3` otherwise) plus `--model` (exit `3` when missing).
 - `--base-url <URL>`: override the preset's base URL. Required for `custom`
@@ -61,7 +63,7 @@ what-is-this setup
 what-is-this setup --preset ollama --provider ollama --model qwen3:8b --skip-verify
 export OPENAI_API_KEY=<your-key>
 what-is-this setup --preset openai --provider openai --model gpt-4o --key-env OPENAI_API_KEY --skip-verify
-echo <your-key> | what-is-this setup --preset openai --provider openai --model gpt-4o
+echo <your-key> | what-is-this setup --preset openai --provider openai --model gpt-4o --api-key-stdin
 ```
 
 ## `config` — inspect and modify the user config
@@ -117,8 +119,9 @@ what-is-this providers test <ID> [--chat]
   broken config exits `3`). Key column shows state only, never values. A keychain
   failure shows `keyring (unavailable)` and never fails the command.
 - `models <ID> [--refresh]`: print one cached model id per line. Cache first; a live
-  fetch on miss/expiry, `--refresh` forces it (fetches time out after 15 s).
-  Network failure exits `4`.
+  fetch on miss/expiry, `--refresh` forces it (fetches time out after 15 s). A forced
+  fetch failure exits `4`; without `--refresh`, a stale cached entry may be returned
+  instead.
 - `test <ID> [--chat]`: without `--chat`, fetch the model list and print
   `ok: provider "id" reachable (N models)`. With `--chat`, send
   `Reply with exactly: OK` (`max_output_tokens = 8`) and print the answer.

@@ -25,11 +25,11 @@ CLI (wit-cli) ──────┐
 MCP server (wit-mcp) ├─► wit-core (config · secrets · context · providers · chat · menu)
 ```
 
-`wit-core` owns all logic; `wit-cli` and `wit-mcp` are thin clients over it.
-Neither client duplicates provider resolution, key lookup, context assembly, loopback
-detection or exit/error mapping — the shared helpers live in `wit-cli::commands::common`
-(CLI) and `wit-mcp::tools` (MCP), both delegating to `wit-core`. `#![forbid(unsafe_code)]`
-holds workspace-wide.
+`wit-core` owns the logic; `wit-cli` and `wit-mcp` are clients over it. Both currently
+carry small policy wrappers (provider selection, key-state mapping, loopback detection,
+stream collection) that are duplicated between `wit-cli::commands::common` and
+`wit-mcp::tools`; they must be hoisted into `wit-core` before the desktop client
+becomes a third copy. `#![forbid(unsafe_code)]` holds workspace-wide.
 
 ## Config and secrets
 
@@ -41,7 +41,8 @@ holds workspace-wide.
   nearest-ancestor `.what-is-this.toml` project overlay (provider/model/context only —
   never keys, UI or menu). Atomic writes (temp file + rename).
 - `config::validate` — fail-fast rules: version 1, provider-id charset `[a-z0-9_-]`,
-  base-URL scheme (`https` anywhere; plain `http` only for loopback hosts), non-empty
+  base-URL scheme (`https` anywhere; plain `http` only for loopback hosts), no userinfo,
+  query or fragment in `base_url` (credentials never live in config), non-empty
   model, `context_window > max_output_tokens`, no reserved header overrides, valid
   `env:NAME` references, dangling `default_provider` rejected.
 - `secrets` — keychain abstraction over the `keyring` crate (service
@@ -60,8 +61,10 @@ else is data — the 15 built-in presets in `providers::preset` (OpenAI, Anthrop
 Gemini, OpenRouter, Groq, Mistral, DeepSeek, xAI, Together, Fireworks, Ollama,
 LM Studio, vLLM, llama.cpp server, Custom). Local presets use loopback base URLs and
 `api_key = "none"`. Adapters expose `list_models` (cached 24 h in `models-cache.json`)
-and streaming `stream_chat` (SSE parsers per adapter, 15 s CLI timeout, errors after
-partial output go to stderr with the mapped exit code).
+and streaming `stream_chat` (SSE parsers per adapter with a 4 MiB per-event buffer
+cap; the CLI wraps provider calls and model listing in a 15 s timeout, errors after
+partial output go to stderr with the mapped exit code; MCP currently relies on client
+cancellation — a shared MCP timeout is a follow-up).
 
 ## Context assembly
 
@@ -75,6 +78,8 @@ every skip/truncation reported with a reason). `chat` wraps the bundle with a sy
 prompt that marks file contents as untrusted data.
 
 Only summaries cross the CLI/MCP boundary: per-file `{path, bytes, included_bytes,
-status}`, totals and `truncated`. `ContextBundle::text` (the full prompt) is never
-serialized — agents must not pay for the files twice. Exit `5` (`NoUsableContext`)
-only when every selected item was skipped.
+status}`, totals and `truncated`. `ContextBundle::text` (the full prompt) is skipped
+by serde and redacted in `Debug`, so agents must not pay for the files twice. Exit `5`
+(`NoUsableContext`) when no inlinable content remains (e.g. only directly selected
+secret or binary files); a selected directory stays usable through its tree and skip
+reasons even when every file inside it was skipped.

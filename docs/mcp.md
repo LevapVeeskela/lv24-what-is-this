@@ -93,8 +93,9 @@ Input:
 Output: a JSON array of model-id strings: `["qwen3:8b", "llama3.1:8b"]`.
 
 Cache first (`models-cache.json`, 24 h TTL), live fetch on miss/expiry or `refresh`.
-A broken keychain does not hard-fail the listing — the fetch proceeds without a key
-and any failure is a tool error. **This is the only tool with a filesystem side
+A broken keychain does not hard-fail the listing — the fetch proceeds without a key.
+With `refresh: true` a fetch failure is a tool error; without it, a stale cache entry
+may be returned. **This is the only tool with a filesystem side
 effect**: on a successful network fetch the provider's cache entry is rewritten
 (best-effort; a write failure still returns the fresh models).
 
