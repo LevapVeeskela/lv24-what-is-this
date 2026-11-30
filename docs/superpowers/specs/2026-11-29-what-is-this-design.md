@@ -250,7 +250,7 @@ skip_secret_files = true     # .env, *.pem, id_rsa*, credentials, ...
 extra_ignore = [".git", "node_modules", ".venv", "target", "dist", "build"]
 
 [ui]
-locale = "en"                # en | ru | zh-CN
+locale = "system"            # system | en | ru | zh-CN
 theme = "system"
 
 [menu]
@@ -293,10 +293,11 @@ max_output_tokens = 4096
   uses the configured default model and never performs network IO.
 - Precedence: CLI flags > project `.what-is-this.toml` (nearest ancestor) > user config >
   built-in defaults. Project config may set provider/model/context, never keys, UI or menu.
-- Locale defaults to the OS language when it is en, ru or zh; otherwise en. A manual override is
-  persisted in `[ui].locale`. UI catalogs live in `apps/desktop/src/i18n/locales/{en,ru,zh-CN}.json`
-  with identical keys; the menu cache carries the three localized titles, so switching locale
-  updates the context menu without a restart.
+- Locale defaults to the OS language when it is en, ru or zh; otherwise en. `[ui].locale = "system"`
+  follows the OS language on every launch; a manual override (`en`, `ru`, `zh-CN`) is persisted.
+  UI catalogs live in `apps/desktop/src/i18n/locales/{en,ru,zh-CN}.json`
+  with identical keys; the menu cache carries the three localized titles and a **concrete**
+  resolved locale, so switching locale updates the context menu without a restart.
 - Writes are atomic (temp file + rename). Validation errors fail fast with a path and line.
 - A provider may set `allow_insecure_http = true` (default false) to permit a plain-HTTP
   `base_url` to a non-loopback host, only for trusted private networks (e.g. a corporate

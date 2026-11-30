@@ -218,6 +218,42 @@ what-is-this ask -q "Where is retry logic?" src/ --provider openai
 what-is-this ask -q "Summarize" . --json > answer.json
 ```
 
+## `open` — hand files to the desktop app
+
+```
+what-is-this open [--provider ID] [--settings] [--request-stdin] [PATH]...
+```
+
+- Chat mode (`open [PATH]...`): at least one `PATH` is required (clap usage
+  error, exit `2` when missing). Missing paths exit `3`; stored paths are
+  always absolute. `--provider <ID>` selects the provider for the chat.
+- `--settings`: open the Settings view instead of starting a chat (no paths
+  needed).
+- `--request-stdin`: read a complete `LaunchRequest` JSON document (version 1,
+  max 256 KiB) from stdin and hand it over verbatim. Conflicts with `PATH`,
+  `--provider` and `--settings` (clap usage error, exit `2`); a malformed or
+  invalid document exits `3`.
+- The request is written to `%TEMP%\what-is-this\<id>.json` (secret-free,
+  ≤ 256 KiB) and the GUI is spawned detached as
+  `<gui> --request-file <path>` with no console window. Nothing is printed on
+  success.
+- GUI discovery: `WIT_GUI_PATH` > registry
+  `HKCU\Software\LV24\WhatIsThis\GuiPath` > `WhatIsThis.exe` next to the CLI.
+  When the GUI cannot be found or launched, the request file is removed and
+  the command exits `3` with an install hint
+  (`` install the desktop app (`what-is-this menu install`) ``). The GUI
+  deletes the request file after reading it; a failed launch never leaves one
+  behind.
+
+Examples:
+
+```sh
+what-is-this open src/main.rs
+what-is-this open --provider ollama src/ Cargo.toml
+what-is-this open --settings
+echo '{"version":1,"provider":null,"paths":[],"settings":true,"setup":false}' | what-is-this open --request-stdin
+```
+
 ## `mcp` — serve the MCP server over stdio
 
 ```
@@ -239,3 +275,4 @@ reads:
 |---|---|
 | `WIT_CONFIG_DIR` | Config root: `<dir>/config.toml`, cache in `<dir>/cache`. Empty/unset → platform discovery. |
 | `WIT_KEYRING_DISABLED` | Truthy (`1`/`true`/`yes`/`on`, any case) disables OS-keychain access: reads resolve to "no key" / `keyring (unavailable)`, and `setup --api-key-stdin` refuses to store a key. **Test/CI seam, not a user feature** — never set in production. |
+| `WIT_GUI_PATH` | GUI executable for `open`: overrides registry discovery (`HKCU\Software\LV24\WhatIsThis\GuiPath`) and the `WhatIsThis.exe`-next-to-the-CLI fallback. **Test/portable seam** — points at the installed desktop app in production. |

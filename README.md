@@ -113,6 +113,21 @@ what-is-this ask -q "What does this project do?" . --json
 {"version":1,"provider":"ollama","model":"qwen3:8b","answer":"…","usage":{"input_tokens":120,"output_tokens":45},"context":{"files":[{"path":"README.md","bytes":1200,"included_bytes":1200,"status":"included"}],"total_bytes":1200,"estimated_tokens":400,"truncated":false}}
 ```
 
+## Open in the desktop app
+
+```sh
+what-is-this open src/main.rs              # chat about files in the desktop window
+what-is-this open --provider ollama src/   # pick the provider for this chat
+what-is-this open --settings               # open Settings instead of a chat
+```
+
+Writes a secret-free request file to `%TEMP%\what-is-this\` and launches
+`WhatIsThis.exe` with `--request-file <path>` (`WIT_GUI_PATH` override,
+registry `HKCU\Software\LV24\WhatIsThis\GuiPath`, else next to the CLI).
+Nothing is printed on success; exits `3` with an install hint when the
+desktop app is missing (requires the desktop build — see
+[Not yet included](#not-yet-included)).
+
 ## Providers and config
 
 ```sh

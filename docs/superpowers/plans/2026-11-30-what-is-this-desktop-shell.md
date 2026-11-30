@@ -49,7 +49,7 @@
 - Produces in `wit_contract::menu`: `MENU_CACHE_VERSION: u32 = 1`; `MenuTitleSet { root, settings, setup }`; `MenuTitles { en, ru, zh_cn }`; `MenuProvider { id, label, model, has_key: bool }`; `MenuCache { version, locale, enabled, show_settings_item, titles, providers }`; `default_titles()`.
 - Produces in `wit_contract::request`: `REQUEST_VERSION: u32 = 1`; `MAX_REQUEST_BYTES: u64 = 256 * 1024`; `LaunchRequest { version, provider: Option<String>, paths: Vec<PathBuf>, settings: bool, setup: bool }`; `request_dir() -> PathBuf`; `write_request(&LaunchRequest, &Path) -> Result<PathBuf, RequestError>`; `read_request(&Path) -> Result<LaunchRequest, RequestError>`.
 - Produces in `wit_core::locale`: `SUPPORTED_LOCALES: [&str; 3] = ["en", "ru", "zh-CN"]`; `system_locale() -> &'static str`; `resolve_locale(raw: &str) -> &'static str`.
-- Produces in `wit_core::menu`: `build_menu_cache(cfg: &Config, key_present: &BTreeMap<String, bool>) -> MenuCache`; `write_menu_cache(paths: &AppPaths, cfg: &Config, key_present: &BTreeMap<String, bool>) -> Result<()>`.
+- Produces in `wit_core::menu`: `build_menu_cache(cfg: &Config, key_present: &BTreeMap<String, bool>) -> MenuCache`; `write_menu_cache(paths: &AppPaths, cfg: &Config, key_present: &BTreeMap<String, bool>) -> Result<()>`; `key_presence(cfg: &Config, keyring_disabled: bool) -> BTreeMap<String, bool>`; and `wit_core::providers::is_local_provider(cfg: &ProviderConfig) -> bool`.
 - Consumes: existing `Config`, `AppPaths`, `WitError`.
 
 - [ ] **Step 1: Write the failing contract tests**
@@ -159,7 +159,7 @@ Tests: `ru-RU`, `ru`, `zh-Hans-CN`, `zh-CN`, `en-US`, `de-DE`, `system` (with a 
 
 `UiConfig::default().locale = "system"`; validation: `locale` must be `"system"` or one of `SUPPORTED_LOCALES`, else `WitError::Config("ui.locale must be system, en, ru or zh-CN, got ...")`.
 `wit-core/src/menu.rs`: re-export contract types; `build_menu_cache` uses `resolve_locale(&cfg.ui.locale)`, `cfg.menu.enabled`, `cfg.menu.show_settings_item`, and the key map. `write_menu_cache` serializes, checks `raw.len() <= 64 * 1024` (error `WitError::Config("menu cache exceeds 64 KiB")`), writes atomically as today.
-CLI: add `common::key_presence(cfg: &Config) -> BTreeMap<String,bool>` using `key_state` (`StoreUnavailable`/`Missing`/`NoneSource` → false; `Env` present or keyring present → true). Update `config set` and `setup` to pass it to `write_menu_cache`.
+CLI: `common::key_presence(cfg)` delegates to `wit_core::menu::key_presence(cfg, keyring_disabled())`; the core policy counts a keyring/env key and keyless **local** providers as usable, and missing/cloud-none/unavailable as not usable. Update `config set` and `setup` to pass it to `write_menu_cache`.
 
 - [ ] **Step 6: Run the tests**
 
@@ -289,15 +289,15 @@ Root `package.json`: `"private": true`, `"packageManager": "pnpm@9.15.0"`, scrip
 
 `apps/desktop/package.json` exact deps per research: `@tauri-apps/api 2.13.0`, `@tauri-apps/cli 2.13.0`, `react 19.3.1`, `react-dom 19.3.1`, `react-markdown`, `remark-gfm`; dev: `vite 8.4.0`, `@vitejs/plugin-react 6.3.0`, `typescript ~6.0.3`, `vitest 5.1.2`, `jsdom 31.0.1`, `@testing-library/react 16.3.3`, `@testing-library/dom 10.4.2`, `@testing-library/user-event 14.6.13`, ESLint + `typescript-eslint` + `eslint-plugin-react-hooks`.
 
-`tauri.conf.json` per research: productName `What is this?`, `mainBinaryName: "WhatIsThis"`, identifier `by.lv24.whatisthis`, devUrl `http://localhost:1420`, frontendDist `../dist`, window 520×680 centered, CSP, NSIS currentUser. `capabilities/default.json` only `core:event:default`.
+`tauri.conf.json` per research: productName `What is this` (Tauri 2.13 rejects `?`; the window title is the localized `What is this?`), `mainBinaryName: "WhatIsThis"`, identifier `by.lv24.whatisthis`, devUrl `http://localhost:1420`, frontendDist `../dist`, window 520×680 centered, CSP, NSIS currentUser. `capabilities/default.json` only `core:event:default`.
 
 - [ ] **Step 2: Implement backend state and request handling**
 
-`state.rs`: `AppState { paths: AppPaths, config: Config, user_path: PathBuf, session: Mutex<Option<Session>>, chat: Mutex<Option<JoinHandle<()>>> }`. Load `Config::load` at startup; if no config, `Config::default()` (GUI first-run). `request.rs`: `parse_args(args: &[String]) -> Option<PathBuf>` for `--request-file`; `read_and_delete(path) -> Result<LaunchRequest>`; `apply_request(app, request)`: if settings → emit `app://open-settings`; if setup or `config.providers.is_empty()` → emit `app://open-setup`; else store paths and emit `app://request` with `{paths}`.
+`state.rs`: `AppState { paths: AppPaths, config: Config, user_path: PathBuf, session: Mutex<Option<Session>>, chat: Mutex<Option<JoinHandle<()>>> }`. Load `Config::load` at startup; if no config, `Config::default()` (GUI first-run). `request.rs`: `parse_args(args: &[String]) -> Option<PathBuf>` for `--request-file`; `read_request_from_dir(path, &request_dir())` (containment: parent must be the request dir and `.json`), delete only after a successful read; `apply_request(app, request)`: if settings → emit `app://open-settings`; if setup or `config.providers.is_empty()` → emit `app://open-setup`; else store paths and emit `app://request` with `{paths}`.
 Single-instance plugin registered first; callback parses args, reads request, focuses window, emits.
 Startup: parse `std::env::args()` for `--request-file` and apply after the window is ready (`setup` hook).
 `get_state`: map config to DTO; `has_key` via `resolve_api_key` (degrade to false); `menu_status` via `wit_shell::status()` (stub in Task 3 returning `{installed:false,...}` until Task 7).
-`save_provider`/`remove_provider`/`set_default_provider`/`save_settings`: load user layer only (parse `paths.config_file()`; missing → `Config::default()`), mutate, validate, save atomically, reload merged, refresh menu cache with `common`-equivalent key presence (implement in `state.rs`), return DTO. Keychain writes only on explicit key input; never return values.
+`save_provider`/`remove_provider`/`set_default_provider`/`save_settings`: load user layer only (parse `paths.config_file()`; missing → `Config::default()`), mutate, validate, save atomically, reload merged, refresh menu cache with `wit_core::menu::key_presence` (no duplicate policy), return DTO. Keychain writes only on explicit key input; never return values.
 `test_provider`/`list_models`: 15 s timeout; `list_models_cached(paths.cache_dir())`; errors sanitized.
 `chat_start`: build context from `session.paths` with provider window; store bundle; spawn task with `ProviderClient`/`ChatSession`; emit `chat://delta` (coalesce 32 ms), `chat://done` (`{requestId, usage}`), `chat://error` (`{requestId, message}`); abort previous. `chat_cancel`: abort, emit done cancelled.
 
@@ -345,6 +345,8 @@ git commit -m "feat(desktop): scaffold Tauri app with shared state and request h
 - `chatReducer.test.ts`: deltas append; done marks complete; error after partial keeps text; stale requestId ignored; reset clears.
 - `events.test.ts`: request replacement cancels the old request and clears transcript.
 - `markdown.test.tsx`: `<script>alert(1)</script>` is not rendered as HTML (react-markdown default), code blocks render.
+
+Add `oxlint` as a dev dependency (TypeScript 6 is incompatible with the current `typescript-eslint` peer range) and a `pnpm lint` script (`oxlint src`). CI runs `pnpm lint` with the other UI checks.
 
 - [ ] **Step 2: Run to see failures**
 
