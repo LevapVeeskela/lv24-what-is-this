@@ -21,15 +21,22 @@ only through Tauri commands and events. Exactly one capability
 
 - Providers table: add/edit/remove, key state (`keyring`/`env:NAME`/missing —
   values never shown), `test` (reachability, 15 s timeout), model list
-  refresh, default provider.
+  refresh, default provider. Editing is lossless: the plain-HTTP opt-in
+  (`allow_insecure_http`, for trusted private hosts) and extra headers
+  round-trip, so re-saving a corporate provider cannot break it. New
+  (unsaved) providers refresh models via `preview_models` against the typed
+  form, so it works on first run.
 - Context budgets (`max_files`, `max_file_bytes`, `max_total_bytes`,
   `use_gitignore`, `skip_secret_files`, `extra_ignore`).
 - Locale: `System`, English, Русский, 中文 — writes `[ui].locale`
   (`system | en | ru | zh-CN`), switches the UI immediately and refreshes the
   menu cache so the Explorer menu follows without an Explorer restart.
-- Theme; menu status + install/uninstall buttons (see `docs/windows-menu.md`).
+- Theme (`system | light | dark`): applied immediately via `data-theme`
+  (`system` tracks the OS preference live); menu status + install/uninstall
+  buttons (see `docs/windows-menu.md`).
 - Saves touch only the user layer, validate first, then refresh the menu
-  cache. Keychain writes happen only on explicit key input.
+  cache. Keychain writes happen only on explicit key input. A failed save
+  never closes the editor and never shows the "saved" note.
 
 ## First-run wizard (`Wizard.tsx`)
 
@@ -55,7 +62,23 @@ deletes it, then:
 writes it. Second launch while running: the single-instance plugin forwards
 `--request-file` args to the first window, focuses it, and emits
 `app://request` — one window, never two. Malformed/oversized files outside the
-request dir are rejected and never open a wrong selection.
+request dir are rejected and never open a wrong selection. A cold start
+stores the requested provider synchronously (no file IO); the frontend
+prepares the bundle on mount, so the menu selection survives a launch.
+
+## Build
+
+- `cargo test -p what-is-this-desktop` and friends work on a clean clone
+  with no prebuilt binaries: `build.rs` copies real release artifacts into
+  `src-tauri/resources/` when they exist, otherwise leaves empty placeholders
+  (with a build-script warning).
+- `pnpm --filter what-is-this-desktop tauri build` bundles the CLI, MCP and
+  menu binaries via `bundle.resources` → `src-tauri/resources/`.
+  `beforeBuildCommand` runs `pnpm bundle:resources`
+  (`scripts/prepare-resources.mjs`), which fails loudly when a release binary
+  is missing — build them first:
+  `cargo build --release -p wit-cli -p wit-mcp -p wit-menu`.
+  Never commit real binaries into `resources/` (git-ignored).
 
 ## Localization
 
