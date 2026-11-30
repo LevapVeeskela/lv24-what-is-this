@@ -31,6 +31,7 @@ jobs:
         with:
           node-version: 24
       - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter what-is-this-desktop lint
       - run: pnpm --filter what-is-this-desktop typecheck
       - run: pnpm --filter what-is-this-desktop test
       - run: pnpm --filter what-is-this-desktop build

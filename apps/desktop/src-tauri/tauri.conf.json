@@ -40,8 +40,28 @@
       "icons/128x128@2x.png",
       "icons/icon.ico"
     ],
+    "resources": {
+      "../../../target/release/what-is-this.exe": "what-is-this.exe",
+      "../../../target/release/what-is-this-mcp.exe": "what-is-this-mcp.exe",
+      "../../../target/release/wit_menu.dll": "WhatIsThis.Menu.dll",
+      "../../../packaging/windows/msix/AppxManifest.xml": "msix/AppxManifest.xml",
+      "../../../packaging/windows/msix/Install-Dev.ps1": "msix/Install-Dev.ps1",
+      "../../../packaging/windows/msix/Uninstall.ps1": "msix/Uninstall.ps1",
+      "../../../packaging/windows/msix/Build-Msix.ps1": "msix/Build-Msix.ps1",
+      "../../../packaging/windows/msix/make-assets.ps1": "msix/make-assets.ps1",
+      "../../../packaging/windows/msix/dev-cert.md": "msix/dev-cert.md",
+      "../../../packaging/windows/msix/README.md": "msix/README.md",
+      "../../../packaging/windows/msix/Assets/Square44x44Logo.png": "msix/Assets/Square44x44Logo.png",
+      "../../../packaging/windows/msix/Assets/Square150x150Logo.png": "msix/Assets/Square150x150Logo.png",
+      "../../../packaging/windows/msix/Assets/StoreLogo.png": "msix/Assets/StoreLogo.png"
+    },
     "windows": {
-      "nsis": { "installMode": "currentUser" }
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["English", "Russian", "SimpChinese"],
+        "displayLanguageSelector": true,
+        "installerHooks": "../../../packaging/windows/nsis/installer-hooks.nsh"
+      }
     }
   }
 }
