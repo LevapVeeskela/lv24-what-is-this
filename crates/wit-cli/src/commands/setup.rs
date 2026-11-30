@@ -131,11 +131,6 @@ async fn run_non_interactive(args: &SetupArgs, cli: &Cli) -> wit_core::Result<()
     } else {
         (ApiKeySource::Keyring, None)
     };
-    if matches!(api_key, ApiKeySource::Keyring) && verify_key.is_none() && !spec.local {
-        eprintln!(
-            "warn: no API key configured for non-local preset {preset_id:?}; continuing without a stored key (use --key-env VAR or --api-key-stdin)"
-        );
-    }
 
     let provider_cfg = ProviderConfig {
         kind: spec.kind.clone(),
@@ -147,6 +142,20 @@ async fn run_non_interactive(args: &SetupArgs, cli: &Cli) -> wit_core::Result<()
         max_output_tokens: spec.max_output_tokens,
         headers: BTreeMap::new(),
     };
+    // Seam-aware: a key already stored in the keychain counts, so only warn
+    // when neither the in-memory key nor `resolve_api_key` (which respects
+    // `WIT_KEYRING_DISABLED`) yields one.
+    if matches!(provider_cfg.api_key, ApiKeySource::Keyring)
+        && !spec.local
+        && verify_key.is_none()
+        && common::resolve_api_key(&provider_cfg, provider_id)
+            .unwrap_or(None)
+            .is_none()
+    {
+        eprintln!(
+            "warn: no API key configured for non-local preset {preset_id:?}; continuing without a stored key (use --key-env VAR or --api-key-stdin)"
+        );
+    }
 
     if !args.skip_verify {
         verify_model(&provider_cfg, provider_id, verify_key, &paths).await?;
@@ -344,7 +353,8 @@ async fn verify_model(
 /// when the user layer leaves it empty, validate, save, then reload the
 /// merged config and refresh the menu cache. With a project overlay in
 /// effect the merged result is validated and the user file is rolled back
-/// on failure.
+/// on failure (including a failed merged reload: the save is transactional,
+/// so any post-save surprise restores the previous user file).
 fn save_and_finish(
     paths: &wit_core::AppPaths,
     provider_id: &str,
@@ -391,21 +401,20 @@ fn save_and_finish(
     config.validate()?;
     config.save(&user_path)?;
     // Reload the merged config so overlays and current values — not just
-    // the saved user file — are reflected in the menu cache. With a project
-    // overlay in effect, verify the merged result and roll back the user
-    // file when the merge turns invalid.
-    let merged = Config::load(paths, &cwd)?;
+    // the saved user file — are reflected in the menu cache. The save is
+    // transactional: a failed merged reload (e.g. a malformed project
+    // overlay) or a merged validation failure rolls the user file back.
+    let merged = match Config::load(paths, &cwd) {
+        Ok(merged) => merged,
+        Err(err) => {
+            rollback_user_file(&user_path, previous);
+            return Err(err);
+        }
+    };
     if merged.project_path.is_some()
         && let Err(err) = merged.config.validate()
     {
-        match previous {
-            Some(bytes) => {
-                let _ = fs::write(&user_path, &bytes);
-            }
-            None => {
-                let _ = fs::remove_file(&user_path);
-            }
-        }
+        rollback_user_file(&user_path, previous);
         return Err(err);
     }
     if !no_menu && let Err(err) = wit_core::menu::write_menu_cache(paths, &merged.config) {
@@ -417,6 +426,21 @@ fn save_and_finish(
     );
     println!("Next: run `what-is-this doctor` to verify the setup");
     Ok(())
+}
+
+/// Restore the user file after a failed post-save merged check: previous
+/// bytes return via the same atomic write `config set` uses (a crash
+/// mid-rollback cannot truncate the config), or the new file is removed
+/// when there was none.
+fn rollback_user_file(user_path: &std::path::Path, previous: Option<Vec<u8>>) {
+    match previous {
+        Some(bytes) => {
+            let _ = super::config::atomic_write(user_path, &bytes);
+        }
+        None => {
+            let _ = fs::remove_file(user_path);
+        }
+    }
 }
 
 /// Read one line from stdin (for `--api-key-stdin`); the value is trimmed

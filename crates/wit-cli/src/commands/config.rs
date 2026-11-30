@@ -341,7 +341,7 @@ fn deep_merge(base: Json, overlay: Json) -> Json {
 }
 
 /// Write atomically: unique temp file in the target dir, then rename.
-fn atomic_write(path: &Path, content: &[u8]) -> wit_core::Result<()> {
+pub(super) fn atomic_write(path: &Path, content: &[u8]) -> wit_core::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
