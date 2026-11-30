@@ -33,8 +33,13 @@ impl SseDecoder {
     /// Feed a chunk; returns the events completed by this chunk.
     ///
     /// Errors when a complete event or the remaining pending buffer exceeds
-    /// [`MAX_SSE_EVENT_BYTES`].
+    /// [`MAX_SSE_EVENT_BYTES`]. A single chunk larger than the cap is
+    /// rejected before it is copied into the buffer; the post-extend checks
+    /// below stay as defense-in-depth.
     pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<SseEvent>> {
+        if chunk.len() > MAX_SSE_EVENT_BYTES {
+            return Err(oversized_event_error());
+        }
         self.buf.extend_from_slice(chunk);
         self.drain_complete()
     }
@@ -240,6 +245,19 @@ mod tests {
     }
 
     #[test]
+    fn single_oversized_chunk_rejected_before_buffering() {
+        let mut d = SseDecoder::default();
+        let chunk = vec![b'x'; MAX_SSE_EVENT_BYTES + 1];
+        let err = d.push(&chunk).unwrap_err().to_string();
+        assert!(
+            err.contains("SSE event exceeded 4194304 bytes"),
+            "single oversized chunk must error with the cap message: {err}"
+        );
+        // The rejected chunk was never buffered: the decoder still works.
+        assert!(d.push(b"data: ok\n\n").unwrap().len() == 1);
+    }
+
+    #[test]
     fn oversized_complete_block_errors() {
         let mut d = SseDecoder::default();
         let mut block = vec![b'x'; MAX_SSE_EVENT_BYTES + 1];
@@ -278,12 +296,13 @@ mod tests {
             err.contains("SSE event exceeded"),
             "error must name the overflow: {err}"
         );
-        // Same for finish: an unterminated oversized remainder errors.
+        // A single oversized chunk is rejected before buffering, so the
+        // decoder is unpoisoned: finish sees an empty buffer and succeeds.
         let mut d2 = SseDecoder::default();
         let big = vec![b'z'; MAX_SSE_EVENT_BYTES + 1];
         assert!(d2.push(&big).is_err());
-        // finish on the errored decoder still reports the overflow.
-        assert!(d2.finish().is_err());
+        assert!(d2.finish().unwrap().is_empty());
+        assert_eq!(d2.push(b"data: ok\n\n").unwrap().len(), 1);
     }
 
     #[test]

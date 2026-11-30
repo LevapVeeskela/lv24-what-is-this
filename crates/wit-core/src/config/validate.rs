@@ -37,12 +37,10 @@ impl Config {
                     "invalid provider id {id:?}: use only [a-z0-9_-]"
                 )));
             }
-            let url = provider.base_url.parse::<url::Url>().map_err(|e| {
-                WitError::Config(format!(
-                    "provider {id:?}: invalid base_url {:?}: {e}",
-                    provider.base_url
-                ))
-            })?;
+            let url = provider
+                .base_url
+                .parse::<url::Url>()
+                .map_err(|e| WitError::Config(format!("provider {id:?}: invalid base_url: {e}")))?;
             if !url.username().is_empty()
                 || url.password().is_some()
                 || url.query().is_some()
@@ -56,8 +54,7 @@ impl Config {
                 "https" => {
                     if url.host_str().is_none_or(str::is_empty) {
                         return Err(WitError::Config(format!(
-                            "provider {id:?}: base_url {:?} has no host",
-                            provider.base_url
+                            "provider {id:?}: base_url has no host"
                         )));
                     }
                 }
@@ -298,6 +295,29 @@ mod tests {
             assert!(
                 !err.contains("secret-token"),
                 "error must not echo the raw URL for {url}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_base_url_never_echoes_token() {
+        // Unparseable URLs and hostless URLs must not echo the raw value:
+        // a malformed URL can itself contain a pasted token.
+        for url in [
+            "not a url with SENTINEL-TOKEN-xyz789",
+            "https://api.example.com:SENTINEL-TOKEN-xyz789/v1",
+        ] {
+            let cfg = config_with(|c| {
+                c.providers.get_mut("good").unwrap().base_url = url.to_string();
+            });
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("invalid base_url") || err.contains("has no host"),
+                "unexpected message for {url:?}: {err}"
+            );
+            assert!(
+                !err.contains("SENTINEL-TOKEN-xyz789"),
+                "error must not echo the raw URL for {url:?}: {err}"
             );
         }
     }
