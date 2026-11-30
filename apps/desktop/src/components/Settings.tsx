@@ -661,7 +661,7 @@ export function Settings({ t, dto, onState, onClose }: SettingsProps) {
         <button
           type="button"
           disabled={busy || !writable}
-          onClick={() => void run(() => installMenu(false, true))}
+          onClick={() => void run(() => installMenu(true, true))}
         >
           {t("settings.installMenu")}
         </button>

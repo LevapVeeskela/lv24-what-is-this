@@ -389,10 +389,10 @@ pub fn persist_user_config(paths: &AppPaths, config: &Config) -> wit_core::Resul
     Ok(loaded.config)
 }
 
-/// Localized window title for a concrete locale.
+/// Localized window title for a configured locale (`system` resolves first).
 #[must_use]
 pub fn window_title_for(locale: &str) -> String {
-    match locale {
+    match wit_core::resolve_locale(locale) {
         "ru" => "Что это?",
         "zh-CN" => "这是什么？",
         _ => "What is this?",
@@ -530,6 +530,8 @@ pub fn refresh_menu_cache(state: &AppState) {
     if let Err(e) = wit_core::write_menu_cache(&paths, &config, &presence) {
         eprintln!("warning: menu cache refresh failed: {}", sanitize_error(&e));
     }
+    // Keep the classic-menu fallback label in sync with the cache locale.
+    let _ = wit_shell::refresh_fallback_title(&paths);
 }
 
 /// Resolved concrete UI locale without touching the keychain or the shell:
@@ -1417,7 +1419,10 @@ mod tests {
         assert_eq!(window_title_for("en"), "What is this?");
         assert_eq!(window_title_for("ru"), "Что это?");
         assert_eq!(window_title_for("zh-CN"), "这是什么？");
-        assert_eq!(window_title_for("system"), "What is this?");
+        assert_eq!(
+            window_title_for("system"),
+            window_title_for(wit_core::system_locale())
+        );
     }
 
     #[test]
