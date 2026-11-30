@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/wit-core", "crates/wit-cli", "crates/wit-mcp", "crates/wit-contract", "crates/wit-shell", "apps/desktop/src-tauri"]
+members = ["crates/wit-core", "crates/wit-cli", "crates/wit-mcp", "crates/wit-contract", "crates/wit-menu", "crates/wit-shell", "apps/desktop/src-tauri"]
 # keep bare `cargo build|test|clippy` at the root fast — the GUI is built explicitly
 default-members = ["crates/*"]
 
