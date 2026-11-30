@@ -1,16 +1,9 @@
 //! `get_state` and `save_settings` commands.
 
 use serde::{Deserialize, Serialize};
-use tauri::State;
+use tauri::{AppHandle, Manager, State};
 
-use crate::state::{AppState, AppStateDto, mutate_user_config, snapshot};
-
-/// Full UI state snapshot. Consumes any pending settings/setup navigation
-/// exactly once.
-#[tauri::command]
-pub fn get_state(state: State<'_, AppState>) -> Result<AppStateDto, String> {
-    snapshot(&state)
-}
+use crate::state::{AppState, AppStateDto, mutate_user_config, snapshot, window_title_for};
 
 /// Settings form input. `default_provider = None` clears the default.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,10 +29,18 @@ fn valid_id(id: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
 }
 
-/// Validate and save user settings (user layer only), then return the
-/// refreshed state.
-#[tauri::command]
-pub fn save_settings(
+/// Full UI state snapshot. Consumes any pending settings/setup navigation
+/// exactly once.
+#[tauri::command(async)]
+pub async fn get_state(state: State<'_, AppState>) -> Result<AppStateDto, String> {
+    snapshot(&state)
+}
+
+/// Validate and save user settings (user layer only), refresh the native
+/// window title to the new locale, then return the refreshed state.
+#[tauri::command(async)]
+pub async fn save_settings(
+    app: AppHandle,
     state: State<'_, AppState>,
     input: SettingsInput,
 ) -> Result<AppStateDto, String> {
@@ -81,5 +82,17 @@ pub fn save_settings(
         cfg.menu.show_settings_item = input.menu_show_settings_item;
         Ok(())
     })?;
-    snapshot(&state)
+    crate::state::refresh_menu_cache(&state);
+    crate::state::invalidate_menu_status(&state);
+    let dto = snapshot(&state)?;
+    apply_window_title(&app, &dto.locale);
+    Ok(dto)
+}
+
+/// Localize the native window title (I-3). `document.title` is only a
+/// fallback: the OS chrome reads the Rust-side title.
+pub fn apply_window_title(app: &AppHandle, locale: &str) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.set_title(&window_title_for(locale));
+    }
 }

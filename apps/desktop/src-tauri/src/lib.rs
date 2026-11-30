@@ -12,7 +12,10 @@ pub mod state;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
-/// Payload for `app://request`: a new selection replaces the session.
+/// Payload for `app://request`: a new selection replaces the session. The
+/// bundle is prepared lazily by the frontend (`prepare_session`), never
+/// synchronously in the single-instance callback, so the window never
+/// stalls on a walk/assemble.
 #[derive(Debug, Clone, Serialize)]
 struct RequestPayload {
     paths: Vec<std::path::PathBuf>,
@@ -28,9 +31,18 @@ struct SecondInstancePayload {
     cwd: String,
 }
 
+/// Payload for `app://error`: app-level failures (e.g. an invalid request
+/// file). Distinct from `chat://error`, which always carries the turn's
+/// `requestId`.
+#[derive(Debug, Clone, Serialize)]
+struct AppErrorPayload {
+    message: String,
+}
+
 /// Apply a launch request: route to settings/setup or store the selection
 /// (replacing the session and cancelling any stream) and notify the
-/// frontend.
+/// frontend. Never walks files here: the frontend prepares the bundle
+/// asynchronously after receiving `app://request`.
 fn apply_request(app: &AppHandle, req: wit_contract::request::LaunchRequest) {
     let Some(app_state) = app.try_state::<state::AppState>() else {
         return;
@@ -47,35 +59,20 @@ fn apply_request(app: &AppHandle, req: wit_contract::request::LaunchRequest) {
         }
         request::RequestDecision::OpenChat { paths, provider } => {
             // New request replaces the session and cancels the stream.
-            // Prepare the bundle at once so the frontend gets the summary
-            // with the event; on failure still replace the paths and let the
-            // frontend retry the prepare (surfacing the error inline).
-            match state::prepare_session(&app_state, paths.clone(), provider.clone(), None) {
-                Ok(info) => {
-                    let _ = app.emit(
-                        "app://request",
-                        RequestPayload {
-                            paths,
-                            provider,
-                            model: Some(info.model.clone()),
-                            summary: Some(info),
-                        },
-                    );
-                }
-                Err(err) => {
-                    eprintln!("prepare_session failed for request: {err}");
-                    let _ = state::replace_session(&app_state, paths.clone());
-                    let _ = app.emit(
-                        "app://request",
-                        RequestPayload {
-                            paths,
-                            provider,
-                            model: None,
-                            summary: None,
-                        },
-                    );
-                }
+            // The bundle is prepared by the frontend via `prepare_session`
+            // so this callback stays fast and the window never stalls.
+            if let Err(err) = state::replace_session(&app_state, paths.clone()) {
+                eprintln!("replace_session failed for request: {err}");
             }
+            let _ = app.emit(
+                "app://request",
+                RequestPayload {
+                    paths,
+                    provider,
+                    model: None,
+                    summary: None,
+                },
+            );
         }
     }
 }
@@ -87,18 +84,19 @@ fn app_state_provider_count(app_state: &state::AppState) -> usize {
 }
 
 /// Read, delete and apply a request file. Failures are swallowed: a bad
-/// file must never prevent startup or crash the running instance.
+/// file must never prevent startup or crash the running instance. An
+/// invalid file surfaces as a visible app-level error, never as
+/// `chat://error` with an empty id.
 fn handle_request_file(app: &AppHandle, path: &std::path::Path) {
     match request::read_and_delete(path) {
         Ok(req) => apply_request(app, req),
         Err(err) => {
             eprintln!("ignoring invalid request file {}: {err}", path.display());
             let _ = app.emit(
-                "chat://error",
-                serde_json::json!({
-                    "requestId": "",
-                    "message": state::sanitize_error(&err),
-                }),
+                "app://error",
+                AppErrorPayload {
+                    message: state::sanitize_error(&err),
+                },
             );
         }
     }
@@ -112,6 +110,18 @@ fn focus_main_window(app: &AppHandle) {
     }
 }
 
+fn apply_startup_title(app: &AppHandle) {
+    let Some(app_state) = app.try_state::<state::AppState>() else {
+        return;
+    };
+    let locale = state::snapshot(&app_state)
+        .map(|dto| dto.locale)
+        .unwrap_or_else(|_| "en".to_string());
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.set_title(&state::window_title_for(&locale));
+    }
+}
+
 /// Entry point for the desktop binary.
 pub fn run() {
     // Startup request first: `--request-file <path>` is applied after the
@@ -120,13 +130,9 @@ pub fn run() {
     let startup_args: Vec<String> = std::env::args().collect();
     let startup_request = request::parse_request_file_arg(&startup_args);
 
-    let app_state = match state::AppState::load() {
-        Ok(loaded) => loaded,
-        Err(err) => {
-            eprintln!("config load failed, starting with defaults: {err}");
-            state::AppState::load_fallback()
-        }
-    };
+    // Infallible: discovery/load failures degrade (defaults + `load_error`)
+    // instead of falling back to a `.`-rooted config.
+    let app_state = state::AppState::load();
     let mut builder = tauri::Builder::default();
 
     #[cfg(desktop)]
@@ -148,6 +154,7 @@ pub fn run() {
     builder
         .manage(app_state)
         .setup(move |app| {
+            apply_startup_title(app.handle());
             if let Some(path) = startup_request {
                 handle_request_file(app.handle(), &path);
             }
@@ -161,8 +168,13 @@ pub fn run() {
             commands::providers::set_default_provider,
             commands::providers::test_provider,
             commands::providers::list_models,
+            commands::settings::install_menu,
+            commands::settings::uninstall_menu,
+            commands::setup::list_presets,
+            commands::setup::setup_complete,
             commands::chat::chat_start,
             commands::chat::chat_cancel,
+            commands::chat::new_chat,
             commands::chat::prepare_session,
             commands::chat::set_session_provider,
         ])

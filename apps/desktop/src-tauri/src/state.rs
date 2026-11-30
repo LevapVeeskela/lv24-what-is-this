@@ -8,10 +8,11 @@
 //! refreshed from a locally computed key-presence map.
 
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
-use wit_core::{AppPaths, ChatSession, Config, WitError};
+use wit_core::{AppPaths, ChatMessage, ChatSession, Config, ContextBundle, WitError};
 
 /// Env var disabling OS-keychain access: a test/CI seam shared with the CLI
 /// (`wit-cli` `common::KEYRING_DISABLED_ENV`).
@@ -67,6 +68,10 @@ pub struct ProviderDto {
     pub model: String,
     pub has_key: bool,
     pub local: bool,
+    /// Key source (`none`, `keyring` or `env:NAME`): never the key itself.
+    pub api_key_source: String,
+    pub context_window: Option<u32>,
+    pub max_output_tokens: u32,
 }
 
 /// Context totals for the header (paths only; no file contents).
@@ -97,8 +102,12 @@ pub struct MenuStatusDto {
 pub struct AppStateDto {
     pub providers: Vec<ProviderDto>,
     pub default_provider: Option<String>,
+    /// Resolved concrete locale (`en`/`ru`/`zh-CN`).
     pub locale: String,
+    /// Raw `[ui].locale` setting (`system` or a concrete locale).
+    pub locale_setting: String,
     pub system_locale: String,
+    pub theme: String,
     pub menu_status: MenuStatusDto,
     pub gui_path: Option<PathBuf>,
     pub version: String,
@@ -107,6 +116,25 @@ pub struct AppStateDto {
     pub session_paths: Vec<PathBuf>,
     pub session_provider: Option<String>,
     pub session_model: Option<String>,
+    pub session_summary: Option<SessionInfo>,
+    /// Context budgets and filters (mirrors `[context]`).
+    pub max_files: usize,
+    pub max_file_bytes: usize,
+    pub max_total_bytes: usize,
+    pub use_gitignore: bool,
+    pub skip_secret_files: bool,
+    pub extra_ignore: Vec<String>,
+    /// Shell-menu visibility flags (mirrors `[menu]`).
+    pub menu_enabled: bool,
+    pub menu_show_settings_item: bool,
+    /// Nearest `.what-is-this.toml` merged into the config, if any. The
+    /// overlay is read-only: saves never promote it to the user layer.
+    pub project_overlay: Option<PathBuf>,
+    /// Config load failure, if the backend is running degraded. Saves are
+    /// refused while this is set.
+    pub load_error: Option<String>,
+    /// False while `load_error` is set (saves refused).
+    pub config_writable: bool,
     pub pending_view: Option<PendingView>,
 }
 
@@ -119,65 +147,135 @@ struct Inner {
     pending_view: Option<PendingView>,
     chat: Option<tauri::async_runtime::JoinHandle<()>>,
     session: Option<ChatSession>,
+    /// Request id of the in-flight turn, if any. Terminal stream events for
+    /// any other id are stale and must not touch the session.
+    active_request_id: Option<String>,
     /// Selected `(provider, model)` for the current session. Explicit
     /// `chat_start`/`prepare_session` arguments override it; otherwise it
     /// survives across turns until a new request replaces the session.
     session_selection: Option<(String, String)>,
     /// Assembled prompt bundle plus the paths it was built from. File
     /// contents stay in memory here; the frontend only sees [`SessionInfo`].
-    session_bundle: Option<(Vec<PathBuf>, wit_core::ContextBundle)>,
+    session_bundle: Option<(Vec<PathBuf>, ContextBundle)>,
     /// Totals mirror of the stored bundle for cheap snapshots.
     session_summary: Option<SessionInfo>,
+    /// Nearest `.what-is-this.toml` merged into the in-memory config.
+    project_overlay: Option<PathBuf>,
+    /// Config load failure: the backend runs degraded (defaults) and every
+    /// save is refused until the underlying problem is fixed.
+    load_error: Option<String>,
+}
+
+/// Cached shell-menu status: `wit_shell::status()` shells out to
+/// PowerShell/registry reads, so it must never run under the state mutex or
+/// on every snapshot. Refreshed at most every [`MENU_CACHE_TTL_SECS`].
+const MENU_CACHE_TTL_SECS: u64 = 10;
+
+fn menu_status_dto() -> MenuStatusDto {
+    let shell_status = wit_shell::status();
+    MenuStatusDto {
+        installed: shell_status.installed,
+        top_level: shell_status.top_level,
+        fallback: shell_status.fallback,
+        cache_present: shell_status.cache_present,
+        gui_path: shell_status.gui_path,
+        package_name: shell_status.package_name,
+        version: shell_status.version,
+    }
 }
 
 /// Shared backend state: paths, merged config, session and chat task.
-#[derive(Debug)]
+///
+/// Clonable so Tauri async commands can move it into `spawn_blocking` and
+/// background stream tasks without holding the mutex across threads.
+#[derive(Debug, Clone)]
 pub struct AppState {
-    inner: Mutex<Inner>,
+    inner: Arc<Mutex<Inner>>,
+    menu_status: Arc<Mutex<Option<(MenuStatusDto, Instant)>>>,
 }
 
 impl AppState {
+    /// Clone the shared handle for `spawn_blocking`/background tasks.
+    #[must_use]
+    pub fn clone_handle(&self) -> Self {
+        self.clone()
+    }
+
     /// Discover paths and load the merged config (missing file means
-    /// defaults). The merged config is kept even when invalid; writes
-    /// validate before saving.
-    pub fn load() -> wit_core::Result<Self> {
-        let paths = AppPaths::discover()?;
+    /// defaults). Never fails: a discovery or load error is captured in
+    /// `load_error` with the discovered (or tempdir-based) paths kept, so a
+    /// degraded backend can never write `.\config.toml` and every save is
+    /// refused until the problem is fixed.
+    #[must_use]
+    pub fn load() -> Self {
+        match Self::try_load() {
+            Ok(state) => state,
+            Err((paths, message)) => Self::degraded(paths, message),
+        }
+    }
+
+    fn try_load() -> Result<Self, (AppPaths, String)> {
+        let paths = AppPaths::discover().map_err(|e| {
+            let fallback = AppPaths::with_roots(
+                std::env::temp_dir().join("what-is-this"),
+                std::env::temp_dir().join("what-is-this-cache"),
+            );
+            (fallback, sanitize_error(&e))
+        })?;
         let cwd = std::env::current_dir().unwrap_or_else(|_| paths.config_dir.clone());
-        let loaded = Config::load(&paths, &cwd)?;
-        Ok(Self {
-            inner: Mutex::new(Inner {
+        match Config::load(&paths, &cwd) {
+            Ok(loaded) => Ok(Self::with_config(
                 paths,
-                config: loaded.config,
+                loaded.config,
+                loaded.project_path,
+                None,
+            )),
+            Err(e) => Err((paths, sanitize_error(&e))),
+        }
+    }
+
+    fn with_config(
+        paths: AppPaths,
+        config: Config,
+        project_overlay: Option<PathBuf>,
+        load_error: Option<String>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Inner {
+                paths,
+                config,
                 session_paths: Vec::new(),
                 pending_view: None,
                 chat: None,
                 session: None,
+                active_request_id: None,
                 session_selection: None,
                 session_bundle: None,
                 session_summary: None,
-            }),
-        })
+                project_overlay,
+                load_error,
+            })),
+            menu_status: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn degraded(paths: AppPaths, message: String) -> Self {
+        Self::with_config(paths, Config::default(), None, Some(message))
     }
 
     /// Fallback state with default config when path discovery fails.
+    ///
+    /// Roots live under the OS temp dir (never `"."`), so even a degraded
+    /// backend cannot create `.\config.toml`; saves are refused anyway.
     #[must_use]
     pub fn load_fallback() -> Self {
-        Self {
-            inner: Mutex::new(Inner {
-                paths: AppPaths::with_roots(
-                    std::path::PathBuf::from("."),
-                    std::env::temp_dir().join("what-is-this"),
-                ),
-                config: Config::default(),
-                session_paths: Vec::new(),
-                pending_view: None,
-                chat: None,
-                session: None,
-                session_selection: None,
-                session_bundle: None,
-                session_summary: None,
-            }),
-        }
+        Self::degraded(
+            AppPaths::with_roots(
+                std::env::temp_dir().join("what-is-this"),
+                std::env::temp_dir().join("what-is-this-cache"),
+            ),
+            "path discovery failed; running with defaults".to_string(),
+        )
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Inner>, String> {
@@ -197,6 +295,16 @@ pub fn sanitize_error(err: &WitError) -> String {
     err.to_string()
 }
 
+/// Never the key itself.
+fn api_key_source_name(source: &wit_core::ApiKeySource) -> String {
+    use wit_core::ApiKeySource;
+    match source {
+        ApiKeySource::None => "none".to_string(),
+        ApiKeySource::Keyring => "keyring".to_string(),
+        ApiKeySource::Env(name) => format!("env:{name}"),
+    }
+}
+
 /// Map a provider config to its secret-free DTO.
 ///
 /// `local` follows the shared [`wit_core::providers::is_local_provider`]
@@ -211,6 +319,9 @@ pub fn provider_dto(id: &str, cfg: &wit_core::ProviderConfig, has_key: bool) -> 
         model: cfg.model.clone(),
         has_key,
         local: wit_core::providers::is_local_provider(cfg),
+        api_key_source: api_key_source_name(&cfg.api_key),
+        context_window: cfg.context_window,
+        max_output_tokens: cfg.max_output_tokens,
     }
 }
 
@@ -241,45 +352,97 @@ pub fn load_user_config(paths: &AppPaths) -> wit_core::Result<Config> {
     }
 }
 
-/// Validate `config`, save it atomically to the user file, reload the
-/// merged config, refresh the menu cache and return the merged config.
+/// Validate `config`, dry-run the menu-cache size, save atomically to the
+/// user file, reload the merged config and refresh the menu cache. The
+/// project overlay is never promoted: only the user layer is written.
+///
+/// The menu-cache write is best-effort: a failure is logged as a warning and
+/// the save still succeeds.
 pub fn persist_user_config(paths: &AppPaths, config: &Config) -> wit_core::Result<Config> {
     config.validate()?;
+    // Dry run the menu cache before touching the disk: an oversized cache
+    // fails the save instead of half-applying it.
+    let presence = wit_core::menu::key_presence(config, keyring_disabled());
+    let cache = wit_core::menu::build_menu_cache(config, &presence);
+    let raw = serde_json::to_string_pretty(&cache)?;
+    if raw.len() > wit_core::menu::MAX_MENU_CACHE_BYTES {
+        return Err(WitError::Config(format!(
+            "menu cache would exceed 64 KiB ({} bytes); remove providers",
+            raw.len()
+        )));
+    }
     config.save(&paths.config_file())?;
     let cwd = std::env::current_dir().unwrap_or_else(|_| paths.config_dir.clone());
     let loaded = Config::load(paths, &cwd)?;
     loaded.config.validate()?;
     // Shared key-presence policy; the seam flag keeps CI/test runs off the
     // real keychain exactly like the CLI.
-    let presence = wit_core::menu::key_presence(&loaded.config, keyring_disabled());
-    wit_core::write_menu_cache(paths, &loaded.config, &presence)?;
+    let merged_presence = wit_core::menu::key_presence(&loaded.config, keyring_disabled());
+    if let Err(e) = wit_core::write_menu_cache(paths, &loaded.config, &merged_presence) {
+        eprintln!("warning: menu cache refresh failed: {}", sanitize_error(&e));
+    }
     Ok(loaded.config)
+}
+
+/// Localized window title for a concrete locale.
+#[must_use]
+pub fn window_title_for(locale: &str) -> String {
+    match locale {
+        "ru" => "Что это?",
+        "zh-CN" => "这是什么？",
+        _ => "What is this?",
+    }
+    .to_string()
 }
 
 /// Build the secret-free [`AppStateDto`] snapshot. Takes (consumes) any
 /// pending settings/setup navigation exactly once.
+///
+/// Only a short lock is held to clone the config and session fields; the
+/// keychain-backed key presence and the shell-menu probe run after the lock
+/// is released, so a slow OS keychain or PowerShell can never stall other
+/// commands waiting on the mutex. Menu status is cached for
+/// [`MENU_CACHE_TTL_SECS`].
 pub fn snapshot(state: &AppState) -> Result<AppStateDto, String> {
-    let mut inner = state.lock()?;
-    let presence = wit_core::menu::key_presence(&inner.config, keyring_disabled());
-    let mut providers: Vec<ProviderDto> = inner
+    struct SnapData {
+        config: Config,
+        session_paths: Vec<PathBuf>,
+        session_selection: Option<(String, String)>,
+        session_summary: Option<SessionInfo>,
+        project_overlay: Option<PathBuf>,
+        load_error: Option<String>,
+        pending_view: Option<PendingView>,
+    }
+    let data = {
+        let mut inner = state.lock()?;
+        SnapData {
+            config: inner.config.clone(),
+            session_paths: inner.session_paths.clone(),
+            session_selection: inner.session_selection.clone(),
+            session_summary: inner.session_summary.clone(),
+            project_overlay: inner.project_overlay.clone(),
+            load_error: inner.load_error.clone(),
+            pending_view: inner.pending_view.take(),
+        }
+    };
+    let presence = wit_core::menu::key_presence(&data.config, keyring_disabled());
+    let menu_status = cached_menu_status(state);
+    let mut providers: Vec<ProviderDto> = data
         .config
         .providers
         .iter()
         .map(|(id, cfg)| provider_dto(id, cfg, presence.get(id).copied().unwrap_or(false)))
         .collect();
     providers.sort_by(|a, b| a.id.cmp(&b.id));
-    let locale = wit_core::resolve_locale(&inner.config.ui.locale).to_string();
+    let locale = wit_core::resolve_locale(&data.config.ui.locale).to_string();
     let system_locale = wit_core::system_locale().to_string();
-    let shell_status = wit_shell::status();
-    let pending_view = inner.pending_view.take();
-    let session_paths = inner.session_paths.clone();
-    let (session_provider, session_model) = match &inner.session_selection {
+    let (session_provider, session_model) = match &data.session_selection {
         Some((provider, model)) => (Some(provider.clone()), Some(model.clone())),
         None => (None, None),
     };
-    let context_summary = inner.session_summary.clone().map_or(
+    let context_summary = data.session_summary.clone().map_or(
         ContextSummaryDto {
-            file_count: session_paths.len(),
+            file_count: data.session_paths.len(),
             total_bytes: 0,
             estimated_tokens: 0,
         },
@@ -291,27 +454,76 @@ pub fn snapshot(state: &AppState) -> Result<AppStateDto, String> {
     );
     Ok(AppStateDto {
         providers,
-        default_provider: inner.config.default_provider.clone(),
-        locale,
+        default_provider: data.config.default_provider.clone(),
+        locale: locale.clone(),
+        locale_setting: data.config.ui.locale.clone(),
         system_locale,
-        menu_status: MenuStatusDto {
-            installed: shell_status.installed,
-            top_level: shell_status.top_level,
-            fallback: shell_status.fallback,
-            cache_present: shell_status.cache_present,
-            gui_path: shell_status.gui_path,
-            package_name: shell_status.package_name,
-            version: shell_status.version,
-        },
+        theme: data.config.ui.theme.clone(),
+        menu_status,
         gui_path: std::env::current_exe().ok(),
         version: env!("CARGO_PKG_VERSION").to_string(),
-        window_title: "What is this?".to_string(),
+        window_title: window_title_for(&locale),
         context_summary,
-        session_paths,
+        session_paths: data.session_paths,
         session_provider,
         session_model,
-        pending_view,
+        session_summary: data.session_summary,
+        max_files: data.config.context.max_files,
+        max_file_bytes: data.config.context.max_file_bytes,
+        max_total_bytes: data.config.context.max_total_bytes,
+        use_gitignore: data.config.context.use_gitignore,
+        skip_secret_files: data.config.context.skip_secret_files,
+        extra_ignore: data.config.context.extra_ignore.clone(),
+        menu_enabled: data.config.menu.enabled,
+        menu_show_settings_item: data.config.menu.show_settings_item,
+        project_overlay: data.project_overlay,
+        load_error: data.load_error.clone(),
+        config_writable: data.load_error.is_none(),
+        pending_view: data.pending_view,
     })
+}
+
+/// Shell-menu status with a short TTL so snapshots never shell out to
+/// PowerShell/registry on every call.
+fn cached_menu_status(state: &AppState) -> MenuStatusDto {
+    {
+        let guard = state.menu_status.lock();
+        if let Ok(cached) = guard
+            && let Some((status, at)) = cached.as_ref()
+            && at.elapsed().as_secs() < MENU_CACHE_TTL_SECS
+        {
+            return status.clone();
+        }
+    }
+    let status = menu_status_dto();
+    if let Ok(mut guard) = state.menu_status.lock() {
+        *guard = Some((status.clone(), Instant::now()));
+    }
+    status
+}
+
+/// Forget the cached menu status so the next snapshot re-probes.
+pub fn invalidate_menu_status(state: &AppState) {
+    if let Ok(mut guard) = state.menu_status.lock() {
+        *guard = None;
+    }
+}
+
+/// Best-effort menu-cache refresh from the current merged config. Never
+/// fails: errors are logged as warnings.
+pub fn refresh_menu_cache(state: &AppState) {
+    let result = (|| -> wit_core::Result<()> {
+        let inner = state
+            .inner
+            .lock()
+            .map_err(|_| WitError::Config("backend state is unavailable".to_string()))?;
+        let presence = wit_core::menu::key_presence(&inner.config, keyring_disabled());
+        wit_core::write_menu_cache(&inner.paths, &inner.config, &presence)?;
+        Ok(())
+    })();
+    if let Err(e) = result {
+        eprintln!("warning: menu cache refresh failed: {}", sanitize_error(&e));
+    }
 }
 
 /// Replace the stored session paths, abort any in-flight chat and clear the
@@ -319,15 +531,30 @@ pub fn snapshot(state: &AppState) -> Result<AppStateDto, String> {
 /// session.
 pub fn replace_session(state: &AppState, paths: Vec<PathBuf>) -> Result<(), String> {
     let mut inner = state.lock()?;
-    if let Some(handle) = inner.chat.take() {
-        handle.abort();
-    }
+    abort_chat_locked(&mut inner);
     inner.session = None;
     inner.session_selection = None;
     inner.session_bundle = None;
     inner.session_summary = None;
     inner.session_paths = paths;
     Ok(())
+}
+
+/// Clear the conversation (stored multi-turn session) but keep the context
+/// bundle, selection and paths, so a new chat starts fresh over the same
+/// files.
+pub fn clear_conversation(state: &AppState) -> Result<(), String> {
+    let mut inner = state.lock()?;
+    abort_chat_locked(&mut inner);
+    inner.session = None;
+    Ok(())
+}
+
+fn abort_chat_locked(inner: &mut Inner) {
+    if let Some(handle) = inner.chat.take() {
+        handle.abort();
+    }
+    inner.active_request_id = None;
 }
 
 /// Queue a settings/setup navigation consumed once by the next `get_state`.
@@ -339,6 +566,68 @@ pub fn set_pending_view(state: &AppState, view: PendingView) -> Result<(), Strin
 /// Take and abort the in-flight chat handle, if any.
 pub fn take_chat(state: &AppState) -> Result<Option<tauri::async_runtime::JoinHandle<()>>, String> {
     Ok(state.lock()?.chat.take())
+}
+
+/// Mark `request_id` as the in-flight turn.
+pub fn set_active_request(state: &AppState, request_id: String) -> Result<(), String> {
+    state.lock()?.active_request_id = Some(request_id);
+    Ok(())
+}
+
+/// Start a turn over `bundle`: reuse the stored multi-turn session when it
+/// targets the same provider/model and was built from identical bundle text,
+/// otherwise start a new session (the opening messages carry the context
+/// exactly once). The user prompt is appended; the returned messages are
+/// what the provider call sends. The caller must have set the active
+/// request id first.
+pub fn begin_turn(
+    state: &AppState,
+    bundle: &ContextBundle,
+    prompt: &str,
+    provider_id: &str,
+    model_id: &str,
+) -> Result<Vec<ChatMessage>, String> {
+    let mut inner = state.lock()?;
+    let reuse = match (&inner.session, &inner.session_bundle) {
+        (Some(session), Some((_, stored))) => {
+            session.provider_id == provider_id
+                && session.model == model_id
+                && stored.text == bundle.text
+        }
+        _ => false,
+    };
+    if reuse {
+        let session = inner.session.as_mut().expect("session checked above");
+        session.push_user(prompt);
+        Ok(session.messages().to_vec())
+    } else {
+        let messages = wit_core::build_messages(bundle, prompt);
+        inner.session = Some(ChatSession::new(provider_id, model_id, messages.clone()));
+        Ok(messages)
+    }
+}
+
+/// Finish a turn: append the full assistant text when `request_id` is still
+/// the active turn. Stale completions (a newer turn replaced this one) leave
+/// the session untouched.
+pub fn complete_turn(state: &AppState, request_id: &str, text: String) {
+    if let Ok(mut inner) = state.inner.lock()
+        && inner.active_request_id.as_deref() == Some(request_id)
+    {
+        if let Some(session) = inner.session.as_mut() {
+            session.push_assistant(text);
+        }
+        inner.active_request_id = None;
+    }
+}
+
+/// Fail a turn: clear the active marker without touching the transcript.
+pub fn fail_turn(state: &AppState, request_id: &str) {
+    if let Ok(mut inner) = state.inner.lock()
+        && inner.active_request_id.as_deref() == Some(request_id)
+    {
+        inner.active_request_id = None;
+    }
 }
 
 /// Store the in-flight chat handle, aborting the previous one.
@@ -361,12 +650,6 @@ pub fn chat_snapshot(state: &AppState) -> Result<(Config, AppPaths, Vec<PathBuf>
         inner.paths.clone(),
         inner.session_paths.clone(),
     ))
-}
-
-/// Store the assembled [`ChatSession`] for later turns.
-pub fn store_session(state: &AppState, session: ChatSession) -> Result<(), String> {
-    state.lock()?.session = Some(session);
-    Ok(())
 }
 
 /// Resolve the session provider/model with explicit > session > default
@@ -469,13 +752,18 @@ fn assemble_for(
 }
 
 /// Walk/assemble `paths` once, store the bundle, selection and summary, and
-/// return the summary (never the bundle text). No network.
+/// return the summary (never the bundle text). Aborts any in-flight chat
+/// first: a new request replaces the current session. No network.
 pub fn prepare_session(
     state: &AppState,
     paths: Vec<PathBuf>,
     provider: Option<String>,
     model: Option<String>,
 ) -> Result<SessionInfo, String> {
+    {
+        let mut inner = state.lock()?;
+        abort_chat_locked(&mut inner);
+    }
     let (config, stored) = {
         let inner = state.lock()?;
         let stored = inner
@@ -503,12 +791,17 @@ pub fn prepare_session(
 }
 
 /// Switch the session provider/model and rebuild the bundle over the current
-/// session paths (replace semantics). No network.
+/// session paths (replace semantics). Aborts any in-flight chat first. No
+/// network.
 pub fn set_session_provider(
     state: &AppState,
     provider: Option<String>,
     model: Option<String>,
 ) -> Result<SessionInfo, String> {
+    {
+        let mut inner = state.lock()?;
+        abort_chat_locked(&mut inner);
+    }
     let (config, session_paths, stored) = {
         let inner = state.lock()?;
         let stored = inner
@@ -603,15 +896,29 @@ pub fn ensure_session_bundle(
 /// Apply a mutation to the user layer only and refresh state from the
 /// merged reload. `mutate` edits a user-layer [`Config`]; the merged
 /// reload (user + overlay) becomes the new in-memory config.
+///
+/// Refused while the backend runs degraded (`load_error` is set): writing
+/// then could target a fallback root instead of the real config file.
 pub fn mutate_user_config(
     state: &AppState,
     mutate: impl FnOnce(&mut Config) -> wit_core::Result<()>,
 ) -> Result<(), String> {
-    let paths = state.lock()?.paths.clone();
+    let (paths, degraded) = {
+        let inner = state.lock()?;
+        (inner.paths.clone(), inner.load_error.clone())
+    };
+    if let Some(message) = degraded {
+        return Err(format!("configuration is not writable: {message}"));
+    }
     let mut user = load_user_config(&paths).map_err(|e| sanitize_error(&e))?;
     mutate(&mut user).map_err(|e| sanitize_error(&e))?;
     let merged = persist_user_config(&paths, &user).map_err(|e| sanitize_error(&e))?;
-    state.lock()?.config = merged;
+    let mut inner = state.lock()?;
+    let cwd = std::env::current_dir().unwrap_or_else(|_| inner.paths.config_dir.clone());
+    inner.project_overlay = Config::load(&inner.paths, &cwd)
+        .map(|loaded| loaded.project_path)
+        .unwrap_or(None);
+    inner.config = merged;
     Ok(())
 }
 
@@ -673,8 +980,12 @@ mod tests {
         assert_eq!(dto.kind, "openai_compat");
         assert!(dto.has_key);
         assert!(!dto.local);
+        assert_eq!(dto.api_key_source, "env:WIT_TEST_KEY");
         let raw = serde_json::to_string(&dto).unwrap();
-        assert!(!raw.contains("WIT_TEST_KEY"));
+        // The source name is config, not a secret; no secret field or
+        // value ever crosses into the webview.
+        assert!(raw.contains("env:WIT_TEST_KEY"));
+        assert!(!raw.contains("secret"));
     }
 
     #[test]
@@ -757,19 +1068,7 @@ mod tests {
     fn test_state(config: Config) -> (AppState, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let paths = AppPaths::with_roots(dir.path().join("cfg"), dir.path().join("cache"));
-        let state = AppState {
-            inner: Mutex::new(Inner {
-                paths,
-                config,
-                session_paths: Vec::new(),
-                pending_view: None,
-                chat: None,
-                session: None,
-                session_selection: None,
-                session_bundle: None,
-                session_summary: None,
-            }),
-        };
+        let state = AppState::with_config(paths, config, None, None);
         (state, dir)
     }
 
@@ -932,5 +1231,169 @@ mod tests {
         assert_eq!((provider.as_str(), model.as_str()), ("b", "model-b"));
         let dto = snapshot(&state).unwrap();
         assert_eq!(dto.session_provider.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn multi_turn_reuses_the_session_and_keeps_one_context_copy() {
+        let (state, dir) = test_state(two_provider_config());
+        let file = write_sample(dir.path());
+        prepare_session(&state, vec![file.clone()], None, None).unwrap();
+        let (_, bundle, provider_id, model_id) = ensure_session_bundle(&state, None, None).unwrap();
+        // Turn 1: opening messages (system, system+context, user).
+        set_active_request(&state, "r1".to_string()).unwrap();
+        let first = begin_turn(&state, &bundle, "first question", &provider_id, &model_id).unwrap();
+        assert_eq!(first.len(), 3);
+        complete_turn(&state, "r1", "first answer".to_string());
+        // Turn 2: the context is not repeated, history is retained.
+        set_active_request(&state, "r2".to_string()).unwrap();
+        let second =
+            begin_turn(&state, &bundle, "second question", &provider_id, &model_id).unwrap();
+        assert_eq!(second.len(), 5);
+        assert_eq!(second[3].content, "first answer");
+        assert_eq!(second[4].content, "second question");
+        let context_hits = second
+            .iter()
+            .filter(|m| m.content.contains("hello world from sample"))
+            .count();
+        assert_eq!(context_hits, 1);
+        complete_turn(&state, "r2", "second answer".to_string());
+        // A stale completion for an older request leaves the session alone.
+        complete_turn(&state, "r1", "stale text".to_string());
+        let stored = state.lock().unwrap().session.clone().unwrap();
+        assert_eq!(stored.messages().len(), 6);
+        // A new request clears the conversation: the next turn starts fresh.
+        replace_session(&state, vec![file]).unwrap();
+        let next_paths = state.lock().unwrap().session_paths.clone();
+        prepare_session(&state, next_paths, None, None).unwrap();
+        let (_, fresh_bundle, _, _) = ensure_session_bundle(&state, None, None).unwrap();
+        set_active_request(&state, "r3".to_string()).unwrap();
+        let third = begin_turn(&state, &fresh_bundle, "new session", "a", "model-a").unwrap();
+        assert_eq!(third.len(), 3);
+    }
+
+    #[test]
+    fn clear_conversation_keeps_the_bundle_but_drops_history() {
+        let (state, dir) = test_state(two_provider_config());
+        let file = write_sample(dir.path());
+        prepare_session(&state, vec![file], None, None).unwrap();
+        let (_, bundle, provider_id, model_id) = ensure_session_bundle(&state, None, None).unwrap();
+        set_active_request(&state, "r1".to_string()).unwrap();
+        begin_turn(&state, &bundle, "q", &provider_id, &model_id).unwrap();
+        complete_turn(&state, "r1", "a".to_string());
+        clear_conversation(&state).unwrap();
+        // History is gone but paths/bundle/summary survive for the next chat.
+        let dto = snapshot(&state).unwrap();
+        assert_eq!(dto.session_paths.len(), 1);
+        assert_eq!(dto.session_provider.as_deref(), Some("a"));
+        assert_eq!(dto.context_summary.file_count, 1);
+        set_active_request(&state, "r2".to_string()).unwrap();
+        let next = begin_turn(&state, &bundle, "fresh", &provider_id, &model_id).unwrap();
+        assert_eq!(next.len(), 3);
+    }
+
+    #[test]
+    fn overlay_is_merged_but_never_promoted_to_the_user_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("cfg");
+        let cache_dir = dir.path().join("cache");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let paths = AppPaths::with_roots(config_dir, cache_dir);
+        // User layer: provider "a" with 111-byte file budget.
+        let mut user = Config::default();
+        user.providers.insert(
+            "a".to_string(),
+            provider("http://127.0.0.1:11434/v1", wit_core::ApiKeySource::None),
+        );
+        user.context.max_file_bytes = 111;
+        persist_user_config(&paths, &user).unwrap();
+        // Project overlay overrides the budget and adds provider "b".
+        let work = tempfile::tempdir().unwrap();
+        std::fs::write(
+            work.path().join(".what-is-this.toml"),
+            "[context]\nmax_file_bytes = 222\n[providers.b]\nkind = \"openai_compat\"\nbase_url = \"https://b.example.com/v1\"\nmodel = \"model-b\"\n",
+        )
+        .unwrap();
+        let loaded = Config::load(&paths, work.path()).unwrap();
+        assert_eq!(loaded.config.context.max_file_bytes, 222);
+        assert!(loaded.config.providers.contains_key("b"));
+        let expected_overlay = work.path().join(".what-is-this.toml");
+        assert_eq!(
+            loaded.project_path.as_deref(),
+            Some(expected_overlay.as_path()),
+        );
+        // A settings-size mutation reloads merged but writes the user layer
+        // only: the overlay values never land in config.toml. The DTO
+        // discloses the overlay path and the merged budget.
+        let state = AppState::with_config(paths.clone(), loaded.config, loaded.project_path, None);
+        let before = snapshot(&state).unwrap();
+        assert_eq!(
+            before.project_overlay.as_deref(),
+            Some(expected_overlay.as_path()),
+        );
+        assert_eq!(before.max_file_bytes, 222);
+        mutate_user_config(&state, |cfg| {
+            cfg.ui.theme = "dark".to_string();
+            Ok(())
+        })
+        .unwrap();
+        let raw = std::fs::read_to_string(paths.config_file()).unwrap();
+        let back: Config = toml::from_str(&raw).unwrap();
+        assert_eq!(back.context.max_file_bytes, 111);
+        assert!(!back.providers.contains_key("b"));
+        assert_eq!(back.ui.theme, "dark");
+        // ... while the theme change landed in the user layer (asserted
+        // above) and the pre-save merged config honored the overlay
+        // (max_file_bytes 222 asserted above).
+    }
+
+    #[test]
+    fn saves_are_refused_while_degraded() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::with_roots(dir.path().join("cfg"), dir.path().join("cache"));
+        let state = AppState::with_config(paths, Config::default(), None, Some("boom".to_string()));
+        let dto = snapshot(&state).unwrap();
+        assert!(!dto.config_writable);
+        assert_eq!(dto.load_error.as_deref(), Some("boom"));
+        assert!(mutate_user_config(&state, |_| Ok(())).is_err());
+        // Degraded roots never point at ".".
+        assert_ne!(
+            state.lock().unwrap().paths.config_file(),
+            PathBuf::from(".").join("config.toml"),
+        );
+    }
+
+    #[test]
+    fn fallback_roots_never_point_at_the_cwd() {
+        let state = AppState::load_fallback();
+        let file = state.lock().unwrap().paths.config_file();
+        assert!(file.is_absolute());
+        assert!(!file.starts_with(PathBuf::from(".")));
+        assert!(snapshot(&state).unwrap().load_error.is_some());
+    }
+
+    #[test]
+    fn window_title_is_localized_per_concrete_locale() {
+        assert_eq!(window_title_for("en"), "What is this?");
+        assert_eq!(window_title_for("ru"), "Что это?");
+        assert_eq!(window_title_for("zh-CN"), "这是什么？");
+        assert_eq!(window_title_for("system"), "What is this?");
+    }
+
+    #[test]
+    fn oversized_menu_cache_fails_before_any_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("cfg");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let paths = AppPaths::with_roots(config_dir, dir.path().join("cache"));
+        // Enough providers to overflow the 64 KiB menu cache.
+        let mut cfg = Config::default();
+        for i in 0..1500 {
+            let mut p = provider("http://127.0.0.1:11434/v1", wit_core::ApiKeySource::None);
+            p.label = format!("provider number {i} with a fairly long label");
+            p.model = format!("model-{i}-with-a-long-name");
+            cfg.providers.insert(format!("p{i:04}"), p);
+        }
+        assert!(persist_user_config(&paths, &cfg).is_err());
+        assert!(!paths.config_file().exists());
     }
 }

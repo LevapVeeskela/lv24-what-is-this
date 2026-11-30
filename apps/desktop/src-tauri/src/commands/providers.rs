@@ -16,7 +16,9 @@ use crate::state::{AppState, AppStateDto, mutate_user_config, sanitize_error, sn
 /// Provider form input. `secret` is write-only: `Some(non-empty)` stores it
 /// in the keychain (requires `api_key = "keyring"`), `Some("")` clears the
 /// entry, `None` leaves the keychain untouched. It is never returned.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// `Debug` is hand-written: even a debug log must never carry key material.
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderInput {
     pub id: String,
@@ -31,6 +33,25 @@ pub struct ProviderInput {
     pub headers: BTreeMap<String, String>,
     pub secret: Option<String>,
     pub set_as_default: bool,
+}
+
+impl std::fmt::Debug for ProviderInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderInput")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("label", &self.label)
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("api_key", &self.api_key)
+            .field("context_window", &self.context_window)
+            .field("max_output_tokens", &self.max_output_tokens)
+            .field("allow_insecure_http", &self.allow_insecure_http)
+            .field("headers", &self.headers)
+            .field("secret", &self.secret.as_ref().map(|_| "[redacted]"))
+            .field("set_as_default", &self.set_as_default)
+            .finish()
+    }
 }
 
 /// Connectivity/model test result. Failures are `ok: false` with a
@@ -69,12 +90,9 @@ fn parse_api_key(raw: &str) -> wit_core::Result<wit_core::ApiKeySource> {
     })
 }
 
-/// Create or update a provider in the user layer, then return refreshed state.
-#[tauri::command]
-pub fn save_provider(
-    state: State<'_, AppState>,
-    input: ProviderInput,
-) -> Result<AppStateDto, String> {
+/// Build the [`wit_core::ProviderConfig`] for `input`, validating every
+/// field but touching neither the disk nor the keychain.
+fn build_provider_config(input: &ProviderInput) -> Result<wit_core::ProviderConfig, String> {
     if !valid_id(&input.id) {
         return Err(format!(
             "invalid provider id {:?}: use only [a-z0-9_-]",
@@ -83,49 +101,72 @@ pub fn save_provider(
     }
     let kind = parse_kind(&input.kind).map_err(|e| sanitize_error(&e))?;
     let api_key = parse_api_key(&input.api_key).map_err(|e| sanitize_error(&e))?;
-    // Keychain writes only on explicit secret input.
-    if let Some(secret) = &input.secret {
-        let store = wit_core::KeyringStore::new(wit_core::KEYRING_SERVICE);
-        if secret.is_empty() {
-            store.delete(&input.id).map_err(|e| sanitize_error(&e))?;
-        } else {
-            if !matches!(api_key, wit_core::ApiKeySource::Keyring) {
-                return Err("a secret requires api_key \"keyring\"".to_string());
-            }
-            store
-                .set(&input.id, secret)
-                .map_err(|e| sanitize_error(&e))?;
-        }
+    if input.secret.as_deref().is_some_and(|s| !s.is_empty())
+        && !matches!(api_key, wit_core::ApiKeySource::Keyring)
+    {
+        return Err("a secret requires api_key \"keyring\"".to_string());
     }
+    Ok(wit_core::ProviderConfig {
+        kind,
+        label: input.label.clone(),
+        base_url: input.base_url.clone(),
+        model: input.model.clone(),
+        api_key,
+        context_window: input.context_window,
+        max_output_tokens: input.max_output_tokens,
+        allow_insecure_http: input.allow_insecure_http,
+        headers: input.headers.clone(),
+    })
+}
+
+/// Create or update a provider in the user layer, then return refreshed state.
+///
+/// Ordering: the candidate config is validated (including a menu-cache size
+/// dry run inside [`persist_user_config`]) and persisted first; only then is
+/// the keychain touched, and the menu cache is refreshed best-effort
+/// afterwards so the new key presence is visible. Cache failures warn.
+#[tauri::command(async)]
+pub async fn save_provider(
+    state: State<'_, AppState>,
+    input: ProviderInput,
+) -> Result<AppStateDto, String> {
+    let cfg = build_provider_config(&input)?;
     let id = input.id.clone();
     let set_default = input.set_as_default;
-    mutate_user_config(&state, |cfg| {
-        cfg.providers.insert(
-            id.clone(),
-            wit_core::ProviderConfig {
-                kind: kind.clone(),
-                label: input.label.clone(),
-                base_url: input.base_url.clone(),
-                model: input.model.clone(),
-                api_key: api_key.clone(),
-                context_window: input.context_window,
-                max_output_tokens: input.max_output_tokens,
-                allow_insecure_http: input.allow_insecure_http,
-                headers: input.headers.clone(),
-            },
-        );
+    mutate_user_config(&state, |config| {
+        config.providers.insert(id.clone(), cfg.clone());
         if set_default {
-            cfg.default_provider = Some(id.clone());
+            config.default_provider = Some(id.clone());
         }
         Ok(())
     })?;
+    // Keychain writes only on explicit secret input, after the config is
+    // safely on disk.
+    if let Some(secret) = &input.secret {
+        let store = wit_core::KeyringStore::new(wit_core::KEYRING_SERVICE);
+        if secret.is_empty() {
+            store.delete(&id).map_err(|e| sanitize_error(&e))?;
+        } else {
+            store.set(&id, secret).map_err(|e| {
+                format!(
+                    "provider saved but keychain write failed: {}",
+                    sanitize_error(&e)
+                )
+            })?;
+        }
+    }
+    crate::state::refresh_menu_cache(&state);
+    crate::state::invalidate_menu_status(&state);
     snapshot(&state)
 }
 
 /// Remove a provider from the user layer. The keychain entry is left alone
 /// (writes happen only on explicit secret input).
-#[tauri::command]
-pub fn remove_provider(state: State<'_, AppState>, id: String) -> Result<AppStateDto, String> {
+#[tauri::command(async)]
+pub async fn remove_provider(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<AppStateDto, String> {
     mutate_user_config(&state, |cfg| {
         if cfg.providers.remove(&id).is_none() {
             return Err(wit_core::WitError::Config(format!(
@@ -137,12 +178,17 @@ pub fn remove_provider(state: State<'_, AppState>, id: String) -> Result<AppStat
         }
         Ok(())
     })?;
+    crate::state::refresh_menu_cache(&state);
+    crate::state::invalidate_menu_status(&state);
     snapshot(&state)
 }
 
 /// Set the default provider (must exist).
-#[tauri::command]
-pub fn set_default_provider(state: State<'_, AppState>, id: String) -> Result<AppStateDto, String> {
+#[tauri::command(async)]
+pub async fn set_default_provider(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<AppStateDto, String> {
     mutate_user_config(&state, |cfg| {
         if !cfg.providers.contains_key(&id) {
             return Err(wit_core::WitError::Config(format!(
@@ -152,12 +198,13 @@ pub fn set_default_provider(state: State<'_, AppState>, id: String) -> Result<Ap
         cfg.default_provider = Some(id.clone());
         Ok(())
     })?;
+    crate::state::refresh_menu_cache(&state);
     snapshot(&state)
 }
 
 /// Probe a provider: resolve its key and list models with a 15 s timeout.
 /// Transport failures come back as `ok: false`, never as secrets.
-#[tauri::command]
+#[tauri::command(async)]
 pub async fn test_provider(
     state: State<'_, AppState>,
     id: String,
@@ -189,7 +236,7 @@ fn plural(n: usize) -> &'static str {
 
 /// List model ids, serving the on-disk cache when fresh. `refresh` forces a
 /// live fetch (failures then surface as command errors).
-#[tauri::command]
+#[tauri::command(async)]
 pub async fn list_models(
     state: State<'_, AppState>,
     id: String,
@@ -217,4 +264,63 @@ pub async fn list_models(
     .await
     .map_err(|e| sanitize_error(&e))?;
     Ok(models.into_iter().map(|m| m.id).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input(secret: Option<&str>) -> ProviderInput {
+        ProviderInput {
+            id: "openai".to_string(),
+            kind: "openai_compat".to_string(),
+            label: "OpenAI".to_string(),
+            base_url: "https://api.openai.com/v1".to_string(),
+            model: "gpt-4o".to_string(),
+            api_key: "keyring".to_string(),
+            context_window: Some(128_000),
+            max_output_tokens: 4096,
+            allow_insecure_http: false,
+            headers: BTreeMap::new(),
+            secret: secret.map(str::to_string),
+            set_as_default: false,
+        }
+    }
+
+    #[test]
+    fn debug_never_prints_the_secret() {
+        let rendered = format!("{:?}", input(Some("sk-live-secret")));
+        assert!(!rendered.contains("sk-live-secret"));
+        assert!(rendered.contains("[redacted]"));
+        assert!(rendered.contains("openai"));
+    }
+
+    #[test]
+    fn secret_requires_keyring_source() {
+        let mut bad = input(Some("sk-live"));
+        bad.api_key = "none".to_string();
+        assert!(build_provider_config(&bad).is_err());
+        assert!(build_provider_config(&input(Some("sk-live"))).is_ok());
+        assert!(build_provider_config(&input(None)).is_ok());
+    }
+
+    #[test]
+    fn invalid_ids_and_kinds_are_rejected_before_any_write() {
+        let mut bad = input(None);
+        bad.id = "Bad Id!".to_string();
+        assert!(build_provider_config(&bad).is_err());
+        let mut bad_kind = input(None);
+        bad_kind.kind = "bogus".to_string();
+        assert!(build_provider_config(&bad_kind).is_err());
+        let mut bad_key = input(None);
+        bad_key.api_key = "bogus".to_string();
+        assert!(build_provider_config(&bad_key).is_err());
+        // `env:` without a name is rejected too.
+        let mut bad_env = input(None);
+        bad_env.api_key = "env:".to_string();
+        assert!(build_provider_config(&bad_env).is_err());
+        let mut good_env = input(None);
+        good_env.api_key = "env:OPENAI_API_KEY".to_string();
+        assert!(build_provider_config(&good_env).is_ok());
+    }
 }

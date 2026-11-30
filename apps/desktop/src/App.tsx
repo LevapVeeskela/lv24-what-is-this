@@ -2,16 +2,20 @@
 // composer. Listeners are registered once at mount (before any `chat_start`
 // invoke) and cleaned up on unmount; the reducer ignores stale request ids
 // so a replaced session never receives another session's text.
+//
+// Settings and the first-run wizard render as views over the same state;
+// every write goes through the backend user layer (never localStorage).
 
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { cancelChat, prepareSession, setSessionProvider, startChat } from "./api/chat";
+import { cancelChat, newChat as backendNewChat, prepareSession, setSessionProvider, startChat } from "./api/chat";
 import type { SessionInfo } from "./api/chat";
 import { chatReducer, initialChatState } from "./api/chatReducer";
-import type { ChatDeltaPayload, ChatDonePayload, ChatErrorPayload, RequestPayload } from "./api/events";
+import type { AppErrorPayload, ChatDeltaPayload, ChatDonePayload, ChatErrorPayload, RequestPayload } from "./api/events";
 import { APP_EVENTS } from "./api/events";
 import type { AppStateDto, PendingView } from "./api/state";
+import { saveSettings, settingsFromDto } from "./api/settings";
 import { Composer } from "./components/Composer";
 import { ContextBar } from "./components/ContextBar";
 import type { ContextSummary } from "./components/ContextBar";
@@ -19,11 +23,12 @@ import { ErrorBanner } from "./components/ErrorBanner";
 import { Header } from "./components/Header";
 import type { LocaleChoice } from "./components/Header";
 import { MessageList } from "./components/MessageList";
+import { Settings } from "./components/Settings";
+import { Wizard } from "./components/Wizard";
 import { resolveLocale, translate } from "./i18n";
 import type { Locale, MessageKey } from "./i18n";
 
 const FALLBACK_TITLE = "What is this?";
-const LOCALE_STORAGE_KEY = "wit.locale";
 
 function summaryFromSession(info: SessionInfo): ContextSummary {
   return {
@@ -34,18 +39,13 @@ function summaryFromSession(info: SessionInfo): ContextSummary {
   };
 }
 
+type View = "chat" | "settings" | "wizard";
+
 export function App() {
   const [state, setState] = useState<AppStateDto | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [pendingView, setPendingView] = useState<PendingView | null>(null);
-  const [localeChoice, setLocaleChoice] = useState<LocaleChoice>(() => {
-    try {
-      const stored = window.localStorage.getItem(LOCALE_STORAGE_KEY);
-      return stored === "en" || stored === "ru" || stored === "zh-CN" ? stored : "system";
-    } catch {
-      return "system";
-    }
-  });
+  const [view, setView] = useState<View>("chat");
+  const [localeChoice, setLocaleChoice] = useState<LocaleChoice>("system");
   const [chat, dispatch] = useReducer(chatReducer, initialChatState);
   const [sessionPaths, setSessionPaths] = useState<string[]>([]);
   const [summary, setSummary] = useState<ContextSummary | null>(null);
@@ -79,7 +79,9 @@ export function App() {
     document.title = state?.windowTitle ?? t("app.title");
   }, [state?.windowTitle, t]);
 
-  // Initial state load.
+  // Initial state load. The raw `localeSetting` (system/en/ru/zh-CN) seeds
+  // the locale choice; the user override persists to the config, never to
+  // localStorage alone.
   useEffect(() => {
     let cancelled = false;
     invoke<AppStateDto>("get_state")
@@ -88,6 +90,11 @@ export function App() {
           return;
         }
         setState(dto);
+        setLocaleChoice(
+          dto.localeSetting === "en" || dto.localeSetting === "ru" || dto.localeSetting === "zh-CN"
+            ? dto.localeSetting
+            : "system",
+        );
         setSessionPaths(dto.sessionPaths);
         setSessionProviderId(dto.sessionProvider ?? dto.defaultProvider ?? null);
         const provider = dto.providers.find(
@@ -101,7 +108,9 @@ export function App() {
           truncated: false,
         });
         if (dto.pendingView !== null) {
-          setPendingView(dto.pendingView);
+          setView(dto.pendingView === "settings" ? "settings" : "wizard");
+        } else if (dto.providers.length === 0) {
+          setView("wizard");
         }
       })
       .catch((err: unknown) => {
@@ -114,14 +123,19 @@ export function App() {
     };
   }, []);
 
-  const changeLocale = useCallback((choice: LocaleChoice) => {
-    setLocaleChoice(choice);
-    try {
-      window.localStorage.setItem(LOCALE_STORAGE_KEY, choice);
-    } catch {
-      // Private-mode storage failure: the in-memory choice still applies.
-    }
-  }, []);
+  const changeLocale = useCallback(
+    (choice: LocaleChoice) => {
+      setLocaleChoice(choice);
+      if (state === null || !state.configWritable) {
+        return;
+      }
+      const next = choice === "system" ? "system" : choice;
+      void saveSettings(settingsFromDto(state, { locale: next }))
+        .then((dto) => setState(dto))
+        .catch(() => undefined);
+    },
+    [state],
+  );
 
   const stopTurn = useCallback(() => {
     const id = activeRequestId.current;
@@ -142,6 +156,7 @@ export function App() {
     }
     dispatch({ type: "request_replacement" });
     setNotice(null);
+    setView("chat");
     setSessionPaths(payload.paths);
     if (payload.summary !== undefined && payload.summary !== null) {
       setSummary(summaryFromSession(payload.summary));
@@ -182,7 +197,15 @@ export function App() {
         listen<ChatDonePayload>(APP_EVENTS.chatDone, (event) => {
           if (activeRequestId.current === event.payload.requestId) {
             activeRequestId.current = null;
-            dispatch({ type: "done", requestId: event.payload.requestId });
+            if (event.payload.reason === "cancelled") {
+              dispatch({ type: "cancel", requestId: event.payload.requestId });
+            } else {
+              dispatch({
+                type: "done",
+                requestId: event.payload.requestId,
+                usage: event.payload.usage,
+              });
+            }
           }
         }),
         listen<ChatErrorPayload>(APP_EVENTS.chatError, (event) => {
@@ -197,8 +220,11 @@ export function App() {
         listen<RequestPayload>(APP_EVENTS.request, (event) => {
           handleIncomingRequest(event.payload);
         }),
-        listen(APP_EVENTS.openSettings, () => setPendingView("settings")),
-        listen(APP_EVENTS.openSetup, () => setPendingView("setup")),
+        listen(APP_EVENTS.openSettings, () => setView("settings")),
+        listen(APP_EVENTS.openSetup, () => setView("wizard")),
+        listen<AppErrorPayload>(APP_EVENTS.appError, (event) => {
+          setNotice(event.payload.message);
+        }),
         listen(APP_EVENTS.secondInstance, () => undefined),
       ]);
       if (cancelled) {
@@ -273,6 +299,8 @@ export function App() {
     stopTurn();
     dispatch({ type: "reset" });
     setNotice(null);
+    void backendNewChat().catch(() => undefined);
+    setView("chat");
     composerRef.current?.focus();
   }, [stopTurn]);
 
@@ -326,10 +354,22 @@ export function App() {
       .finally(() => setModelsLoading(false));
   }, [providerId]);
 
-  const openSettings = useCallback(() => setPendingView("settings"), []);
-  const openSetup = useCallback(() => setPendingView("setup"), []);
+  const openSettings = useCallback(() => setView("settings"), []);
+  const openSetup = useCallback(() => setView("wizard"), []);
   const dismissNotice = useCallback(() => setNotice(null), []);
   const dismissChatError = useCallback(() => dispatch({ type: "clearError" }), []);
+
+  const applyState = useCallback((dto: AppStateDto) => {
+    setState(dto);
+    setLocaleChoice(
+      dto.localeSetting === "en" || dto.localeSetting === "ru" || dto.localeSetting === "zh-CN"
+        ? dto.localeSetting
+        : "system",
+    );
+  }, []);
+
+  const pendingViewBanner = (pending: PendingView): MessageKey =>
+    pending === "settings" ? "settings.needed" : "setup.needed";
 
   if (loadError !== null) {
     return (
@@ -345,6 +385,35 @@ export function App() {
       <main className="shell">
         <h1>{FALLBACK_TITLE}</h1>
         <p>{t("app.loading")}</p>
+      </main>
+    );
+  }
+
+  if (view === "settings") {
+    return (
+      <main className="shell">
+        <Settings t={t} dto={state} onState={applyState} onClose={() => setView("chat")} />
+      </main>
+    );
+  }
+
+  if (view === "wizard") {
+    return (
+      <main className="shell">
+        <Wizard
+          t={t}
+          systemLocale={state.systemLocale}
+          onDone={(_locale, menuWarning) => {
+            setView("chat");
+            if (menuWarning !== null) {
+              setNotice(menuWarning);
+            }
+            void invoke<AppStateDto>("get_state")
+              .then((dto) => applyState(dto))
+              .catch(() => undefined);
+          }}
+          onClose={() => setView("chat")}
+        />
       </main>
     );
   }
@@ -379,10 +448,18 @@ export function App() {
         onNewChat={newChat}
         onOpenSettings={openSettings}
       />
-      {pendingView !== null && (
+      {state.loadError !== null && (
+        <p className="inline-error" role="alert">
+          {t("app.degraded", { message: state.loadError })}
+        </p>
+      )}
+      {state.projectOverlay !== null && (
+        <p className="overlay-note">{t("overlay.active", { path: state.projectOverlay })}</p>
+      )}
+      {state.pendingView !== null && (
         <section className="pending-view" aria-label="pending">
-          <p>{pendingView === "settings" ? t("settings.needed") : t("setup.needed")}</p>
-          <button type="button" onClick={() => setPendingView(null)}>
+          <p>{t(pendingViewBanner(state.pendingView))}</p>
+          <button type="button" onClick={() => setView("chat")}>
             {t("common.close")}
           </button>
         </section>
@@ -407,6 +484,16 @@ export function App() {
         messages={chat.messages}
         thinking={chat.activeRequestId !== null}
       />
+      {chat.lastUsage !== null &&
+        chat.lastUsage.inputTokens !== null &&
+        chat.lastUsage.outputTokens !== null && (
+          <p className="usage-line">
+            {t("chat.usage", {
+              input: chat.lastUsage.inputTokens,
+              output: chat.lastUsage.outputTokens,
+            })}
+          </p>
+        )}
       <Composer
         ref={composerRef}
         t={t}

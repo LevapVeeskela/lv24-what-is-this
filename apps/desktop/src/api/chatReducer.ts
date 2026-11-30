@@ -14,6 +14,8 @@ export interface ChatState {
   activeRequestId: string | null;
   error: string | null;
   cancelled: boolean;
+  /** Usage reported by the last completed turn (null when unreported). */
+  lastUsage: { inputTokens: number | null; outputTokens: number | null } | null;
 }
 
 export const initialChatState: ChatState = {
@@ -21,12 +23,17 @@ export const initialChatState: ChatState = {
   activeRequestId: null,
   error: null,
   cancelled: false,
+  lastUsage: null,
 };
 
 export type ChatAction =
   | { type: "start"; requestId: string; prompt: string }
   | { type: "delta"; requestId: string; text: string }
-  | { type: "done"; requestId: string }
+  | {
+      type: "done";
+      requestId: string;
+      usage?: { inputTokens: number | null; outputTokens: number | null } | null;
+    }
   | { type: "error"; requestId: string; message: string }
   | { type: "cancel"; requestId: string }
   | { type: "reset" }
@@ -53,6 +60,7 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         pending: true,
       };
       return {
+        ...state,
         messages: [...state.messages, user, assistant],
         activeRequestId: action.requestId,
         error: null,
@@ -81,7 +89,7 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         index === -1
           ? state.messages
           : state.messages.map((m, i) => (i === index ? { ...m, pending: false } : m));
-      return { ...state, messages, activeRequestId: null };
+      return { ...state, messages, activeRequestId: null, lastUsage: action.usage ?? null };
     }
     case "error": {
       if (state.activeRequestId !== action.requestId) {

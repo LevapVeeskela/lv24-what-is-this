@@ -50,6 +50,27 @@ describe("chatReducer", () => {
     expect(state.messages[1].pending).toBe(false);
   });
 
+  it("records usage on done and clears on replacement", () => {
+    let state = chatReducer(initialChatState, { type: "start", requestId: "r1", prompt: "q" });
+    state = chatReducer(state, {
+      type: "done",
+      requestId: "r1",
+      usage: { inputTokens: 10, outputTokens: 20 },
+    });
+    expect(state.lastUsage).toEqual({ inputTokens: 10, outputTokens: 20 });
+    expect(state.activeRequestId).toBeNull();
+
+    // Missing usage clears the previous totals.
+    state = chatReducer(state, { type: "start", requestId: "r2", prompt: "q2" });
+    state = chatReducer(state, { type: "done", requestId: "r2", usage: null });
+    expect(state.lastUsage).toBeNull();
+
+    state = chatReducer(state, { type: "start", requestId: "r3", prompt: "q3" });
+    state = chatReducer(state, { type: "request_replacement" });
+    expect(state.lastUsage).toBeNull();
+    expect(state.messages).toEqual([]);
+  });
+
   it("replaces the session on a new request and clears on reset", () => {
     let state = chatReducer(initialChatState, { type: "start", requestId: "r1", prompt: "q" });
     state = chatReducer(state, { type: "delta", requestId: "r1", text: "text" });

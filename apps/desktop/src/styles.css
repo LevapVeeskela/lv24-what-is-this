@@ -182,3 +182,149 @@ body {
   overflow: hidden;
   clip: rect(0 0 0 0);
 }
+
+.overlay-note {
+  margin: 0;
+  font-size: 0.8rem;
+  opacity: 0.75;
+}
+
+.usage-line {
+  margin: 0;
+  font-size: 0.8rem;
+  opacity: 0.6;
+  text-align: right;
+}
+
+.settings,
+.wizard {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.settings h2,
+.wizard h2 {
+  margin: 0;
+  font-size: 1.1rem;
+}
+
+.settings-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.settings h3 {
+  margin: 8px 0 0;
+  font-size: 0.95rem;
+}
+
+.provider-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.provider-row {
+  border: 1px solid currentcolor;
+  border-radius: 8px;
+  padding: 8px 12px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.85rem;
+}
+
+.provider-name {
+  font-weight: 600;
+}
+
+.provider-meta {
+  opacity: 0.75;
+}
+
+.key-badge,
+.default-badge {
+  border-radius: 4px;
+  padding: 1px 6px;
+  font-size: 0.75rem;
+  border: 1px solid currentcolor;
+}
+
+.key-ok {
+  opacity: 1;
+}
+
+.key-missing {
+  opacity: 0.6;
+}
+
+.provider-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.test-result {
+  flex-basis: 100%;
+  font-size: 0.8rem;
+  opacity: 0.8;
+}
+
+.provider-form,
+.budgets-form,
+.wizard fieldset {
+  border: 1px solid currentcolor;
+  border-radius: 8px;
+  padding: 8px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 0.85rem;
+}
+
+.provider-form label,
+.budgets-form label,
+.wizard label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.provider-form input[type="checkbox"],
+.budgets-form input[type="checkbox"],
+.wizard input[type="checkbox"] {
+  align-self: flex-start;
+}
+
+.form-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.menu-status,
+.menu-explainer,
+.wizard-system-locale,
+.saved-note,
+.inline-warning {
+  margin: 0;
+  font-size: 0.85rem;
+}
+
+.inline-warning {
+  color: #8a5a00;
+}
+
+@media (prefers-color-scheme: dark) {
+  .inline-warning {
+    color: #ffd98a;
+  }
+}

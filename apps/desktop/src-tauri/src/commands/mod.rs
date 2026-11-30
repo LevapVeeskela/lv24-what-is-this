@@ -6,6 +6,8 @@
 
 pub mod chat;
 pub mod providers;
+pub mod settings;
+pub mod setup;
 pub mod state;
 
 use wit_core::{KEYRING_SERVICE, KeyringStore, ProviderConfig, SecretString};

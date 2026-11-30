@@ -39,7 +39,11 @@ export const Composer = forwardRef<HTMLTextAreaElement, ComposerProps>(function 
         rows={3}
         onChange={(e) => setValue(e.target.value)}
         onKeyDown={(e) => {
-          if (e.key === "Enter" && !e.shiftKey) {
+          // IME composition (CJK input) also produces Enter keydowns:
+          // ignore them until the composition commits.
+          const composing =
+            e.nativeEvent.isComposing === true || e.keyCode === 229;
+          if (e.key === "Enter" && !e.shiftKey && !composing) {
             e.preventDefault();
             if (!canSend) {
               return;
