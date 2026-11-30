@@ -19,23 +19,57 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
 
-use crate::config::Config;
+use crate::config::{ApiKeySource, Config, ProviderConfig};
 use crate::error::{Result, WitError};
 use crate::locale::resolve_locale;
 use crate::paths::AppPaths;
+use crate::providers::is_local_provider;
+use crate::secrets::{KEYRING_SERVICE, KeyringStore, SecretStore};
 
 /// Maximum serialized size of `menu-cache.json`: 64 KiB.
 ///
 /// The shell menu reads the cache on its UI path, so it must stay small.
 pub const MAX_MENU_CACHE_BYTES: usize = 64 * 1024;
 
+/// Per-provider key presence for the secret-free menu cache.
+///
+/// Maps every configured provider id to whether the shell menu may invoke
+/// it: a keyring entry or a set non-blank env var counts as present, as
+/// does `api_key = "none"` on a local (loopback) provider that needs no
+/// key; a cloud provider with `none` counts as absent. When
+/// `keyring_disabled` is set, keyring-backed lookups never touch the OS
+/// keychain and count as absent (test/CI seam; the desktop backend passes
+/// `false` in production). Never exposes a value.
+#[must_use]
+pub fn key_presence(cfg: &Config, keyring_disabled: bool) -> BTreeMap<String, bool> {
+    cfg.providers
+        .iter()
+        .map(|(id, provider)| (id.clone(), provider_has_key(provider, id, keyring_disabled)))
+        .collect()
+}
+
+/// Single-provider half of [`key_presence`].
+fn provider_has_key(provider: &ProviderConfig, id: &str, keyring_disabled: bool) -> bool {
+    match &provider.api_key {
+        ApiKeySource::None => is_local_provider(provider),
+        ApiKeySource::Keyring if keyring_disabled => false,
+        ApiKeySource::Keyring => {
+            let store = KeyringStore::new(KEYRING_SERVICE);
+            store.get(id).ok().flatten().is_some()
+        }
+        ApiKeySource::Env(name) => std::env::var(name)
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false),
+    }
+}
+
 /// Build the cache value from a (merged) config: version, resolved concrete
 /// locale, menu flags, titles and one secret-free entry per provider, sorted
 /// by id.
 ///
 /// `key_present` maps provider id to key availability (see
-/// `wit-cli` `common::key_presence`); ids missing from the map count as
-/// keyless (`has_key: false`).
+/// [`key_presence`]); ids missing from the map count as keyless
+/// (`has_key: false`).
 #[must_use]
 pub fn build_menu_cache(cfg: &Config, key_present: &BTreeMap<String, bool>) -> MenuCache {
     let mut providers: Vec<MenuProvider> = cfg
@@ -188,5 +222,77 @@ mod tests {
         assert_eq!(by_id.get("a"), Some(&true));
         // `b` is absent from the map: keyless.
         assert_eq!(by_id.get("b"), Some(&false));
+    }
+
+    fn presence_provider(base_url: &str, api_key: ApiKeySource) -> crate::config::ProviderConfig {
+        crate::config::ProviderConfig {
+            kind: ProviderKind::OpenAiCompat,
+            label: "test".to_string(),
+            base_url: base_url.to_string(),
+            model: "m".to_string(),
+            api_key,
+            context_window: None,
+            max_output_tokens: 4096,
+            allow_insecure_http: false,
+            headers: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn key_presence_none_is_usable_only_on_loopback() {
+        let mut cfg = Config::default();
+        cfg.providers.insert(
+            "local".to_string(),
+            presence_provider("http://127.0.0.1:11434/v1", ApiKeySource::None),
+        );
+        cfg.providers.insert(
+            "cloud".to_string(),
+            presence_provider("https://api.example.com/v1", ApiKeySource::None),
+        );
+        let presence = key_presence(&cfg, false);
+        assert_eq!(presence.get("local"), Some(&true));
+        assert_eq!(presence.get("cloud"), Some(&false));
+    }
+
+    #[test]
+    fn key_presence_reads_env_without_exposing_values() {
+        let mut cfg = Config::default();
+        cfg.providers.insert(
+            "missing".to_string(),
+            presence_provider(
+                "https://api.example.com/v1",
+                ApiKeySource::Env("WIT_TEST_MISSING_KEY_XYZ".to_string()),
+            ),
+        );
+        cfg.providers.insert(
+            "set".to_string(),
+            presence_provider(
+                "https://api.example.com/v1",
+                ApiKeySource::Env("PATH".to_string()),
+            ),
+        );
+        // PATH is always set and non-empty where tests run; this exercises
+        // the present-env branch without mutating process state.
+        let presence = key_presence(&cfg, false);
+        assert_eq!(presence.get("missing"), Some(&false));
+        assert_eq!(presence.get("set"), Some(&true));
+    }
+
+    #[test]
+    fn key_presence_keyring_disabled_seam_never_touches_the_keychain() {
+        let mut cfg = Config::default();
+        cfg.providers.insert(
+            "keyring".to_string(),
+            presence_provider("https://api.example.com/v1", ApiKeySource::Keyring),
+        );
+        cfg.providers.insert(
+            "local".to_string(),
+            presence_provider("http://localhost:11434/v1", ApiKeySource::None),
+        );
+        // Disabled: a keyring source counts as absent without touching the
+        // OS keychain, while the loopback rule still applies to `none`.
+        let presence = key_presence(&cfg, true);
+        assert_eq!(presence.get("keyring"), Some(&false));
+        assert_eq!(presence.get("local"), Some(&true));
     }
 }

@@ -83,6 +83,28 @@ pub enum ChatEvent {
     },
 }
 
+/// True for self-hosted providers: a loopback base-url host.
+///
+/// Config validation only allows plain HTTP for loopback hosts, so any
+/// loopback base URL is a local server that needs no API key. This is the
+/// shared policy behind keyless-local handling in the CLI, the menu cache
+/// and the desktop backend.
+#[must_use]
+pub fn is_local_provider(cfg: &ProviderConfig) -> bool {
+    let url = cfg.base_url.trim().to_ascii_lowercase();
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let authority = authority.split('@').next_back().unwrap_or("");
+    let host = if let Some(after_bracket) = authority.strip_prefix('[') {
+        after_bracket.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
 /// Client for a configured provider.
 #[derive(Debug, Clone)]
 pub enum ProviderClient {
@@ -123,6 +145,46 @@ impl ProviderClient {
             Self::OpenAi(provider) => provider.stream_chat(req, tx).await,
             Self::Anthropic(provider) => provider.stream_chat(req, tx).await,
             Self::Gemini(provider) => provider.stream_chat(req, tx).await,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn provider_with(base_url: &str) -> ProviderConfig {
+        ProviderConfig {
+            kind: ProviderKind::OpenAiCompat,
+            label: "test".to_string(),
+            base_url: base_url.to_string(),
+            model: "m".to_string(),
+            api_key: crate::config::ApiKeySource::None,
+            context_window: None,
+            max_output_tokens: 8,
+            allow_insecure_http: false,
+            headers: std::collections::BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn loopback_hosts_are_local() {
+        for url in [
+            "http://localhost:11434/v1",
+            "http://127.0.0.1:11434/v1",
+            "http://[::1]:11434/v1",
+            "https://localhost:8443/v1",
+            "http://user@localhost:11434/v1",
+        ] {
+            assert!(is_local_provider(&provider_with(url)), "{url}");
+        }
+        for url in [
+            "https://api.openai.com/v1",
+            "https://api.example.com/v1",
+            "http://example.com/v1",
+            "not a url",
+        ] {
+            assert!(!is_local_provider(&provider_with(url)), "{url}");
         }
     }
 }

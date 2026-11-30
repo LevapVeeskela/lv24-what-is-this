@@ -215,24 +215,11 @@ fn key_state_inner(cfg: &ProviderConfig, provider_id: &str, keyring_disabled: bo
 
 /// Key presence per provider id for the secret-free menu cache.
 ///
-/// Maps every configured provider id to whether the shell menu may invoke
-/// it: [`KeyState::Keyring`] and [`KeyState::Env`] count as present, as does
-/// [`KeyState::NoneSource`] for a local (loopback) provider that needs no
-/// key; a cloud provider configured with `none` still counts as absent
-/// (its config is invalid without a key). [`KeyState::Missing`] and
-/// [`KeyState::StoreUnavailable`] count as absent. Never exposes a value.
+/// Thin wrapper over [`wit_core::menu::key_presence`] that honors the
+/// [`KEYRING_DISABLED_ENV`] seam: when the seam is active, keyring-backed
+/// lookups never touch the OS keychain and count as absent.
 pub fn key_presence(cfg: &Config) -> BTreeMap<String, bool> {
-    cfg.providers
-        .iter()
-        .map(|(id, provider)| {
-            let present = match key_state(provider, id) {
-                KeyState::Keyring | KeyState::Env(_) => true,
-                KeyState::NoneSource => is_local_provider(provider),
-                KeyState::Missing | KeyState::StoreUnavailable => false,
-            };
-            (id.clone(), present)
-        })
-        .collect()
+    wit_core::menu::key_presence(cfg, keyring_disabled())
 }
 
 /// Display label for a [`KeyState`]: source names only, never values.
@@ -248,21 +235,10 @@ pub fn key_state_label(state: &KeyState) -> String {
 
 /// True for self-hosted providers: a loopback base-url host.
 ///
-/// Config validation only allows plain HTTP for loopback hosts, so any
-/// loopback base URL is a local server that needs no API key.
+/// Thin wrapper over [`wit_core::is_local_provider`], kept so existing call
+/// sites (`ask`, `setup`, `providers`, `doctor`) keep working.
 pub fn is_local_provider(cfg: &ProviderConfig) -> bool {
-    let url = cfg.base_url.trim().to_ascii_lowercase();
-    let Some((_, rest)) = url.split_once("://") else {
-        return false;
-    };
-    let authority = rest.split('/').next().unwrap_or("");
-    let authority = authority.split('@').next_back().unwrap_or("");
-    let host = if let Some(after_bracket) = authority.strip_prefix('[') {
-        after_bracket.split(']').next().unwrap_or("")
-    } else {
-        authority.split(':').next().unwrap_or("")
-    };
-    matches!(host, "localhost" | "127.0.0.1" | "::1")
+    wit_core::is_local_provider(cfg)
 }
 
 /// Run a network future with a 15 s timeout.

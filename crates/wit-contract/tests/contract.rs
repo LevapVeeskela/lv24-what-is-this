@@ -2,8 +2,16 @@ use std::path::PathBuf;
 
 use wit_contract::menu::{MenuCache, MenuProvider, default_titles};
 use wit_contract::request::{
-    LaunchRequest, MAX_REQUEST_BYTES, RequestError, read_request, request_dir, write_request,
+    LaunchRequest, MAX_PATH_LEN, MAX_REQUEST_BYTES, MAX_REQUEST_PATHS, RequestError, read_request,
+    read_request_from_dir, request_dir, write_request,
 };
+
+/// An absolute path value for request payloads. Built from the OS temp dir
+/// so `Path::is_absolute()` holds on every platform (a `C:\...` literal
+/// would be relative on Unix and break the absoluteness rule there).
+fn abs_file(name: &str) -> PathBuf {
+    std::env::temp_dir().join(name)
+}
 
 #[test]
 fn menu_cache_round_trips_with_key_state_and_menu_flags() {
@@ -31,7 +39,7 @@ fn request_round_trips_and_is_size_capped() {
     let req = LaunchRequest {
         version: 1,
         provider: Some("transitcard".into()),
-        paths: vec![PathBuf::from(r"C:\work\a.txt")],
+        paths: vec![abs_file("a.txt")],
         settings: false,
         setup: false,
     };
@@ -39,8 +47,10 @@ fn request_round_trips_and_is_size_capped() {
     let path = write_request(&req, dir.path()).unwrap();
     assert_eq!(read_request(&path).unwrap(), req);
 
+    // Absolute but far too long: rejected (by the per-path length rule;
+    // the genuine serialized-size rejection is covered below).
     let big = LaunchRequest {
-        paths: vec![PathBuf::from("a".repeat(MAX_REQUEST_BYTES as usize))],
+        paths: vec![std::env::temp_dir().join("a".repeat(MAX_REQUEST_BYTES as usize))],
         ..req
     };
     assert!(write_request(&big, dir.path()).is_err());
@@ -52,7 +62,7 @@ fn wrong_version_is_rejected() {
     let raw = serde_json::json!({
         "version": 999,
         "provider": null,
-        "paths": [r"C:\work\a.txt"],
+        "paths": [serde_json::to_value(abs_file("a.txt")).unwrap()],
         "settings": false,
         "setup": false,
     });
@@ -63,7 +73,7 @@ fn wrong_version_is_rejected() {
     let req = LaunchRequest {
         version: 999,
         provider: None,
-        paths: vec![PathBuf::from(r"C:\work\a.txt")],
+        paths: vec![abs_file("a.txt")],
         settings: false,
         setup: false,
     };
@@ -161,7 +171,7 @@ fn bad_provider_id_is_rejected() {
         let req = LaunchRequest {
             version: 1,
             provider: Some(bad.into()),
-            paths: vec![PathBuf::from(r"C:\work\a.txt")],
+            paths: vec![abs_file("a.txt")],
             settings: false,
             setup: false,
         };
@@ -205,18 +215,56 @@ fn request_dir_is_temp_subdir() {
 }
 
 #[test]
-fn path_count_is_capped() {
-    let dir = tempfile::tempdir().unwrap();
-    let req = LaunchRequest {
+fn path_count_boundary_is_exact() {
+    let base = std::env::temp_dir();
+    let at_cap: Vec<PathBuf> = (0..MAX_REQUEST_PATHS)
+        .map(|i| base.join(format!("{i}.txt")))
+        .collect();
+    assert_eq!(at_cap.len(), 1000);
+    let ok = LaunchRequest {
         version: 1,
         provider: None,
-        paths: (0..1001)
-            .map(|i| PathBuf::from(format!(r"C:\work\{i}.txt")))
-            .collect(),
+        paths: at_cap,
         settings: false,
         setup: false,
     };
-    assert!(write_request(&req, dir.path()).is_err());
+    assert!(ok.validate().is_ok());
+
+    let mut over = ok.clone();
+    over.paths.push(base.join("extra.txt"));
+    assert_eq!(over.paths.len(), 1001);
+    assert!(over.validate().is_err());
+}
+
+#[test]
+fn path_length_boundary_is_exact() {
+    // Total encoded byte length of the path, including the base prefix.
+    // Built adaptively: `temp_dir()` may carry a trailing separator, so
+    // measure the joined length and trim the excess instead of assuming
+    // the separator accounting.
+    let base = std::env::temp_dir();
+    let grow = |component_len: usize| base.join("a".repeat(component_len));
+    let total_len = |p: &PathBuf| p.as_os_str().as_encoded_bytes().len();
+    let excess = total_len(&grow(MAX_PATH_LEN)) - MAX_PATH_LEN;
+    let at_cap = grow(MAX_PATH_LEN - excess);
+    assert_eq!(total_len(&at_cap), MAX_PATH_LEN);
+    let over_cap = grow(MAX_PATH_LEN - excess + 1);
+    assert_eq!(total_len(&over_cap), MAX_PATH_LEN + 1);
+
+    let ok = LaunchRequest {
+        version: 1,
+        provider: None,
+        paths: vec![at_cap],
+        settings: false,
+        setup: false,
+    };
+    assert!(ok.validate().is_ok());
+
+    let bad = LaunchRequest {
+        paths: vec![over_cap],
+        ..ok
+    };
+    assert!(bad.validate().is_err());
 }
 
 #[test]
@@ -224,11 +272,12 @@ fn serialized_size_cap_triggers_on_many_valid_paths() {
     // 1000 absolute paths of ~300 bytes each: every per-path rule passes
     // but the serialized document exceeds MAX_REQUEST_BYTES.
     let dir = tempfile::tempdir().unwrap();
+    let base = std::env::temp_dir();
     let req = LaunchRequest {
         version: 1,
         provider: None,
         paths: (0..1000)
-            .map(|i| PathBuf::from(format!(r"C:\work\{:0>280}.txt", i)))
+            .map(|i| base.join(format!("{:0>280}.txt", i)))
             .collect(),
         settings: false,
         setup: false,
@@ -245,4 +294,28 @@ fn oversized_file_is_rejected_on_read() {
     let path = dir.path().join("huge.json");
     std::fs::write(&path, vec![b'x'; MAX_REQUEST_BYTES as usize + 1]).unwrap();
     assert!(matches!(read_request(&path), Err(RequestError::TooLarge)));
+}
+
+#[test]
+fn read_request_from_dir_enforces_containment() {
+    let dir = tempfile::tempdir().unwrap();
+    let req = LaunchRequest {
+        version: 1,
+        provider: None,
+        paths: vec![],
+        settings: true,
+        setup: false,
+    };
+    let path = write_request(&req, dir.path()).unwrap();
+    assert_eq!(read_request_from_dir(&path, dir.path()).unwrap(), req);
+
+    // A valid request file living outside `dir` is rejected.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let outside = write_request(&req, elsewhere.path()).unwrap();
+    assert!(read_request_from_dir(&outside, dir.path()).is_err());
+
+    // A file inside `dir` without a `.json` extension is rejected.
+    let plain = dir.path().join("request.txt");
+    std::fs::write(&plain, serde_json::to_vec(&req).unwrap()).unwrap();
+    assert!(read_request_from_dir(&plain, dir.path()).is_err());
 }

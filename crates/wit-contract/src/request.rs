@@ -6,6 +6,8 @@
 //! path. The GUI reads the file, validates it and deletes it. No secrets,
 //! file contents or config ever enter the document.
 
+use std::fs::OpenOptions;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -124,7 +126,8 @@ pub fn request_dir() -> PathBuf {
 /// creating the directory as needed. Returns the file path.
 ///
 /// The file name is unique per process (`pid-nanos-counter`) and always
-/// ends in `.json`.
+/// ends in `.json`. The file is created with `create_new`: a name collision
+/// never overwrites an existing request.
 pub fn write_request(req: &LaunchRequest, dir: &Path) -> Result<PathBuf, RequestError> {
     req.validate()?;
     let raw = serde_json::to_vec(req)?;
@@ -143,23 +146,52 @@ pub fn write_request(req: &LaunchRequest, dir: &Path) -> Result<PathBuf, Request
         NEXT.fetch_add(1, Ordering::Relaxed)
     );
     let path = dir.join(name);
-    std::fs::write(&path, raw)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    file.write_all(&raw)?;
     Ok(path)
 }
 
-/// Read and validate a request file: metadata size cap, parse, validate.
+/// Read and validate a request file: size-capped streaming read, parse,
+/// validate.
+///
+/// The read is bounded: at most `MAX_REQUEST_BYTES + 1` bytes are pulled
+/// from disk, so a huge or sparse file cannot exhaust memory; anything over
+/// the cap is rejected with [`RequestError::TooLarge`].
 pub fn read_request(path: &Path) -> Result<LaunchRequest, RequestError> {
-    let size = std::fs::metadata(path)?.len();
-    if size > MAX_REQUEST_BYTES {
-        return Err(RequestError::TooLarge);
-    }
-    let raw = std::fs::read(path)?;
-    // `fs::read` has no cap; enforce it on the bytes actually read in case
-    // the file grew between the metadata check and the read.
+    let file = std::fs::File::open(path)?;
+    let mut limited = file.take(MAX_REQUEST_BYTES + 1);
+    let mut raw = Vec::new();
+    limited.read_to_end(&mut raw)?;
     if raw.len() as u64 > MAX_REQUEST_BYTES {
         return Err(RequestError::TooLarge);
     }
     let req: LaunchRequest = serde_json::from_slice(&raw)?;
     req.validate()?;
     Ok(req)
+}
+
+/// Read and validate a request file that must live directly inside `dir`.
+///
+/// Rejects files whose parent is not exactly `dir` and files without a
+/// `.json` extension before delegating to [`read_request`]. This is the
+/// entry point the GUI uses for an incoming `--request-file` path: the menu
+/// only ever writes `.json` files into the request directory, so anything
+/// else is a foreign or tampered path.
+pub fn read_request_from_dir(path: &Path, dir: &Path) -> Result<LaunchRequest, RequestError> {
+    if path.extension().and_then(|s| s.to_str()) != Some("json") {
+        return Err(RequestError::Invalid(format!(
+            "request file must have a .json extension: {}",
+            path.display()
+        )));
+    }
+    if path.parent() != Some(dir) {
+        return Err(RequestError::Invalid(format!(
+            "request file is outside the request directory: {}",
+            path.display()
+        )));
+    }
+    read_request(path)
 }

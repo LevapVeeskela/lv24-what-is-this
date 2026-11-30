@@ -51,9 +51,10 @@ pub struct MenuProvider {
     pub label: String,
     /// Configured model id.
     pub model: String,
-    /// Whether the provider is usable without a missing key: a key is
-    /// present, or the provider is a keyless local server. A cloud
-    /// provider with no key is `false` (the menu disables it).
+    /// Whether the provider is invokable from the shell menu: an API key
+    /// is available, or the provider is local (loopback base URL) and needs
+    /// no key. A cloud provider configured with `api_key = "none"` counts
+    /// as not invokable (`false`; the menu disables it).
     ///
     /// Missing in caches written before this field existed; defaults to
     /// `false` so old entries deserialize as disabled.

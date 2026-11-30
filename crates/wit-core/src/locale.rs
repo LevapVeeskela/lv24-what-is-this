@@ -33,14 +33,16 @@ pub fn system_locale() -> &'static str {
 
 /// Resolve a configured `[ui].locale` value to a concrete locale.
 ///
-/// `"system"` (and a blank value) resolve through the OS UI language;
-/// anything else is mapped directly, with unsupported tags falling back to
-/// `en`.
+/// `"system"` in any case (and a blank value) resolves through the OS UI
+/// language; anything else is mapped directly, with unsupported tags falling
+/// back to `en`.
 #[must_use]
 pub fn resolve_locale(raw: &str) -> &'static str {
-    match raw.trim() {
-        "" | "system" => system_locale(),
-        other => map_locale(other),
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("system") {
+        system_locale()
+    } else {
+        map_locale(trimmed)
     }
 }
 
@@ -82,6 +84,8 @@ mod tests {
         assert!(SUPPORTED_LOCALES.contains(&system_locale()));
         assert_eq!(resolve_locale("system"), system_locale());
         assert_eq!(resolve_locale("  system  "), system_locale());
+        assert_eq!(resolve_locale("SYSTEM"), system_locale());
+        assert_eq!(resolve_locale("System"), system_locale());
         assert_eq!(resolve_locale(""), system_locale());
     }
 }

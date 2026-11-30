@@ -1,0 +1,85 @@
+//! `get_state` and `save_settings` commands.
+
+use serde::{Deserialize, Serialize};
+use tauri::State;
+
+use crate::state::{AppState, AppStateDto, mutate_user_config, snapshot};
+
+/// Full UI state snapshot. Consumes any pending settings/setup navigation
+/// exactly once.
+#[tauri::command]
+pub fn get_state(state: State<'_, AppState>) -> Result<AppStateDto, String> {
+    snapshot(&state)
+}
+
+/// Settings form input. `default_provider = None` clears the default.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsInput {
+    pub default_provider: Option<String>,
+    pub locale: String,
+    pub theme: String,
+    pub max_files: usize,
+    pub max_file_bytes: usize,
+    pub max_total_bytes: usize,
+    pub use_gitignore: bool,
+    pub skip_secret_files: bool,
+    pub extra_ignore: Vec<String>,
+    pub menu_enabled: bool,
+    pub menu_show_settings_item: bool,
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+
+/// Validate and save user settings (user layer only), then return the
+/// refreshed state.
+#[tauri::command]
+pub fn save_settings(
+    state: State<'_, AppState>,
+    input: SettingsInput,
+) -> Result<AppStateDto, String> {
+    if input.locale != "system" && !wit_core::SUPPORTED_LOCALES.contains(&input.locale.as_str()) {
+        return Err(format!(
+            "ui.locale must be system, en, ru or zh-CN, got {:?}",
+            input.locale
+        ));
+    }
+    if !["system", "light", "dark"].contains(&input.theme.as_str()) {
+        return Err(format!(
+            "theme must be system, light or dark, got {:?}",
+            input.theme
+        ));
+    }
+    if let Some(ref id) = input.default_provider
+        && !valid_id(id)
+    {
+        return Err(format!("invalid provider id {id:?}"));
+    }
+    mutate_user_config(&state, |cfg| {
+        if let Some(id) = &input.default_provider
+            && !cfg.providers.contains_key(id)
+        {
+            return Err(wit_core::WitError::Config(format!(
+                "unknown default_provider {id:?}"
+            )));
+        }
+        cfg.default_provider.clone_from(&input.default_provider);
+        cfg.ui.locale.clone_from(&input.locale);
+        cfg.ui.theme.clone_from(&input.theme);
+        cfg.context.max_files = input.max_files;
+        cfg.context.max_file_bytes = input.max_file_bytes;
+        cfg.context.max_total_bytes = input.max_total_bytes;
+        cfg.context.use_gitignore = input.use_gitignore;
+        cfg.context.skip_secret_files = input.skip_secret_files;
+        cfg.context.extra_ignore.clone_from(&input.extra_ignore);
+        cfg.menu.enabled = input.menu_enabled;
+        cfg.menu.show_settings_item = input.menu_show_settings_item;
+        Ok(())
+    })?;
+    snapshot(&state)
+}
