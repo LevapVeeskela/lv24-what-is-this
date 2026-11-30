@@ -269,7 +269,12 @@ fn doctor_reports_missing_default_provider_as_failure() {
     // Parses, but has no providers at all.
     home.write_config("version = 1\n");
 
-    let output = home.cmd().args(["doctor"]).output().expect("run doctor");
+    let output = home
+        .cmd()
+        .env("WIT_KEYRING_DISABLED", "1")
+        .args(["doctor"])
+        .output()
+        .expect("run doctor");
     assert!(!output.status.success(), "doctor must fail");
     assert_eq!(
         output.status.code(),
@@ -341,6 +346,7 @@ api_key = "none"
 
     let output = home
         .cmd()
+        .env("WIT_KEYRING_DISABLED", "1")
         .args(["doctor", "--network"])
         .output()
         .expect("run doctor --network");
@@ -438,5 +444,101 @@ api_key = "none"
     assert!(
         stdout.contains("reachable"),
         "doctor --network must report reachability, got:\n{stdout}"
+    );
+}
+
+#[test]
+fn doctor_network_skips_fetch_for_disabled_keyring_cloud() {
+    let home = TestHome::new();
+    // Cloud provider with a keyring source: under the seam its key cannot
+    // be verified, so the network fetch must be skipped — a 401 must never
+    // be mislabelled "unreachable". The URL is deliberately non-loopback
+    // (cloud) yet never touched: any fetch attempt would surface as
+    // "unreachable" and fail this test.
+    home.write_config(
+        r#"
+default_provider = "cloud"
+
+[providers.cloud]
+kind = "openai_compat"
+label = "Cloud"
+base_url = "https://api.example.com/v1"
+model = "cx-1"
+api_key = "keyring"
+"#,
+    );
+
+    let output = home
+        .cmd()
+        .env("WIT_KEYRING_DISABLED", "1")
+        .args(["doctor", "--network"])
+        .output()
+        .expect("run doctor --network");
+    assert!(
+        output.status.success(),
+        "skipping the keyless fetch must not fail: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("keychain unavailable"),
+        "doctor must report the unverifiable key, got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("skipping network check"),
+        "doctor must report the skipped fetch, got:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("unreachable"),
+        "a skipped fetch is not an unreachable provider, got:\n{stdout}"
+    );
+}
+
+#[test]
+fn doctor_network_skips_fetch_for_missing_env_key() {
+    let home = TestHome::new();
+    // Keyless cloud (env var unset) under --network: the fetch is skipped,
+    // so the exit stays 3 from the key check instead of flipping to 4.
+    // The URL is never touched, so it stays a documentation host.
+    home.write_config(
+        r#"
+default_provider = "openai"
+
+[providers.openai]
+kind = "openai_compat"
+label = "OpenAI"
+base_url = "https://api.example.com/v1"
+model = "gpt-x"
+api_key = "env:WIT_TEST_DOCTOR_NET_MISSING"
+"#,
+    );
+
+    let output = home
+        .cmd()
+        .env_remove("WIT_TEST_DOCTOR_NET_MISSING")
+        .env("WIT_KEYRING_DISABLED", "1")
+        .args(["doctor", "--network"])
+        .output()
+        .expect("run doctor --network");
+    assert!(!output.status.success(), "doctor must fail");
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "missing cloud key must exit 3 even with --network, got {:?}: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        combined.contains("skipping network check"),
+        "doctor must report the skipped fetch, got:\n{combined}"
+    );
+    assert!(
+        !combined.contains("unreachable"),
+        "a skipped fetch is not an unreachable provider, got:\n{combined}"
     );
 }

@@ -103,14 +103,18 @@ pub async fn run(cli: &Cli, network: bool) -> wit_core::Result<()> {
     let mut network_failures = 0u32;
     if network {
         for (id, cfg) in &loaded.config.providers {
-            // A cloud provider known to have no key must not hit the
+            // A cloud provider known to have no key — or whose key cannot
+            // be verified (broken/disabled keychain) — must not hit the
             // network: the key failure is already reported and counted in
-            // (d); fetching would only mislabel a 401 as "unreachable"
-            // (and flip the pinned exit 3 to 4). Local providers and
-            // unknown keychain states still attempt the fetch.
+            // (d) (warn for an unreachable keychain, fail for a missing
+            // key); fetching would only mislabel a 401 as "unreachable"
+            // (and flip the pinned exit 3 to 4). Local providers still
+            // attempt the fetch: they never need a key.
             let known_keyless = matches!(
                 common::key_state(cfg, id),
-                common::KeyState::Missing | common::KeyState::NoneSource
+                common::KeyState::Missing
+                    | common::KeyState::NoneSource
+                    | common::KeyState::StoreUnavailable
             ) && !common::is_local_provider(cfg);
             if known_keyless {
                 println!("fail: provider {id:?}: no API key, skipping network check");
