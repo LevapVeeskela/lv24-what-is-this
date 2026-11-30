@@ -68,7 +68,7 @@ pub enum Command {
         #[arg(long)]
         json: bool,
         /// Files or directories to ask about.
-        #[arg(value_name = "PATH", num_args(1..))]
+        #[arg(value_name = "PATH", num_args(1..), required = true)]
         paths: Vec<PathBuf>,
     },
 }

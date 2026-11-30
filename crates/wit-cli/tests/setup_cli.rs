@@ -563,3 +563,62 @@ fn setup_non_local_without_key_warns_on_stderr() {
         "key source must stay keyring for a later setup, got:\n{raw}"
     );
 }
+
+/// Task-17 residual: `--api-key-stdin` cannot work with a disabled keychain
+/// — there is nowhere to store the key. Under `WIT_KEYRING_DISABLED=1`
+/// setup must refuse before reading stdin: exit 3, stderr names the seam
+/// and suggests `--key-env`, stdout stays empty, and no config is written.
+#[test]
+fn setup_api_key_stdin_under_disabled_keyring_refuses_with_hint() {
+    let home = TestHome::new();
+    let work = clean_workdir();
+
+    // Empty piped stdin: the command must fail before reading it, but a
+    // not-yet-fixed binary would get EOF instead of blocking.
+    let output = home
+        .cmd()
+        .current_dir(work.path())
+        .env("WIT_KEYRING_DISABLED", "1")
+        .write_stdin("")
+        .args([
+            "setup",
+            "--preset",
+            "openai",
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-4o",
+            "--api-key-stdin",
+        ])
+        .output()
+        .expect("run setup --api-key-stdin under the seam");
+    assert!(
+        !output.status.success(),
+        "storing a key with a disabled keychain must fail"
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "disabled-keychain setup must exit 3, got {:?}: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "errors go to stderr, stdout must be empty, got: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("WIT_KEYRING_DISABLED"),
+        "stderr must name the seam, got: {stderr}"
+    );
+    assert!(
+        stderr.contains("--key-env"),
+        "stderr must suggest --key-env, got: {stderr}"
+    );
+    assert!(
+        !home.config_file().exists(),
+        "no config may be written when setup refuses the key"
+    );
+}

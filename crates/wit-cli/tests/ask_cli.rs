@@ -283,6 +283,38 @@ fn ask_invalid_config_exits_3() {
 }
 
 #[test]
+fn ask_without_paths_is_a_usage_error() {
+    let home = TestHome::new();
+
+    // `paths` is required (`num_args(1..)`, `value_name = "PATH"`): clap
+    // rejects the invocation before any config is loaded, so no fixture
+    // is needed.
+    let output = home
+        .cmd()
+        .args(["ask", "-q", "What is this?"])
+        .output()
+        .expect("run ask without paths");
+    assert!(!output.status.success(), "ask without paths must fail");
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "missing paths must exit 2, got {:?}: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "usage errors go to stderr, stdout must be empty, got: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("PATH"),
+        "stderr must name the required PATH argument, got: {stderr}"
+    );
+}
+
+#[test]
 fn ask_provider_flag_selects_the_other_provider() {
     let mock_a = MockProvider::start();
     let mock_b = MockProvider::start();

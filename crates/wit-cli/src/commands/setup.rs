@@ -14,7 +14,9 @@
 //!   `--skip-verify` the network call is skipped). `--key-env VAR`
 //!   records `api_key = "env:VAR"` without touching the keychain;
 //!   `--api-key-stdin` reads one line from stdin into the keychain (the
-//!   two conflict at the clap level, exit 2). `--no-menu` skips the menu
+//!   two conflict at the clap level, exit 2); under the
+//!   `WIT_KEYRING_DISABLED` test/CI seam the stdin path is refused before
+//!   reading or writing (exit 3). `--no-menu` skips the menu
 //!   cache.
 //! - `default_provider` is set only when the user layer leaves it empty; the
 //!   user layer alone is validated and saved (a project overlay is never
@@ -108,6 +110,15 @@ async fn run_non_interactive(args: &SetupArgs, cli: &Cli) -> wit_core::Result<()
         // Env sources never touch the keychain.
         (ApiKeySource::Env(var.clone()), None)
     } else if args.api_key_stdin {
+        // The seam covers writes too: never read stdin nor touch the OS
+        // keychain when it is active. `--key-env` and local presets stay
+        // available (they never touch the keychain).
+        if common::keyring_disabled() {
+            return Err(WitError::Config(
+                "keyring access is disabled by WIT_KEYRING_DISABLED (test/CI seam); use --key-env or unset the variable"
+                    .to_string(),
+            ));
+        }
         let secret = read_stdin_line()?;
         if secret.is_empty() {
             return Err(WitError::Config(
