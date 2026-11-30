@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust 1.95, edition 2024, resolver 3; tokio 1.54; reqwest 0.13 with rustls; clap 4.6; rmcp 3.12 (`default-features = false`); keyring 4.2 (`v1`); ignore 0.4; toml 1.2; toml_edit 0.25; wiremock 0.6; assert_cmd 2.2.
 
-**Spec:** `docs/superpowers/specs/2026-11-29-what-is-this-design.md` (same file as `C:\0project\lv24-what-is-this\docs\superpowers\specs\2026-11-29-what-is-this-design.md` before the repo exists).
+**Spec:** `docs/superpowers/specs/2026-11-29-what-is-this-design.md`
 
 ## Preconditions
 
@@ -80,8 +80,8 @@ unsafe_code = "deny"
 all = "warn"
 
 [workspace.dependencies]
-wit-core = { path = "crates/wit-core" }
-wit-mcp = { path = "crates/wit-mcp" }
+wit-core = { path = "crates/wit-core", version = "0.1.0" }
+wit-mcp = { path = "crates/wit-mcp", version = "0.1.0" }
 anyhow = "1"
 clap = { version = "4.6.10", features = ["derive"] }
 directories = "6.0.0"
@@ -90,7 +90,7 @@ futures-util = "0.3.34"
 globset = "0.4"
 ignore = "0.4.35"
 keyring = { version = "4.2.0", features = ["v1"] }
-reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls-tls"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls"] }
 rmcp = { version = "3.12.0", default-features = false, features = ["base64", "macros", "server", "transport-io", "schemars"] }
 schemars = "1.2.3"
 serde = { version = "1", features = ["derive"] }
@@ -158,7 +158,7 @@ components = ["rustfmt", "clippy"]
 profile = "minimal"
 ```
 
-`deny.toml`: allow the licenses `MIT`, `Apache-2.0`, `BSD-3-Clause`, `ISC`, `Unicode-3.0`, `Zlib`, `MPL-2.0`; deny unknown registries and git sources; advisories deny vulnerabilities and unmaintained crates; `wildcards = "deny"` for dependencies.
+`deny.toml`: allow the licenses `MIT`, `Apache-2.0`, `BSD-3-Clause`, `ISC`, `Unicode-3.0`, `Zlib`, `MPL-2.0`, `CDLA-Permissive-2.0` (the last is the root-cert data license pulled by `rustls-platform-verifier`); deny unknown registries and git sources; advisories deny vulnerabilities and unmaintained crates; document the three Linux-only keyring/Secret-Service unmaintained advisories (`RUSTSEC-2026-0370/0371/0372`, no safe upgrade) in `ignore`; `wildcards = "deny"` for dependencies, with workspace path dependencies carrying an explicit `version`.
 
 `.gitattributes`: `* text=auto eol=lf`, `*.ps1 text eol=crlf`, `*.bat text eol=crlf`.
 
@@ -281,7 +281,7 @@ Expected: FAIL — `Config` does not exist yet.
 
 - [ ] **Step 3: Implement paths and the config model**
 
-`paths.rs` uses `directories::ProjectDirs::from("by", "LV24", "WhatIsThis")`. `WIT_CONFIG_DIR` overrides the config root and puts the cache in `<root>/cache`; `AppPaths::from_config_file(path)` sets the cache to `<parent>/cache`. Config paths: `config.toml`, `menu-cache.json`, `models-cache.json`, `updates/`.
+`paths.rs` composes the roots explicitly with `directories::BaseDirs` so they match spec §8: Windows config `%APPDATA%\LV24\WhatIsThis`, cache `%LOCALAPPDATA%\LV24\WhatIsThis`; macOS `~/Library/Application Support/by.lv24.what-is-this`, cache `~/Library/Caches/by.lv24.what-is-this`; Linux `~/.config/what-is-this`, cache `$XDG_CACHE_HOME/what-is-this`. `WIT_CONFIG_DIR` overrides the config root and puts the cache in `<root>/cache`; `AppPaths::from_config_file(path)` keeps the exact supplied file path (so `--config custom.toml` never touches `config.toml`) and sets the cache to `<parent>/cache`. Config paths: `config.toml` by default, `menu-cache.json`, `models-cache.json`, `updates/`.
 
 `config/model.rs` (all config structs derive `Serialize`, `Deserialize`, `PartialEq`; implement `Default` manually for `ContextConfig`, `UiConfig`, `MenuConfig`, `UpdateConfig` and `Config` with the values in the comments):
 
@@ -370,7 +370,7 @@ pub struct ProviderConfig {
 
 - [ ] **Step 4: Implement layered loading and validation**
 
-`load.rs` reads the user file if present (missing file means defaults), then searches `cwd` and its ancestors for the nearest `.what-is-this.toml`. `ProjectConfig` is strict and only has `default_provider: Option<String>`, `context: Option<ContextConfig>`, `providers: Option<BTreeMap<String, ProviderOverride>>`. `ProviderOverride` has optional `kind`, `label`, `base_url`, `model`, `context_window`, `max_output_tokens`, `headers`; the absence of `api_key` is deliberate. Applying the overlay merges fields; a project provider that does not exist yet must define `kind`, `base_url`, `label` (default = id) and `model`.
+`load.rs` reads the user file if present (missing file means defaults), then searches `cwd` and its ancestors for the nearest `.what-is-this.toml`. `ProjectConfig` is strict and only has `default_provider: Option<String>`, `context: Option<ContextOverride>`, `providers: Option<BTreeMap<String, ProviderOverride>>`. `ContextOverride` has the same fields as `ContextConfig` but each is `Option<T>`; it merges field-by-field into the user context, so a project that sets only `context.max_files = 7` leaves every other user value intact (serde defaults on `ContextConfig` would silently reset them). `ProviderOverride` has optional `kind`, `label`, `base_url`, `model`, `context_window`, `max_output_tokens`, `headers`; the absence of `api_key` is deliberate. Applying the overlay merges fields; a project provider that does not exist yet must define `kind`, `base_url`, `label` (default = id) and `model`.
 
 `validate.rs` checks:
 - `version == 1`;
@@ -444,7 +444,7 @@ Expected: FAIL.
 
 - [ ] **Step 3: Implement the store and resolver**
 
-`KeyringStore` uses `keyring::Entry::new(&service, account)` and maps `keyring::Error::NoEntry` to `Ok(None)`; any other error becomes `WitError::Secret` with the provider id only. `MemoryStore` uses `Mutex<HashMap<String, String>>`. The resolver order is exactly the `ApiKeySource` variant: `None` → none, `Keyring` → store, `Env(name)` → env closure. It never falls back from keyring to env.
+`KeyringStore` uses `keyring::Entry::new(&service, account)`, exposes `pub const KEYRING_SERVICE: &str = "by.lv24.what-is-this"` for call sites, and maps `keyring::Error::NoEntry` to `Ok(None)` on reads and `Ok(())` on deletes (idempotent); any other error becomes `WitError::Secret` with the account id only. `MemoryStore` uses `Mutex<HashMap<String, String>>` and a redacted `Debug` (`MemoryStore(***)`), never the derived one. The resolver order is exactly the `ApiKeySource` variant: `None` → none, `Keyring` → store, `Env(name)` → env closure; empty or whitespace-only env values are `None`; it never falls back from keyring to env.
 
 - [ ] **Step 4: Run the tests to verify they pass**
 
@@ -596,7 +596,7 @@ The test must also assert the request body has `"stream": true`, `"model"`, `"me
 
 - [ ] **Step 5: Implement OpenAI streaming**
 
-POST `{base}/chat/completions` with `stream: true`; on success read `bytes_stream()`, feed `SseDecoder`, parse `data`; stop on `[DONE]`; send `ChatEvent::Done` once (usage from the final chunk); map malformed JSON to `WitError::Provider("malformed stream chunk: ...")`. Drop the receiver to cancel; `send` failure is not an error.
+POST `{base}/chat/completions` with `stream: true`; on success read `bytes_stream()`, feed `SseDecoder`, parse `data`; stop on `[DONE]`; send `ChatEvent::Done` once (usage from the final chunk, only updated when the chunk carries at least one token count); an in-band `{"error": ...}` chunk returns a redacted provider error instead of ending cleanly; empty `data:` blocks are ignored; map malformed JSON to `WitError::Provider("malformed stream chunk: ...")`. Drop the receiver to cancel; `send` failure is not an error. v1 does not send `stream_options.include_usage`; providers that omit usage yield `Done { usage: None }` (tracked as a provider-compatibility follow-up).
 
 - [ ] **Step 6: Run the tests to verify they pass**
 
@@ -757,7 +757,7 @@ Expected: FAIL.
 
 - [ ] **Step 3: Implement the cache**
 
-JSON schema version 1. Read failures (missing/corrupt) behave like an empty cache; do not fail the command. Write atomically through `tempfile::NamedTempFile`. TTL uses the caller-provided `now_unix` (no clock in tests). On fetch error: return stale models with `from_cache = true` if any; otherwise return the original error. Merge only the requested provider's entry; preserve other providers.
+JSON schema version 1. Read failures (missing/corrupt) behave like an empty cache; do not fail the command. Write atomically through `tempfile::NamedTempFile`. TTL uses the caller-provided `now_unix` (no clock in tests). Future timestamps are tolerated only within `MAX_FUTURE_SKEW_SECS` (300 s); anything further in the future is stale and gets refetched. On fetch error: return stale models with `from_cache = true` if any; otherwise return the original error. Merge only the requested provider's entry; preserve other providers.
 
 - [ ] **Step 4: Run the tests to verify they pass**
 
@@ -792,12 +792,14 @@ git commit -m "feat(providers): cache model lists for 24 hours with stale fallba
 ```rust
 #[test]
 fn classifies_text_binary_large_secret_and_ignored_files() {
-    // temp tree: a.txt, bin.dat (NUL), big.txt (> max_file_bytes), .env, target/out.txt
+    // temp tree: a.txt, bin.dat (NUL), big.txt (> max_file_bytes),
+    // .env (Secret), debug.log (Ignored via extra_ignore ["*.log"]),
+    // target/out.txt (target dir is pruned; out.txt is absent)
     // assert statuses Text, Binary, TooLarge, Secret, Ignored
 }
 
 #[test]
-fn gitignore_is_respected_and_can_be_disabled() { /* .gitignore "ignored.txt" */ }
+fn gitignore_is_respected_and_can_be_disabled() { /* ignored.txt is absent when true, Text when false */ }
 
 #[test]
 fn missing_path_is_an_error_with_the_path_in_the_message() { /* Context error */ }
@@ -817,7 +819,7 @@ Expected: FAIL.
 
 - [ ] **Step 3: Implement the walk**
 
-For every selected path: reject missing paths with `WitError::Context("path does not exist: <path>")`. Files are classified directly; directories use `ignore::WalkBuilder` with `hidden(false)`, `follow_links(cfg.follow_symlinks)`, and gitignore flags tied to `cfg.use_gitignore`. Symlinks are `Symlink` unless enabled. The `extra_ignore` globs and the secret globs are matched against the file name and the relative path; the secret globs are the spec list (`.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`, `.ssh`, `.aws`, `.gnupg`, `.npmrc`, `.pypirc`, `credentials`) and apply to directories too, so their contents are not walked. Classification reads at most `max_file_bytes + 8192` bytes: size > limit → `TooLarge`; NUL in the first 8192 → `Binary`; read error → `Unreadable`; secrets/ignored before reading. Deduplicate by canonical path. Sort files by relative path (case-sensitive, stable). `relative` is relative to the selected root; for a single file it is the file name.
+For every selected path: reject missing paths with `WitError::Context("path does not exist: <path>")`. Files are classified directly; directories use `ignore::WalkBuilder` with `hidden(false)`, `follow_links(cfg.follow_symlinks)`, `require_git(false)`, and `.git_ignore`/`.git_exclude` tied to `cfg.use_gitignore`. `.git_global` is always disabled so a machine's personal global ignore cannot change what the app sees (deterministic across machines). Standard ignore filters (and the configured extra-ignore/secret directory globs) prune directories and gitignored files entirely, so their contents are not walked or listed; `Ignored` is reported for files that match `extra_ignore` but are still yielded (e.g. `*.log`), and `Secret` for secret-named files. When `skip_secret_files` is true (default), an explicitly selected secret directory yields no files and an explicitly selected secret file (or a file under a secret ancestor such as `.ssh`) is listed as `Secret`; when false, secret matching is disabled. With `follow_symlinks=true`, symlinked directories are subject to the same extra-ignore/secret pruning, and a symlink to a secret target is classified `Secret` by the resolved target name/components. Deduplicate after sorting: regular and followed entries key on the canonical target, non-followed symlink entries key on their own absolute path (so a link and its target both survive); sort deterministically by `(relative, absolute)` and keep the first per key.
 
 - [ ] **Step 4: Run the tests to verify they pass**
 
@@ -845,7 +847,7 @@ git commit -m "feat(context): walk selections with ignore rules and file classif
   - `effective_byte_budget(cfg: &ContextConfig, context_window: Option<u32>, max_output_tokens: u32) -> usize`.
   - `estimate_tokens(bytes: usize) -> usize` (`bytes.div_ceil(3)`).
   - `ContextBundle { text: String, files: Vec<ContextFile>, tree: String, total_bytes: usize, estimated_tokens: usize, truncated: bool }`.
-  - `ContextFile { path: String, bytes: usize, included_bytes: usize, status: ContextFileStatus }`; `ContextFileStatus { Included, Truncated, Skipped(SkipReason) }`; `SkipReason { Binary, TooLarge, Secret, Ignored, Symlink, Unreadable, Budget }`. Both enums derive `Serialize` with `#[serde(rename_all = "snake_case")]`, so JSON uses `"included"` and `{"skipped":"binary"}`.
+  - `ContextFile { path: String, bytes: usize, included_bytes: usize, status: ContextFileStatus }`; `ContextFileStatus { Included, Truncated, Skipped(SkipReason) }`; `SkipReason { Binary, TooLarge, Secret, Ignored, Symlink, Unreadable, Budget, TooManyFiles }`. Both enums derive `Serialize` with `#[serde(rename_all = "snake_case")]`, so JSON uses `"included"`, `{"skipped":"binary"}` and `"too_many_files"`.
   - `assemble(walk: &WalkResult, cfg: &ContextConfig, context_window: Option<u32>, max_output_tokens: u32) -> Result<ContextBundle>`.
 
 - [ ] **Step 1: Write failing budget tests**
@@ -908,7 +910,7 @@ Expected: FAIL.
 
 `effective_byte_budget`: `context_window.map(|w| w.saturating_sub(max_output_tokens).saturating_sub(1024) as usize * 3).map_or(cfg.max_total_bytes, |b| b.min(cfg.max_total_bytes))`. A zero budget still renders the tree; no file contents.
 
-Render order: `## Selected` (each root with type), `## Tree` (nested, sorted, skipped annotations ` (skipped: <reason>)`), `## Files` (one `### <relative> (<bytes> bytes)` plus a fenced block). Fence language from the extension (`rs`, `ts`, `tsx`, `js`, `jsx`, `json`, `toml`, `md`, `py`, `go`, `c`, `h`, `cpp`, `hpp`, `css`, `html`, `yaml`, `yml`, `sh`, `ps1`, `sql`, else empty). Files are added in path order while the rendered byte count plus the file stays within the budget; a file that does not fit is truncated at the last newline, marked `Truncated`, and a `... [truncated]` marker is added; if even the marker does not fit, the file is skipped with `Budget`. The tree is capped at 4,000 bytes with a `... [tree truncated]` marker. Count the manifest and tree in the budget. `total_bytes` is the byte length of `text`; `estimated_tokens` uses `estimate_tokens`. Return `NoUsableContext` when every selected path is a file and every one has a skip status (a selected directory always makes the bundle usable).
+Render order: `## Selected` (a basename/root-relative name for each root with type — never an absolute path; duplicate basenames are disambiguated with the parent directory name), `## Tree` (nested, sorted, skipped annotations ` (skipped: <reason>)`), `## Files` (one `### <relative> (<bytes> bytes)` plus a fenced block). Fences use an adaptive backtick run: `max(3, longest backtick run in the body + 1)`, capped at 12, with the same run for opening and closing; the language is still derived from the extension (`rs`, `ts`, `tsx`, `js`, `jsx`, `json`, `toml`, `md`, `py`, `go`, `c`, `h`, `cpp`, `hpp`, `css`, `html`, `yaml`, `yml`, `sh`, `ps1`, `sql`, else empty). Files are added in path order while the rendered byte count plus the file stays within the budget; a file that does not fit is truncated at the last newline, marked `Truncated`, and a `... [truncated]` marker is added; if even the marker does not fit, the file is skipped with `Budget`. `cfg.max_files` caps inlinable `Text` files: extras are `Skipped(TooManyFiles)`, the tree still lists them, and `truncated` is true. `truncated` means content was cut or capped by `max_files`; a `Budget`-skipped file with no kept body is not counted as truncated. The tree is capped at 4,000 bytes with a `... [tree truncated]` marker. Count the manifest and tree in the budget. `total_bytes` is the byte length of `text`; `estimated_tokens` uses `estimate_tokens`. Return `NoUsableContext` when every selected path is a file and every one has a skip status, except that a `TooManyFiles` cap alone leaves the bundle usable (a selected directory always makes the bundle usable).
 
 - [ ] **Step 5: Run the tests to verify they pass**
 
@@ -1023,7 +1025,7 @@ Expected: FAIL.
 
 `main` is `#[tokio::main]`; it loads `AppPaths` (flag > `WIT_CONFIG_DIR` > discover), dispatches, prints `error: {err}` to stderr, exits with the mapped code: `Config`/`NoProvider` → 3, `Secret`/`Provider` → 4, `NoUsableContext` → 5, everything else → 1. `--config <FILE>` uses `AppPaths::from_config_file`. `commands/common.rs` holds `load_config(&Cli) -> Result<(AppPaths, LoadedConfig)>` and provider/key resolution shared by later commands.
 
-`config path` prints the user config path. `config show` prints the resolved config as TOML (serialize the `Config`). `config get` walks dotted keys and prints the scalar (`true`, numbers, strings without quotes) or a TOML fragment for tables. `config set` edits the user file with `toml_edit`, supports the same dotted paths, parses the value as a TOML scalar when possible and otherwise as a quoted string, then reloads and validates before writing. After a successful write it calls `wit_core::menu::write_menu_cache` (Task 15) — until Task 15 exists, skip that call and add it there. `config validate` exits 3 on error. `config edit` runs `$VISUAL`/`$EDITOR`/`notepad.exe` and returns an error if none exists.
+`config path` prints the user config path. `config show` prints the resolved config as TOML (serialize the `Config`) without validating it, so a broken config can be inspected; `config get` walks dotted keys and prints the scalar (`true`, numbers, strings without quotes) or a TOML fragment for tables. `config set` edits the user file with `toml_edit`, parses the value as an int/float/bool/string scalar and quotes anything else, completes only the affected section with defaults, validates the in-memory config before writing, and writes atomically; it reloads and validates after write when a project overlay is in effect, rolling back on failure. `config validate` exits 3 on error. `config edit` runs `$VISUAL`/`$EDITOR`/`notepad.exe` and returns an error if none exists.
 
 - [ ] **Step 4: Run the tests to verify they pass**
 
@@ -1261,7 +1263,7 @@ Expected: FAIL.
 
 - [ ] **Step 3: Implement the server**
 
-`AppContext { paths: AppPaths, config: Config }` built from the CLI. Use `#[tool_router(server_handler)]` on `#[derive(Clone)] struct WitMcp { app: Arc<AppContext> }`; `ServiceExt::serve(stdio())`, then `waiting()`. Tool outputs are JSON strings (stable English keys). `wit_ask` builds context, resolves the provider/key, streams and concatenates the answer; `wit_list_providers` returns `{id, kind, label, model, has_key, local}`; `wit_list_models` accepts `{provider, refresh?}`; `wit_context_preview` returns `{files, tree, total_bytes, estimated_tokens, truncated}` and never file contents. Tool-level failures return `Ok(CallToolResult::error(...))` with the message; malformed params are protocol errors.
+`AppContext { paths: AppPaths, config: Config }` built from the CLI. Use `#[tool_router(server_handler)]` on `#[derive(Clone)] struct WitMcp { app: Arc<AppContext> }`; `ServiceExt::serve(stdio())`, then `waiting()`. Tool outputs are JSON strings (stable English keys). `wit_ask` builds context, resolves the provider/key, streams and concatenates the answer; `wit_list_providers` returns `{id, kind, label, default_model, has_key, local}`; `wit_list_models` accepts `{provider, refresh?}`; `wit_context_preview` returns `{files, tree, total_bytes, estimated_tokens, truncated}` and never file contents. Tool-level failures return `Ok(CallToolResult::error(...))` with the message; malformed params are reported by rmcp as a tool-level `isError` result (accepted ruling, 2026-11-30), not a protocol error.
 
 - [ ] **Step 4: Wire the CLI**
 

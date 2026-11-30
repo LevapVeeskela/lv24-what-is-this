@@ -1,0 +1,159 @@
+#![forbid(unsafe_code)]
+
+//! Command-line surface for `what-is-this`.
+//!
+//! The binary takes a global `--config <FILE>` override plus one subcommand:
+//! `setup`, `config`, `providers`, `doctor`, `ask` or `mcp`.
+
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand};
+
+/// Global CLI options.
+#[derive(Debug, Parser)]
+#[command(
+    name = "what-is-this",
+    version,
+    about = "Explain files and selections with an LLM provider"
+)]
+pub struct Cli {
+    /// Use this config file instead of discovery (`WIT_CONFIG_DIR` or platform dirs).
+    #[arg(long, global = true, value_name = "FILE")]
+    pub config: Option<PathBuf>,
+
+    /// Command to run.
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// Top-level subcommands.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Run the provider setup wizard (interactive, or non-interactive with
+    /// `--preset` + `--provider`).
+    Setup(SetupArgs),
+    /// Inspect and modify the user configuration.
+    Config {
+        /// Config action to run.
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
+    /// Inspect providers and cached model lists.
+    Providers {
+        /// Provider action to run.
+        #[command(subcommand)]
+        action: ProvidersAction,
+    },
+    /// Check the configuration, keys and (optionally) the network.
+    Doctor {
+        /// Also check that each provider's model endpoint is reachable.
+        #[arg(long)]
+        network: bool,
+    },
+    /// Serve the MCP server over stdio (`wit_ask`, `wit_list_providers`,
+    /// `wit_list_models`, `wit_context_preview`).
+    Mcp,
+    /// Ask a question about the selected files or directories.
+    Ask {
+        /// Question to answer.
+        #[arg(short, long, value_name = "QUESTION")]
+        question: String,
+        /// Provider id (defaults to the configured default provider).
+        #[arg(long, value_name = "ID")]
+        provider: Option<String>,
+        /// Model id (defaults to the provider's model).
+        #[arg(long, value_name = "MODEL")]
+        model: Option<String>,
+        /// Print exactly one JSON object instead of streaming text.
+        #[arg(long)]
+        json: bool,
+        /// Files or directories to ask about.
+        #[arg(value_name = "PATH", num_args(1..), required = true)]
+        paths: Vec<PathBuf>,
+    },
+}
+
+/// `setup` subcommand options.
+///
+/// Without any flag `setup` runs interactively (preset picker, base-URL
+/// prompt, key prompt, model picker). Passing any flag switches to
+/// non-interactive mode, which requires `--preset` and `--provider`.
+/// `--skip-verify` skips the model-list network check and requires
+/// `--model` (a clap usage error, exit 2, otherwise).
+#[derive(Debug, Args)]
+pub struct SetupArgs {
+    /// Built-in preset to configure from (e.g. `openai`, `ollama`, `custom`).
+    #[arg(long, value_name = "ID")]
+    pub preset: Option<String>,
+    /// Provider id to write into the config.
+    #[arg(long, value_name = "ID")]
+    pub provider: Option<String>,
+    /// Model id (defaults to the fetched list choice; required with
+    /// `--skip-verify`).
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+    /// Override the preset's base URL (required for the `custom` preset).
+    #[arg(long, value_name = "URL")]
+    pub base_url: Option<String>,
+    /// Record `api_key = "env:VAR"` without touching the keychain.
+    #[arg(long, value_name = "VAR", conflicts_with = "api_key_stdin")]
+    pub key_env: Option<String>,
+    /// Read one line from stdin and store it in the keychain.
+    #[arg(long, conflicts_with = "key_env")]
+    pub api_key_stdin: bool,
+    /// Skip the model-list network check (requires `--model`).
+    #[arg(long, requires = "model")]
+    pub skip_verify: bool,
+    /// Skip writing the secret-free menu cache.
+    #[arg(long)]
+    pub no_menu: bool,
+}
+
+/// `config` subcommand actions.
+#[derive(Debug, Subcommand)]
+pub enum ConfigAction {
+    /// Print the user config file path.
+    Path,
+    /// Print the resolved (merged) config as TOML.
+    Show,
+    /// Print a single dotted key (`context.max_files`, `providers.openai.model`).
+    Get {
+        /// Dotted config key.
+        key: String,
+    },
+    /// Set a dotted key in the user config file.
+    Set {
+        /// Dotted config key.
+        key: String,
+        /// New value (parsed as a TOML scalar when possible, else a string).
+        #[arg(allow_hyphen_values = true, value_name = "VALUE")]
+        value: String,
+    },
+    /// Validate the resolved config.
+    Validate,
+    /// Open the user config file in `$VISUAL`/`$EDITOR` (`notepad.exe` on Windows).
+    Edit,
+}
+
+/// `providers` subcommand actions.
+#[derive(Debug, Subcommand)]
+pub enum ProvidersAction {
+    /// List configured providers and their key state (never prints secrets).
+    List,
+    /// Print cached model ids for a provider (`--refresh` refetches).
+    Models {
+        /// Provider id.
+        id: String,
+        /// Ignore the cache and refetch from the network.
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Check that a provider is reachable (`--chat` sends a test prompt).
+    Test {
+        /// Provider id.
+        id: String,
+        /// Send `Reply with exactly: OK` and print the answer.
+        #[arg(long)]
+        chat: bool,
+    },
+}

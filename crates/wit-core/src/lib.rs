@@ -1,0 +1,39 @@
+#![forbid(unsafe_code)]
+
+//! Core library for What Is This?.
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub mod chat;
+pub mod config;
+pub mod context;
+pub mod error;
+pub mod menu;
+pub mod paths;
+pub mod providers;
+pub mod secrets;
+
+pub use chat::{ChatSession, SYSTEM_PROMPT, build_messages};
+pub use config::{
+    ApiKeySource, Config, ContextConfig, LoadedConfig, MenuConfig, ProviderConfig, ProviderKind,
+    UiConfig, UpdateConfig,
+};
+pub use context::{
+    ContextBundle, ContextFile, ContextFileStatus, SkipReason, WalkResult, WalkStatus, WalkedFile,
+    assemble, effective_byte_budget, estimate_tokens, walk,
+};
+pub use error::{Result, WitError};
+pub use menu::{
+    MENU_CACHE_VERSION, MenuCache, MenuProvider, MenuTitleSet, MenuTitles, build_menu_cache,
+    default_titles, write_menu_cache,
+};
+pub use paths::AppPaths;
+pub use providers::{
+    AnthropicProvider, CachedModels, ChatEvent, ChatMessage, ChatRequest, ChatRole, GeminiProvider,
+    MAX_FUTURE_SKEW_SECS, MODELS_CACHE_VERSION, MODELS_TTL_SECS, ModelInfo, ModelsCacheFile,
+    OpenAiProvider, ProviderClient, ProviderPreset, SseDecoder, SseEvent, Usage,
+    list_models_cached, preset, presets,
+};
+pub use secrets::{
+    KEYRING_SERVICE, KeyringStore, MemoryStore, SecretStore, SecretString, resolve_api_key,
+};

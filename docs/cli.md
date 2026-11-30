@@ -1,0 +1,236 @@
+# CLI reference (`what-is-this`)
+
+Source of truth: `crates/wit-cli/src/cli.rs` and `crates/wit-cli/src/commands/`.
+Verified against `--help` output and the code at v0.1.0.
+
+Global option (every command): `--config <FILE>` — use this config file instead of
+discovery. Precedence: `--config <FILE>` > `WIT_CONFIG_DIR` (`<dir>/config.toml`,
+cache in `<dir>/cache`) > platform config/cache dirs
+(Windows `%APPDATA%\LV24\WhatIsThis`, cache `%LOCALAPPDATA%\LV24\WhatIsThis`).
+Stdout carries results only; diagnostics and warnings go to stderr.
+Commands that print secrets never do — only key *state* (`keyring`, `env:NAME`,
+`missing`, `none`, `keyring (unavailable)`).
+
+## Exit codes
+
+| Code | Meaning | Source |
+|---|---|---|
+| `0` | success | — |
+| `2` | usage error (bad flags, missing args) | clap |
+| `3` | config error, unknown provider, no usable config | `WitError::Config`, `WitError::NoProvider` |
+| `4` | secret/key or provider/network failure | `WitError::Secret`, `WitError::Provider` |
+| `5` | no usable context (no inlinable content remains — e.g. only directly selected secret/binary files; a directory stays usable via its tree) | `WitError::NoUsableContext` |
+| `1` | anything else (I/O, JSON, unexpected) | — |
+
+Verified: `ask` without `-q` exits `2`; `setup --preset bogus` exits `3`;
+`providers models` against a dead endpoint exits `4`; `ask` over an only-secrets
+selection exits `5`.
+
+## `setup` — provider setup wizard
+
+```
+what-is-this setup [--preset ID --provider ID --model MODEL --base-url URL
+  --key-env VAR | --api-key-stdin] [--skip-verify] [--no-menu]
+```
+
+- No flags: interactive TUI (preset list with `(local)` badges, provider-id prompt,
+  base-URL prompt, key prompt for non-local presets, model picker from the live list).
+  Leaving the key empty saves the provider without a key and asks for the model id
+  manually, so a hosted setup can be completed and the key added later.
+- Any flag switches to **non-interactive** mode, which requires `--preset` and
+  `--provider` (exit `3` otherwise) plus `--model` (exit `3` when missing).
+- `--base-url <URL>`: override the preset's base URL. Required for `custom`
+  (its preset URL is empty; exit `3` when the result is blank).
+- `--key-env <VAR>`: record `api_key = "env:VAR"` without touching the keychain.
+- `--api-key-stdin`: read one line from stdin into the OS keychain.
+  Conflicts with `--key-env` (clap usage error, exit `2`).
+- `--skip-verify`: skip the model-list network check. Requires `--model`
+  (clap usage error, exit `2` otherwise). Without it, the configured model is
+  checked against the live list; a model missing from the list keeps the value
+  with a stderr warning (registries may filter).
+- `--no-menu`: skip refreshing the secret-free menu cache.
+- Writes only the **user** layer (a project overlay is never promoted into it),
+  sets `default_provider` only when the user layer leaves it empty, validates
+  before saving, and rolls back when a project overlay makes the merged result
+  invalid. A keychain failure is a stderr warning with an env-key hint, never fatal.
+- Stdout is exactly two lines: `Saved provider "id" (model "m") to <path>` and
+  `` Next: run `what-is-this doctor` to verify the setup ``.
+
+Examples:
+
+```sh
+what-is-this setup
+what-is-this setup --preset ollama --provider ollama --model qwen3:8b --skip-verify
+export OPENAI_API_KEY=<your-key>
+what-is-this setup --preset openai --provider openai --model gpt-4o --key-env OPENAI_API_KEY --skip-verify
+echo <your-key> | what-is-this setup --preset openai --provider openai --model gpt-4o --api-key-stdin
+```
+
+## `config` — inspect and modify the user config
+
+```
+what-is-this config path
+what-is-this config show
+what-is-this config get <dotted-key>
+what-is-this config set <dotted-key> <VALUE>
+what-is-this config validate
+what-is-this config edit
+```
+
+- `path`: print the user config file path. Never loads or validates — works on
+  broken setups.
+- `show`: print the resolved (merged: user file + project overlay + defaults)
+  config as TOML. Does **not** validate (so a broken config can still be inspected);
+  TOML parse errors still fail.
+- `get <key>`: print one dotted key (`context.max_files`, `providers.openai.model`).
+  Scalars print unquoted (`500`, `qwen3:8b`); tables/arrays print as a TOML fragment.
+  No validation; unknown keys exit `3`.
+- `set <key> <VALUE>`: edit the user file preserving comments/formatting
+  (`toml_edit`), parsing the value as a TOML scalar (integer, float, bool, quoted
+  string) when it round-trips exactly, else a plain string. Validates before writing
+  (exit `3` on failure), writes atomically, re-verifies the merged config when a
+  project overlay is in effect (rolling back the user file on failure), and refreshes
+  the menu cache (a cache failure warns on stderr instead of failing).
+- `validate`: validate the merged config. Prints
+  `config is valid: <path>`; exits `3` with a reason when invalid.
+- `edit`: open the user file in `$VISUAL`/`$EDITOR` (`notepad.exe` on Windows).
+  Best-effort; prints nothing on success. Exits `3` when no editor is configured.
+
+Examples:
+
+```sh
+what-is-this config path
+what-is-this config show
+what-is-this config get providers.ollama.model
+what-is-this config set context.max_files 500
+what-is-this config set ui.locale ru
+what-is-this config validate
+```
+
+## `providers` — inspect providers and cached model lists
+
+```
+what-is-this providers list
+what-is-this providers models <ID> [--refresh]
+what-is-this providers test <ID> [--chat]
+```
+
+- `list`: fixed-width table `id  kind  label  model  key` (validates first, so a
+  broken config exits `3`). Key column shows state only, never values. A keychain
+  failure shows `keyring (unavailable)` and never fails the command.
+- `models <ID> [--refresh]`: print one cached model id per line. Cache first; a live
+  fetch on miss/expiry, `--refresh` forces it (fetches time out after 15 s). A forced
+  fetch failure exits `4`; without `--refresh`, a stale cached entry may be returned
+  instead.
+- `test <ID> [--chat]`: without `--chat`, fetch the model list and print
+  `ok: provider "id" reachable (N models)`. With `--chat`, send
+  `Reply with exactly: OK` (`max_output_tokens = 8`) and print the answer.
+  A cloud provider with no key exits `4`
+  (`` no API key for provider "id"; store one with `what-is-this setup` ``);
+  local (loopback base URL) providers proceed keyless.
+
+Examples:
+
+```sh
+what-is-this providers list
+what-is-this providers models ollama
+what-is-this providers models openai --refresh
+what-is-this providers test ollama
+what-is-this providers test openai --chat
+```
+
+## `doctor` — configuration, key and reachability checks
+
+```
+what-is-this doctor [--network]
+```
+
+Prints `ok:`/`warn:`/`fail:` lines, in order:
+
+1. Config file presence (parsing already proven by the load; missing file is `warn`,
+   defaults apply).
+2. At least one provider (`fail` + count when none).
+3. Default provider resolution (`fail` when several providers and no default).
+4. Per provider: key state — `ok` with source, `ok: local server, no key needed`
+   for loopback base URLs, `fail` for a missing cloud key, `warn` when the keychain
+   itself is unavailable.
+5. Keychain reachability probe (`warn` when unavailable, with an env-key hint).
+6. With `--network`: per-provider model-list fetch (`fail: … unreachable` each).
+   Providers already known keyless are skipped without a fetch (their `fail` from
+   step 4 stands); local providers still attempt the fetch.
+
+Exit `0` when usable. Check failures (no providers, no default, missing keys) exit
+`3`; only `--network` fetch failures exit `4`. Usage:
+
+```sh
+what-is-this doctor
+what-is-this doctor --network
+```
+
+## `ask` — one-shot question over selected paths
+
+```
+what-is-this ask -q <QUESTION> [--provider ID] [--model MODEL] [--json] [PATH]...
+```
+
+At least one `PATH` is required (clap usage error, exit `2` when missing).
+Provider resolution: `--provider` or `default_provider`, else the single configured
+provider; ambiguous/dangling exits `3`. A cloud provider with no key exits `4`;
+loopback providers proceed keyless. Context is built with `walk` + `assemble`
+(secret-looking and binary files skipped with reasons, budgets applied). Directly
+selected files that are all skipped exit `5` without touching the network; a selected
+directory is still usable when every file inside it is skipped — the answer is built
+from the tree and skip reasons, with no file contents sent.
+
+- Plain mode: streams answer deltas to stdout (flushed), then a final newline.
+  Errors after partial output go to stderr; the exit code still reflects the failure.
+- `--json`: prints exactly one JSON object, one line:
+
+```jsonc
+{
+  "version": 1,
+  "provider": "ollama",
+  "model": "qwen3:8b",
+  "answer": "…",
+  "usage": {"input_tokens": 120, "output_tokens": 45},  // nulls when unreported
+  "context": {
+    "files": [{"path": "a.txt", "bytes": 3, "included_bytes": 3, "status": "included"}],
+    "total_bytes": 1200,
+    "estimated_tokens": 400,
+    "truncated": false
+  }
+}
+```
+
+`context` is a summary only: per-file accounting with **relative** paths, byte/token
+totals and the truncation flag. The assembled prompt text is never serialized.
+
+Examples:
+
+```sh
+what-is-this ask -q "What does this project do?" .
+what-is-this ask -q "Where is retry logic?" src/ --provider openai
+what-is-this ask -q "Summarize" . --json > answer.json
+```
+
+## `mcp` — serve the MCP server over stdio
+
+```
+what-is-this mcp
+```
+
+Loads the layered config, validates it (fail fast, exit `3`), then serves the four
+tools over stdio until the client disconnects. Stdout carries only JSON-RPC;
+diagnostics go to stderr. No update check or other stdout output runs in this mode.
+The standalone `what-is-this-mcp [--config <FILE>]` binary serves the same tools
+(usage on `--help`, printed to stderr, exit `0`).
+
+## Environment variables
+
+Besides the global `--config <FILE>` flag (not an environment variable), the process
+reads:
+
+| Variable | Effect |
+|---|---|
+| `WIT_CONFIG_DIR` | Config root: `<dir>/config.toml`, cache in `<dir>/cache`. Empty/unset → platform discovery. |
+| `WIT_KEYRING_DISABLED` | Truthy (`1`/`true`/`yes`/`on`, any case) disables OS-keychain access: reads resolve to "no key" / `keyring (unavailable)`, and `setup --api-key-stdin` refuses to store a key. **Test/CI seam, not a user feature** — never set in production. |
