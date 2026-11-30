@@ -62,9 +62,10 @@ Gemini, OpenRouter, Groq, Mistral, DeepSeek, xAI, Together, Fireworks, Ollama,
 LM Studio, vLLM, llama.cpp server, Custom). Local presets use loopback base URLs and
 `api_key = "none"`. Adapters expose `list_models` (cached 24 h in `models-cache.json`)
 and streaming `stream_chat` (SSE parsers per adapter with a 4 MiB per-event buffer
-cap; the CLI wraps provider calls and model listing in a 15 s timeout, errors after
-partial output go to stderr with the mapped exit code; MCP currently relies on client
-cancellation — a shared MCP timeout is a follow-up).
+cap; the CLI wraps model listing and the one-shot `providers test --chat` call in a
+15 s timeout, while `ask` streams without a deadline because long generations are
+expected; errors after partial output go to stderr with the mapped exit code; MCP
+relies on client cancellation — a shared MCP timeout is a follow-up).
 
 ## Context assembly
 

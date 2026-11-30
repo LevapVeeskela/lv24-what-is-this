@@ -19,7 +19,7 @@ Commands that print secrets never do — only key *state* (`keyring`, `env:NAME`
 | `2` | usage error (bad flags, missing args) | clap |
 | `3` | config error, unknown provider, no usable config | `WitError::Config`, `WitError::NoProvider` |
 | `4` | secret/key or provider/network failure | `WitError::Secret`, `WitError::Provider` |
-| `5` | no usable context (every selected item was skipped) | `WitError::NoUsableContext` |
+| `5` | no usable context (no inlinable content remains — e.g. only directly selected secret/binary files; a directory stays usable via its tree) | `WitError::NoUsableContext` |
 | `1` | anything else (I/O, JSON, unexpected) | — |
 
 Verified: `ask` without `-q` exits `2`; `setup --preset bogus` exits `3`;
