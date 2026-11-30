@@ -1263,7 +1263,7 @@ Expected: FAIL.
 
 - [ ] **Step 3: Implement the server**
 
-`AppContext { paths: AppPaths, config: Config }` built from the CLI. Use `#[tool_router(server_handler)]` on `#[derive(Clone)] struct WitMcp { app: Arc<AppContext> }`; `ServiceExt::serve(stdio())`, then `waiting()`. Tool outputs are JSON strings (stable English keys). `wit_ask` builds context, resolves the provider/key, streams and concatenates the answer; `wit_list_providers` returns `{id, kind, label, model, has_key, local}`; `wit_list_models` accepts `{provider, refresh?}`; `wit_context_preview` returns `{files, tree, total_bytes, estimated_tokens, truncated}` and never file contents. Tool-level failures return `Ok(CallToolResult::error(...))` with the message; malformed params are protocol errors.
+`AppContext { paths: AppPaths, config: Config }` built from the CLI. Use `#[tool_router(server_handler)]` on `#[derive(Clone)] struct WitMcp { app: Arc<AppContext> }`; `ServiceExt::serve(stdio())`, then `waiting()`. Tool outputs are JSON strings (stable English keys). `wit_ask` builds context, resolves the provider/key, streams and concatenates the answer; `wit_list_providers` returns `{id, kind, label, default_model, has_key, local}`; `wit_list_models` accepts `{provider, refresh?}`; `wit_context_preview` returns `{files, tree, total_bytes, estimated_tokens, truncated}` and never file contents. Tool-level failures return `Ok(CallToolResult::error(...))` with the message; malformed params are reported by rmcp as a tool-level `isError` result (accepted ruling, 2026-11-30), not a protocol error.
 
 - [ ] **Step 4: Wire the CLI**
 

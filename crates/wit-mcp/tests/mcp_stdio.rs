@@ -12,12 +12,13 @@
 //!
 //! Assumptions (see the package-B report):
 //! - The binary accepts `--config <FILE>` and otherwise discovers paths.
-//! - Tool outputs are JSON strings; `wit_context_preview` returns an object
-//!   with `files`, `tree`, `total_bytes`, `estimated_tokens`, `truncated`
-//!   and never file contents.
-//! - Tool-level failures come back as `result` with `isError: true`
-//!   (never a JSON-RPC `error` member); malformed params may come back as
-//!   either a JSON-RPC `error` or a tool-level error.
+//! - Tool outputs are single `{"type": "text", "text": ...}` content blocks;
+//!   `wit_context_preview` returns an object with `files`, `tree`,
+//!   `total_bytes`, `estimated_tokens`, `truncated` and never file contents.
+//! - Tool-level failures come back as `result` with `isError: true`, never a
+//!   JSON-RPC `error` member. That includes malformed tool arguments: rmcp
+//!   3.12 converts argument deserialization failures into a tool result whose
+//!   text starts with `failed to deserialize parameters:`.
 //! - No `wiremock` in this crate's dev-dependencies (and `Cargo.toml` is
 //!   outside this package's zone), so the optional live `wit_ask` check is
 //!   covered by asserting a clean provider/config tool error instead.
@@ -42,19 +43,37 @@ const EXPECTED_TOOLS: [&str; 4] = [
     "wit_context_preview",
 ];
 
-/// Isolated fixture: a temp dir holding an empty `config.toml` and `a.txt`.
+/// Isolated fixture: a temp dir holding a `config.toml` and `a.txt`.
 struct Fixture {
     dir: tempfile::TempDir,
     config: PathBuf,
     target: PathBuf,
 }
 
+/// Provider [`Fixture::two_providers`] assertions below must match this TOML.
+const TWO_PROVIDERS_TOML: &str = "version = 1\n\
+     default_provider = \"ollama\"\n\
+     \n\
+     [providers.ollama]\n\
+     kind = \"openai_compat\"\n\
+     label = \"Ollama\"\n\
+     base_url = \"http://127.0.0.1:11434/v1\"\n\
+     model = \"qwen3:8b\"\n\
+     api_key = \"none\"\n\
+     \n\
+     [providers.openai]\n\
+     kind = \"openai_compat\"\n\
+     label = \"OpenAI\"\n\
+     base_url = \"https://api.openai.com/v1\"\n\
+     model = \"gpt-4o-mini\"\n\
+     api_key = \"env:WIT_TEST_UNSET_KEY\"\n";
+
 impl Fixture {
-    /// Empty config (`version = 1`, no providers) plus a marker `a.txt`.
-    fn empty_config() -> Self {
+    /// Temp dir with `config_toml` plus a marker `a.txt`.
+    fn with_config(config_toml: &str) -> Self {
         let dir = tempfile::tempdir().expect("create temp dir");
         let config = dir.path().join("config.toml");
-        std::fs::write(&config, "version = 1\n").expect("write temp config");
+        std::fs::write(&config, config_toml).expect("write temp config");
         let target = dir.path().join("a.txt");
         std::fs::write(&target, Self::MARKER).expect("write a.txt fixture");
         Self {
@@ -62,6 +81,32 @@ impl Fixture {
             config,
             target,
         }
+    }
+
+    /// Empty config (`version = 1`, no providers) plus a marker `a.txt`.
+    fn empty_config() -> Self {
+        Self::with_config("version = 1\n")
+    }
+
+    /// One local plus one cloud provider; `default_provider = "ollama"`.
+    /// `WIT_TEST_UNSET_KEY` must stay unset (see [`spawn`]).
+    fn two_providers() -> Self {
+        Self::with_config(TWO_PROVIDERS_TOML)
+    }
+
+    /// A single local provider whose base URL is a dead loopback endpoint.
+    fn dead_provider(port: u16) -> Self {
+        Self::with_config(&format!(
+            "version = 1\n\
+             default_provider = \"dead\"\n\
+             \n\
+             [providers.dead]\n\
+             kind = \"openai_compat\"\n\
+             label = \"Dead\"\n\
+             base_url = \"http://127.0.0.1:{port}/v1\"\n\
+             model = \"nope\"\n\
+             api_key = \"none\"\n"
+        ))
     }
 
     /// Unique sentinel that must never appear in a context preview.
@@ -88,6 +133,8 @@ async fn spawn(config: &Path, cwd: &Path) -> Session {
         .arg(config)
         .current_dir(cwd)
         .env_remove("WIT_CONFIG_DIR")
+        // `two_providers` relies on this staying unset for `has_key == false`.
+        .env_remove("WIT_TEST_UNSET_KEY")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -239,26 +286,54 @@ async fn list_tool_names(session: &mut Session) -> Vec<String> {
     names
 }
 
-/// Concatenated `text` of all content blocks in a tool result.
+/// `text` of the single content block in a tool result.
+///
+/// Tool results must be exactly one `{"type": "text", ...}` block; anything
+/// else (zero blocks, several blocks, non-text media) is a contract breach.
 fn tool_text(response: &Value) -> String {
     let content = response
         .pointer("/result/content")
         .and_then(Value::as_array)
         .unwrap_or_else(|| panic!("tool result must carry content array, got: {response}"));
-    assert!(
-        !content.is_empty(),
-        "tool result content must not be empty: {response}"
+    assert_eq!(
+        content.len(),
+        1,
+        "tool result content must be exactly one block, got: {response}"
     );
-    content
-        .iter()
-        .map(|block| {
-            block
-                .get("text")
-                .and_then(Value::as_str)
-                .expect("content block must carry text")
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    let block = &content[0];
+    assert_eq!(
+        block.get("type"),
+        Some(&json!("text")),
+        "tool result block must be of type text, got: {response}"
+    );
+    block
+        .get("text")
+        .and_then(Value::as_str)
+        .expect("tool result text block must carry text")
+        .to_string()
+}
+
+/// Assert a JSON value is an object with exactly the expected keys.
+fn assert_exact_keys(value: &Value, expected: &[&str], what: &str) {
+    let object = value
+        .as_object()
+        .unwrap_or_else(|| panic!("{what} must be an object, got: {value}"));
+    let mut actual: Vec<&str> = object.keys().map(String::as_str).collect();
+    actual.sort_unstable();
+    let mut expected_sorted = expected.to_vec();
+    expected_sorted.sort_unstable();
+    assert_eq!(
+        actual, expected_sorted,
+        "{what} must carry exactly {expected_sorted:?}"
+    );
+}
+
+/// A loopback port that is (almost certainly) closed: bind, read, drop.
+fn dead_loopback_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().expect("loopback addr").port();
+    drop(listener);
+    port
 }
 
 /// True when the response is a tool-level error (`result.isError: true`).
@@ -313,6 +388,20 @@ async fn mcp_lists_tools_and_previews_context() {
             "preview summary must carry {key}, got: {summary}"
         );
     }
+    // The tree is a rendered string of names only: it names the file without
+    // ever carrying its contents.
+    let tree = summary
+        .get("tree")
+        .and_then(Value::as_str)
+        .expect("preview summary tree must be a string");
+    assert!(
+        tree.contains("a.txt"),
+        "preview tree must name the file, got: {tree}"
+    );
+    assert!(
+        !tree.contains(Fixture::MARKER),
+        "preview tree must never include file contents, got: {tree}"
+    );
 
     session.close().await;
 }
@@ -383,16 +472,131 @@ async fn mcp_providers_and_models_error_paths() {
 }
 
 #[tokio::test]
+async fn mcp_lists_populated_providers() {
+    let fixture = Fixture::two_providers();
+    let mut session = spawn(&fixture.config, fixture.cwd()).await;
+    handshake(&mut session).await;
+
+    let response = call(&mut session, "wit_list_providers", json!({})).await;
+    assert!(
+        response.get("error").is_none(),
+        "wit_list_providers must succeed, got: {response}"
+    );
+    assert!(
+        !is_tool_error(&response),
+        "wit_list_providers must not be a tool error, got: {response}"
+    );
+    let text = tool_text(&response);
+    let providers: Vec<Value> =
+        serde_json::from_str(&text).expect("providers text must be a JSON array");
+    let ids: Vec<&str> = providers
+        .iter()
+        .map(|entry| {
+            entry
+                .get("id")
+                .and_then(Value::as_str)
+                .expect("provider entry must carry a string id")
+        })
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["ollama", "openai"],
+        "providers must be sorted by id"
+    );
+    for entry in &providers {
+        assert_exact_keys(
+            entry,
+            &["id", "kind", "label", "default_model", "has_key", "local"],
+            "provider entry",
+        );
+        assert!(
+            entry.get("model").is_none(),
+            "provider entry must not carry a `model` key, got: {entry}"
+        );
+    }
+    let ollama = &providers[0];
+    assert_eq!(ollama.get("kind"), Some(&json!("openai_compat")));
+    assert_eq!(ollama.get("label"), Some(&json!("Ollama")));
+    assert_eq!(ollama.get("default_model"), Some(&json!("qwen3:8b")));
+    assert_eq!(ollama.get("has_key"), Some(&json!(false)));
+    assert_eq!(ollama.get("local"), Some(&json!(true)));
+    let openai = &providers[1];
+    assert_eq!(openai.get("kind"), Some(&json!("openai_compat")));
+    assert_eq!(openai.get("label"), Some(&json!("OpenAI")));
+    assert_eq!(openai.get("default_model"), Some(&json!("gpt-4o-mini")));
+    // `WIT_TEST_UNSET_KEY` is removed from the server environment (see
+    // `spawn`), so the cloud key is absent without touching a real secret.
+    assert_eq!(openai.get("has_key"), Some(&json!(false)));
+    assert_eq!(openai.get("local"), Some(&json!(false)));
+
+    session.close().await;
+}
+
+#[tokio::test]
+async fn mcp_list_models_refresh_dead_endpoint_reports_tool_error() {
+    let port = dead_loopback_port();
+    let fixture = Fixture::dead_provider(port);
+    let mut session = spawn(&fixture.config, fixture.cwd()).await;
+    handshake(&mut session).await;
+
+    // `refresh: true` forces a live fetch (no cache in a fresh temp dir), so
+    // the dead loopback endpoint must surface as a tool-level error.
+    let response = call(
+        &mut session,
+        "wit_list_models",
+        json!({"provider": "dead", "refresh": true}),
+    )
+    .await;
+    assert!(
+        response.get("error").is_none(),
+        "unreachable endpoint must be a tool-level error, not a protocol crash: {response}"
+    );
+    assert!(
+        is_tool_error(&response),
+        "unreachable endpoint must set isError: {response}"
+    );
+    let text = tool_text(&response);
+    assert!(
+        !text.is_empty(),
+        "model-list error must explain the failure"
+    );
+
+    // The server survived the failed fetch: listing still works.
+    let names = list_tool_names(&mut session).await;
+    let mut expected: Vec<String> = EXPECTED_TOOLS.iter().map(ToString::to_string).collect();
+    expected.sort();
+    assert_eq!(names, expected, "server must stay alive after a tool error");
+
+    session.close().await;
+}
+
+#[tokio::test]
 async fn mcp_rejects_invalid_params_and_stays_alive() {
     let fixture = Fixture::empty_config();
     let mut session = spawn(&fixture.config, fixture.cwd()).await;
     handshake(&mut session).await;
 
-    for (tool, arguments) in [("wit_ask", json!({})), ("wit_context_preview", json!({}))] {
+    // rmcp reports malformed tool arguments as a tool-level result
+    // (`isError: true`), never a JSON-RPC protocol error.
+    for (tool, arguments) in [
+        ("wit_ask", json!({})),
+        ("wit_ask", json!({"question": "What is this?"})),
+        ("wit_context_preview", json!({})),
+    ] {
         let response = call(&mut session, tool, arguments).await;
         assert!(
-            response.get("error").is_some() || is_tool_error(&response),
-            "{tool} with missing params must be an error, got: {response}"
+            response.get("error").is_none(),
+            "{tool} with missing params must be a tool-level error, not a protocol error: {response}"
+        );
+        assert!(
+            is_tool_error(&response),
+            "{tool} with missing params must set isError: {response}"
+        );
+        let text = tool_text(&response);
+        assert!(
+            text.to_lowercase()
+                .contains("failed to deserialize parameters"),
+            "{tool} error must name the deserialization failure, got: {text}"
         );
     }
 

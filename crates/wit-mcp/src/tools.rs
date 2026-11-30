@@ -2,8 +2,11 @@
 //!
 //! Each tool returns one JSON string (stable English keys) as the single
 //! text content of its [`CallToolResult`](rmcp::model::CallToolResult);
-//! tool-level failures surface as `Err(String)` (an `isError` result), while
-//! malformed params never reach the handlers (rmcp reports a protocol error).
+//! tool-level failures surface as `Err(String)` (an `isError` result).
+//! Malformed/missing params are rejected before the handler runs and surface
+//! the same way: a tool-level error result (`isError: true`) with a
+//! `failed to deserialize parameters: …` message. Unknown tools and other
+//! protocol violations remain JSON-RPC protocol errors.
 //!
 //! [`wit_ask`](ask_tool) and [`context_preview_tool`] return **summaries**
 //! only: per-file accounting (`ContextFile`), byte/token totals and the
@@ -112,7 +115,11 @@ pub async fn ask_tool(app: &AppContext, params: AskParams) -> Result<String, Str
     let key = match resolve_key(&pcfg, &provider_id) {
         Ok(key) => key,
         Err(_) if is_local_provider(&pcfg) => None,
-        Err(err) => return Err(err.to_string()),
+        Err(err) => {
+            return Err(format!(
+                "{err}; store the key with `what-is-this setup` or use an `env:NAME` key source"
+            ));
+        }
     };
     if key.is_none() && !is_local_provider(&pcfg) {
         return Err(format!(

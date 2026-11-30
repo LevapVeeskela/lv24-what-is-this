@@ -13,8 +13,10 @@ Two entry points serve the same four tools:
 Both load the layered config (`--config` > `WIT_CONFIG_DIR` > platform dirs >
 project overlay) and validate it before serving (fail fast, exit `3` on invalid
 config). Transport is stdio: **stdout carries only JSON-RPC**; all diagnostics and
-logs go to stderr. Malformed params never reach the handlers — rmcp reports a
-protocol error. Tool-level failures (unknown provider, missing key, network error,
+logs go to stderr. Malformed or missing tool parameters are rejected before the
+handler runs and come back as a tool-level error result (`isError: true`, message
+`failed to deserialize parameters: …`); unknown tools and protocol violations remain
+JSON-RPC errors. Tool-level failures (unknown provider, missing key, network error,
 no usable context) surface as `isError` results (`Err(String)`), never as crashes.
 
 Config validation happens once at startup; there is no config mutation and no key
