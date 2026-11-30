@@ -19,9 +19,19 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo deny check
+pnpm install --frozen-lockfile
+pnpm --filter what-is-this-desktop lint
+pnpm --filter what-is-this-desktop typecheck
+pnpm --filter what-is-this-desktop test
+pnpm --filter what-is-this-desktop build
 ```
 
-All four must pass. No `unsafe` code (`unsafe_code = "deny"`).
+All must pass. No `unsafe` code (`unsafe_code = "deny"` — the single exception
+is `wit-menu`, the Windows COM DLL, with a scoped `allow` and a comment).
+
+The desktop crate (`what-is-this-desktop`) is Windows-only: CI runs the full
+workspace on Windows and `--exclude what-is-this-desktop` on Ubuntu; the
+`pnpm` UI checks run on both.
 
 ## Commits
 

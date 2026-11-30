@@ -12,6 +12,7 @@
 //! [`KEYRING_DISABLED_ENV`] is a test/CI seam: when truthy, keyring-backed
 //! lookups never touch the OS keychain (see its docs).
 
+use std::collections::BTreeMap;
 use std::env;
 use std::future::Future;
 
@@ -212,6 +213,15 @@ fn key_state_inner(cfg: &ProviderConfig, provider_id: &str, keyring_disabled: bo
     }
 }
 
+/// Key presence per provider id for the secret-free menu cache.
+///
+/// Thin wrapper over [`wit_core::menu::key_presence`] that honors the
+/// [`KEYRING_DISABLED_ENV`] seam: when the seam is active, keyring-backed
+/// lookups never touch the OS keychain and count as absent.
+pub fn key_presence(cfg: &Config) -> BTreeMap<String, bool> {
+    wit_core::menu::key_presence(cfg, keyring_disabled())
+}
+
 /// Display label for a [`KeyState`]: source names only, never values.
 pub fn key_state_label(state: &KeyState) -> String {
     match state {
@@ -225,21 +235,10 @@ pub fn key_state_label(state: &KeyState) -> String {
 
 /// True for self-hosted providers: a loopback base-url host.
 ///
-/// Config validation only allows plain HTTP for loopback hosts, so any
-/// loopback base URL is a local server that needs no API key.
+/// Thin wrapper over [`wit_core::is_local_provider`], kept so existing call
+/// sites (`ask`, `setup`, `providers`, `doctor`) keep working.
 pub fn is_local_provider(cfg: &ProviderConfig) -> bool {
-    let url = cfg.base_url.trim().to_ascii_lowercase();
-    let Some((_, rest)) = url.split_once("://") else {
-        return false;
-    };
-    let authority = rest.split('/').next().unwrap_or("");
-    let authority = authority.split('@').next_back().unwrap_or("");
-    let host = if let Some(after_bracket) = authority.strip_prefix('[') {
-        after_bracket.split(']').next().unwrap_or("")
-    } else {
-        authority.split(':').next().unwrap_or("")
-    };
-    matches!(host, "localhost" | "127.0.0.1" | "::1")
+    wit_core::is_local_provider(cfg)
 }
 
 /// Run a network future with a 15 s timeout.
@@ -365,6 +364,50 @@ mod tests {
             matches!(err, WitError::Secret(_)),
             "missing cloud key is a secret error (exit 4), got: {err}"
         );
+    }
+
+    #[test]
+    fn key_presence_maps_key_state_to_bool() {
+        use wit_core::Config;
+
+        let mut cfg = Config::default();
+        // A cloud provider with `none` needs a key: absent.
+        cfg.providers.insert(
+            "none-cloud".to_string(),
+            ProviderConfig {
+                api_key: ApiKeySource::None,
+                ..provider_with("https://api.example.com/v1")
+            },
+        );
+        // A local keyless provider (loopback URL) is invokable: present.
+        cfg.providers.insert(
+            "none-local".to_string(),
+            ProviderConfig {
+                api_key: ApiKeySource::None,
+                ..provider_with("http://127.0.0.1:11434/v1")
+            },
+        );
+        cfg.providers.insert(
+            "missing".to_string(),
+            ProviderConfig {
+                api_key: ApiKeySource::Env("WIT_TEST_MISSING_KEY_XYZ".to_string()),
+                ..provider_with("https://api.example.com/v1")
+            },
+        );
+        cfg.providers.insert(
+            "env".to_string(),
+            ProviderConfig {
+                api_key: ApiKeySource::Env("PATH".to_string()),
+                ..provider_with("https://api.example.com/v1")
+            },
+        );
+        // PATH is always set and non-empty where tests run (see
+        // `key_state_reports_source_without_values` above).
+        let presence = key_presence(&cfg);
+        assert_eq!(presence.get("none-cloud"), Some(&false));
+        assert_eq!(presence.get("none-local"), Some(&true));
+        assert_eq!(presence.get("missing"), Some(&false));
+        assert_eq!(presence.get("env"), Some(&true));
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! Command-line surface for `what-is-this`.
 //!
 //! The binary takes a global `--config <FILE>` override plus one subcommand:
-//! `setup`, `config`, `providers`, `doctor`, `ask` or `mcp`.
+//! `setup`, `config`, `providers`, `doctor`, `ask`, `open`, `menu` or `mcp`.
 
 use std::path::PathBuf;
 
@@ -50,9 +50,37 @@ pub enum Command {
         #[arg(long)]
         network: bool,
     },
+    /// Open files or Settings in the desktop app via a request file.
+    Open {
+        /// Provider id for the chat (chat mode only).
+        #[arg(long, value_name = "ID", conflicts_with = "request_stdin")]
+        provider: Option<String>,
+        /// Open the Settings view instead of starting a chat.
+        #[arg(long, conflicts_with = "request_stdin")]
+        settings: bool,
+        /// Read a complete `LaunchRequest` JSON document from stdin
+        /// (authoritative; conflicts with paths and chat flags).
+        #[arg(long, conflicts_with_all = ["provider", "settings", "paths"])]
+        request_stdin: bool,
+        /// Files or directories to open in the desktop app.
+        #[arg(
+            value_name = "PATH",
+            num_args(0..),
+            required_unless_present_any = ["settings", "request_stdin"],
+            conflicts_with = "request_stdin"
+        )]
+        paths: Vec<PathBuf>,
+    },
     /// Serve the MCP server over stdio (`wit_ask`, `wit_list_providers`,
     /// `wit_list_models`, `wit_context_preview`).
     Mcp,
+    /// Install, inspect or remove the Windows shell-menu integration
+    /// (registry fallback verb plus the sparse-MSIX top-level menu).
+    Menu {
+        /// Menu action to run.
+        #[command(subcommand)]
+        action: MenuAction,
+    },
     /// Ask a question about the selected files or directories.
     Ask {
         /// Question to answer.
@@ -137,6 +165,37 @@ pub enum ConfigAction {
     Validate,
     /// Open the user config file in `$VISUAL`/`$EDITOR` (`notepad.exe` on Windows).
     Edit,
+}
+
+/// `menu` subcommand actions (Windows shell-menu integration).
+#[derive(Debug, Subcommand)]
+pub enum MenuAction {
+    /// Write the registry fallback verb and register the sparse-MSIX
+    /// top-level menu. `--dev` selects the loose `-Register` dev path
+    /// (Developer Mode required); without `--dev` only `--no-top-level`
+    /// (registry fallback) is available in this build.
+    Install {
+        /// Use the loose `-Register` dev path (requires Developer Mode).
+        #[arg(long)]
+        dev: bool,
+        /// External-location dir holding `WhatIsThis.exe`,
+        /// `what-is-this.exe` and `WhatIsThis.Menu.dll` (default: the
+        /// directory holding the running CLI).
+        #[arg(long, value_name = "DIR")]
+        external_dir: Option<PathBuf>,
+        /// Manifest to register (default: discovered next to the external
+        /// dir or under `packaging/windows/msix`).
+        #[arg(long, value_name = "FILE")]
+        manifest: Option<PathBuf>,
+        /// Registry fallback verb only; skip the sparse-MSIX package.
+        #[arg(long)]
+        no_top_level: bool,
+    },
+    /// Print the shell-menu status (`installed`, `top-level`, `fallback`,
+    /// `cache`, `gui`).
+    Status,
+    /// Remove the package, the registry verbs and the menu cache.
+    Uninstall,
 }
 
 /// `providers` subcommand actions.

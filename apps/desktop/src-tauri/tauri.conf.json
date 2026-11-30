@@ -1,0 +1,67 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "What is this",
+  "mainBinaryName": "WhatIsThis",
+  "version": "0.1.0",
+  "identifier": "by.lv24.whatisthis",
+  "build": {
+    "beforeDevCommand": "pnpm dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "pnpm build && pnpm bundle:resources",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "What is this?",
+        "width": 520,
+        "height": 680,
+        "minWidth": 480,
+        "minHeight": 560,
+        "resizable": true,
+        "center": true,
+        "visible": true,
+        "decorations": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' data:",
+      "devCsp": "default-src 'self'; connect-src ipc: http://ipc.localhost http://localhost:1420 ws://localhost:1420; img-src 'self' data:; style-src 'self' 'unsafe-inline'",
+      "freezePrototype": true
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ],
+    "resources": {
+      "resources/what-is-this.exe": "what-is-this.exe",
+      "resources/what-is-this-mcp.exe": "what-is-this-mcp.exe",
+      "resources/WhatIsThis.Menu.dll": "WhatIsThis.Menu.dll",
+      "../../../packaging/windows/msix/AppxManifest.xml": "msix/AppxManifest.xml",
+      "../../../packaging/windows/msix/Install-Dev.ps1": "msix/Install-Dev.ps1",
+      "../../../packaging/windows/msix/Uninstall.ps1": "msix/Uninstall.ps1",
+      "../../../packaging/windows/msix/Build-Msix.ps1": "msix/Build-Msix.ps1",
+      "../../../packaging/windows/msix/make-assets.ps1": "msix/make-assets.ps1",
+      "../../../packaging/windows/msix/dev-cert.md": "msix/dev-cert.md",
+      "../../../packaging/windows/msix/README.md": "msix/README.md",
+      "../../../packaging/windows/msix/Assets/Square44x44Logo.png": "msix/Assets/Square44x44Logo.png",
+      "../../../packaging/windows/msix/Assets/Square150x150Logo.png": "msix/Assets/Square150x150Logo.png",
+      "../../../packaging/windows/msix/Assets/StoreLogo.png": "msix/Assets/StoreLogo.png"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["English", "Russian", "SimpChinese"],
+        "displayLanguageSelector": true,
+        "installerHooks": "../../../packaging/windows/nsis/installer-hooks.nsh"
+      }
+    }
+  }
+}

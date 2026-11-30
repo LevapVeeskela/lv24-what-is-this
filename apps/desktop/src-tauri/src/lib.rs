@@ -1,0 +1,187 @@
+//! Desktop backend: shared state, launch-request handling and Tauri
+//! commands. The webview gets exactly one capability
+//! (`core:event:default`); every file, provider and keychain access runs
+//! here in Rust. No secrets cross into the webview.
+
+#![forbid(unsafe_code)]
+
+pub mod commands;
+pub mod request;
+pub mod state;
+
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager};
+
+/// Payload for `app://request`: a new selection replaces the session. The
+/// bundle is prepared lazily by the frontend (`prepare_session`), never
+/// synchronously in the single-instance callback, so the window never
+/// stalls on a walk/assemble.
+#[derive(Debug, Clone, Serialize)]
+struct RequestPayload {
+    paths: Vec<std::path::PathBuf>,
+    provider: Option<String>,
+    model: Option<String>,
+    summary: Option<state::SessionInfo>,
+}
+
+/// Payload for `app://second-instance`: raw args for diagnostics only.
+#[derive(Debug, Clone, Serialize)]
+struct SecondInstancePayload {
+    args: Vec<String>,
+    cwd: String,
+}
+
+/// Payload for `app://error`: app-level failures (e.g. an invalid request
+/// file). Distinct from `chat://error`, which always carries the turn's
+/// `requestId`.
+#[derive(Debug, Clone, Serialize)]
+struct AppErrorPayload {
+    message: String,
+}
+
+/// Apply a launch request: route to settings/setup or store the selection
+/// (replacing the session and cancelling any stream) and notify the
+/// frontend. Never walks files here: the frontend prepares the bundle
+/// asynchronously after receiving `app://request`.
+fn apply_request(app: &AppHandle, req: wit_contract::request::LaunchRequest) {
+    let Some(app_state) = app.try_state::<state::AppState>() else {
+        return;
+    };
+    let provider_count = app_state_provider_count(&app_state);
+    match request::decide_request(&req, provider_count) {
+        request::RequestDecision::OpenSettings => {
+            let _ = state::set_pending_view(&app_state, state::PendingView::Settings);
+            let _ = app.emit("app://open-settings", ());
+        }
+        request::RequestDecision::OpenSetup => {
+            let _ = state::set_pending_view(&app_state, state::PendingView::Setup);
+            let _ = app.emit("app://open-setup", ());
+        }
+        request::RequestDecision::OpenChat { paths, provider } => {
+            // New request replaces the session and cancels the stream. The
+            // requested provider is stored synchronously (no file IO) so a
+            // cold start exposes it via `get_state`; the bundle itself is
+            // prepared by the frontend via `prepare_session` so this
+            // callback stays fast and the window never stalls.
+            if let Err(err) =
+                state::apply_launch_selection(&app_state, paths.clone(), provider.clone())
+            {
+                eprintln!("launch selection failed for request: {err}");
+            }
+            let _ = app.emit(
+                "app://request",
+                RequestPayload {
+                    paths,
+                    provider,
+                    model: None,
+                    summary: None,
+                },
+            );
+        }
+    }
+}
+
+fn app_state_provider_count(app_state: &state::AppState) -> usize {
+    state::chat_snapshot(app_state)
+        .map(|(config, _, _)| config.providers.len())
+        .unwrap_or(0)
+}
+
+/// Read, delete and apply a request file. Failures are swallowed: a bad
+/// file must never prevent startup or crash the running instance. An
+/// invalid file surfaces as a visible app-level error, never as
+/// `chat://error` with an empty id.
+fn handle_request_file(app: &AppHandle, path: &std::path::Path) {
+    match request::read_and_delete(path) {
+        Ok(req) => apply_request(app, req),
+        Err(err) => {
+            eprintln!("ignoring invalid request file {}: {err}", path.display());
+            let _ = app.emit(
+                "app://error",
+                AppErrorPayload {
+                    message: state::sanitize_error(&err),
+                },
+            );
+        }
+    }
+}
+
+fn focus_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+fn apply_startup_title(app: &AppHandle) {
+    let Some(app_state) = app.try_state::<state::AppState>() else {
+        return;
+    };
+    // Cheap lock-only lookup: no keychain, no shell probe, no snapshot.
+    let locale = state::current_locale(&app_state);
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.set_title(&state::window_title_for(&locale));
+    }
+}
+
+/// Entry point for the desktop binary.
+pub fn run() {
+    // Startup request first: `--request-file <path>` is applied after the
+    // window exists (stored as pending state + session paths; the frontend
+    // picks it up through `get_state`, and later instances via events).
+    let startup_args: Vec<String> = std::env::args().collect();
+    let startup_request = request::parse_request_file_arg(&startup_args);
+
+    // Infallible: discovery/load failures degrade (defaults + `load_error`)
+    // instead of falling back to a `.`-rooted config.
+    let app_state = state::AppState::load();
+    let mut builder = tauri::Builder::default();
+
+    #[cfg(desktop)]
+    {
+        // Single-instance MUST be registered first: it wins the race so a
+        // second launch forwards its args and exits.
+        builder = builder.plugin(tauri_plugin_single_instance::init(
+            |app: &AppHandle, args: Vec<String>, cwd: String| {
+                focus_main_window(app);
+                if let Some(path) = request::parse_request_file_arg(&args) {
+                    handle_request_file(app, &path);
+                } else {
+                    let _ = app.emit("app://second-instance", SecondInstancePayload { args, cwd });
+                }
+            },
+        ));
+    }
+
+    builder
+        .manage(app_state)
+        .setup(move |app| {
+            apply_startup_title(app.handle());
+            if let Some(path) = startup_request {
+                handle_request_file(app.handle(), &path);
+            }
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::state::get_state,
+            commands::state::save_settings,
+            commands::providers::save_provider,
+            commands::providers::remove_provider,
+            commands::providers::set_default_provider,
+            commands::providers::test_provider,
+            commands::providers::list_models,
+            commands::settings::install_menu,
+            commands::settings::uninstall_menu,
+            commands::setup::list_presets,
+            commands::setup::setup_complete,
+            commands::chat::chat_start,
+            commands::chat::chat_cancel,
+            commands::chat::new_chat,
+            commands::chat::prepare_session,
+            commands::chat::set_session_provider,
+            commands::providers::preview_models,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

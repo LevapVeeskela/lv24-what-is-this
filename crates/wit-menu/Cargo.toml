@@ -1,0 +1,36 @@
+[package]
+name = "wit-menu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Windows 11 top-level Explorer context-menu DLL (IExplorerCommand)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+wit-contract.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_System_Com",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+# Direct dependency: the `#[implement]` macro expands to code that refers to
+# `::windows_core`, which must resolve through the extern prelude.
+windows-core = "0.62"
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

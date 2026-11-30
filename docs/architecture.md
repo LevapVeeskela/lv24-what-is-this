@@ -51,9 +51,11 @@ becomes a third copy. `#![forbid(unsafe_code)]` holds workspace-wide.
   serializes exactly as `"none"` / `"keyring"` / `"env:NAME"`. Values are resolved at
   use time and never logged, cached or printed — only presence (`has_key`) is exposed.
 - `menu` — builds the secret-free shell-menu cache from the merged config: schema
-  version, UI locale, localized titles (en `What is this?`, ru `Что это?`,
-  zh-CN `这是什么？`, plus Settings/Setup entries), one `{id, label, model}` entry
-  per provider sorted by id. No base URLs, key sources, secrets or paths ever enter it.
+  version, resolved UI locale, `enabled`/`show_settings_item`, localized titles
+  (en `What is this?`, ru `Что это?`, zh-CN `这是什么？`, plus Settings/Setup entries),
+  and one `{id, label, model, has_key}` entry per provider sorted by id
+  (`has_key` means usable: a key is present or the provider is a keyless local server).
+  No base URLs, key sources, secrets or paths ever enter it.
 
 ## Provider adapters
 

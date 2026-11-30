@@ -119,7 +119,7 @@ impl Default for ContextConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct UiConfig {
-    /// "en"
+    /// "system" (`system | en | ru | zh-CN`)
     pub locale: String,
     /// "system"
     pub theme: String,
@@ -128,7 +128,7 @@ pub struct UiConfig {
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
-            locale: "en".to_string(),
+            locale: "system".to_string(),
             theme: "system".to_string(),
         }
     }
@@ -265,7 +265,7 @@ mod tests {
         assert!(cfg.context.use_gitignore);
         assert!(!cfg.context.follow_symlinks);
         assert!(cfg.context.skip_secret_files);
-        assert_eq!(cfg.ui.locale, "en");
+        assert_eq!(cfg.ui.locale, "system");
         assert_eq!(cfg.update.channel, "stable");
         cfg.validate().unwrap();
     }

@@ -1,0 +1,11 @@
+{
+  "name": "what-is-this-workspace",
+  "private": true,
+  "packageManager": "pnpm@9.15.0",
+  "scripts": {
+    "dev": "pnpm --filter what-is-this-desktop tauri dev",
+    "build": "pnpm --filter what-is-this-desktop tauri build",
+    "test": "pnpm --filter what-is-this-desktop test",
+    "typecheck": "pnpm --filter what-is-this-desktop typecheck"
+  }
+}

@@ -8,6 +8,7 @@ pub mod chat;
 pub mod config;
 pub mod context;
 pub mod error;
+pub mod locale;
 pub mod menu;
 pub mod paths;
 pub mod providers;
@@ -23,15 +24,16 @@ pub use context::{
     assemble, effective_byte_budget, estimate_tokens, walk,
 };
 pub use error::{Result, WitError};
+pub use locale::{SUPPORTED_LOCALES, resolve_locale, system_locale};
 pub use menu::{
     MENU_CACHE_VERSION, MenuCache, MenuProvider, MenuTitleSet, MenuTitles, build_menu_cache,
-    default_titles, write_menu_cache,
+    default_titles, key_presence, write_menu_cache,
 };
 pub use paths::AppPaths;
 pub use providers::{
     AnthropicProvider, CachedModels, ChatEvent, ChatMessage, ChatRequest, ChatRole, GeminiProvider,
     MAX_FUTURE_SKEW_SECS, MODELS_CACHE_VERSION, MODELS_TTL_SECS, ModelInfo, ModelsCacheFile,
-    OpenAiProvider, ProviderClient, ProviderPreset, SseDecoder, SseEvent, Usage,
+    OpenAiProvider, ProviderClient, ProviderPreset, SseDecoder, SseEvent, Usage, is_local_provider,
     list_models_cached, preset, presets,
 };
 pub use secrets::{

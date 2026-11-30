@@ -8,9 +8,11 @@ or any OpenAI-compatible endpoint). The same engine is also exposed as an MCP se
 (`wit_ask`, `wit_list_providers`, `wit_list_models`, `wit_context_preview`) for
 Claude, Codex, OpenCode and other MCP clients.
 
-> Status: this build is the headless core (CLI + MCP server, v0.1.0). The desktop chat
-> window, the Windows Explorer context menu and auto-update are separate plans and are
-> **not** in this build. See [Not yet included](#not-yet-included).
+> Status: this build is the headless core (CLI + MCP server, v0.1.0) plus the
+> Windows desktop chat window (`WhatIsThis.exe`, Tauri 2) and the Windows 11
+> Explorer context menu (`WhatIsThis.Menu.dll` + sparse MSIX + registry
+> fallback). Auto-update and macOS/Linux integrations are separate plans and
+> are **not** in this build. See [Not yet included](#not-yet-included).
 
 ## Requirements
 
@@ -112,6 +114,43 @@ what-is-this ask -q "What does this project do?" . --json
 ```json
 {"version":1,"provider":"ollama","model":"qwen3:8b","answer":"…","usage":{"input_tokens":120,"output_tokens":45},"context":{"files":[{"path":"README.md","bytes":1200,"included_bytes":1200,"status":"included"}],"total_bytes":1200,"estimated_tokens":400,"truncated":false}}
 ```
+
+## Open in the desktop app
+
+```sh
+what-is-this open src/main.rs              # chat about files in the desktop window
+what-is-this open --provider ollama src/   # pick the provider for this chat
+what-is-this open --settings               # open Settings instead of a chat
+```
+
+Writes a secret-free request file to `%TEMP%\what-is-this\` and launches
+`WhatIsThis.exe` with `--request-file <path>` (`WIT_GUI_PATH` override,
+registry `HKCU\Software\LV24\WhatIsThis\GuiPath`, else next to the CLI).
+Nothing is printed on success; exits `3` with an install hint when the
+desktop app is missing.
+
+## Desktop and Explorer menu (Windows)
+
+```sh
+cargo build --release -p wit-cli -p wit-mcp -p wit-menu   # GUI payload first
+pnpm --filter what-is-this-desktop tauri build            # NSIS installer (current user)
+```
+
+The installer bundles `WhatIsThis.exe`, `what-is-this.exe`,
+`what-is-this-mcp.exe`, `WhatIsThis.Menu.dll` and `packaging/windows/msix/*`,
+and writes the HKCU registry fallback (localized title) on install — no
+elevation. The top-level Windows 11 menu stays opt-in (one-time Developer
+Mode for the dev path, or a signed package):
+
+```powershell
+what-is-this menu install --dev --external-dir target\release  # dev top-level
+what-is-this menu status                                       # installed/top-level/fallback/cache/gui
+what-is-this menu uninstall                                    # package → verbs → cache
+```
+
+Restart Explorer once if the item does not appear immediately
+(`Stop-Process -Name explorer -Force`). Full guide: `docs/desktop.md`,
+`docs/windows-menu.md`, `packaging/windows/README.md`.
 
 ## Providers and config
 
@@ -218,12 +257,6 @@ enough for an MCP-only machine — no GUI install needed.
 
 ## Not yet included
 
-This repository currently builds only the headless core. These are separate plans and
-are not in this build:
-
-- **Desktop app** — Tauri 2 chat/settings/first-run window.
-- **Windows shell menu** — `WhatIsThis.Menu.dll` (`IExplorerCommand`), sparse MSIX,
-  registry fallback, NSIS installer.
 - **Updater** — signed `release.json`, channels, rollback, release workflow.
 - **macOS / Linux integrations** — Quick Action / file-manager scripts.
 
@@ -233,6 +266,8 @@ Details live in `docs/superpowers/specs/2026-11-29-what-is-this-design.md`.
 
 - `docs/cli.md` — every command, flag and exit code.
 - `docs/mcp.md` — MCP tool schemas and client config.
+- `docs/desktop.md` — chat, settings, wizard, localization, request-file/single-instance, privacy.
+- `docs/windows-menu.md` — top-level vs fallback, Developer Mode/UAC, install/status/uninstall, localization, troubleshooting.
 - `docs/architecture.md` — crates, layering, data flow.
 
 ## License

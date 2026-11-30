@@ -7,6 +7,8 @@ pub mod common;
 pub mod config;
 pub mod doctor;
 pub mod mcp;
+pub mod menu;
+pub mod open;
 pub mod providers;
 pub mod setup;
 
@@ -20,6 +22,13 @@ pub async fn dispatch(cli: &Cli) -> wit_core::Result<()> {
         Command::Providers { action } => providers::run(action, cli).await,
         Command::Doctor { network } => doctor::run(cli, *network).await,
         Command::Mcp => mcp::run(cli).await,
+        Command::Menu { action } => menu::run(action, cli.config.as_deref()).await,
+        Command::Open {
+            provider,
+            settings,
+            request_stdin,
+            paths,
+        } => open::run(provider.as_deref(), *settings, *request_stdin, paths).await,
         Command::Ask {
             question,
             provider,
