@@ -48,4 +48,17 @@ bump or `Remove-AppxPackage` first.
 ## Uninstall
 
 `what-is-this menu uninstall` (or `Uninstall.ps1`): package → HKCU fallback
-verbs → menu cache, in that order, so no dead or duplicate entries remain.
+verbs + `HKCU\Software\LV24\WhatIsThis` app values → menu cache, verified
+gone, so no dead or duplicate entries remain.
+
+## Locale changes and `--config`
+
+`menu install` refreshes `menu-cache.json` from the user config and writes
+the localized `MUIVerb` itself. After the desktop app changes `ui.locale`
+(or providers) it calls `wit_shell::refresh_fallback_title` — cache refresh
+(best-effort) plus `MUIVerb` re-write, no reinstall.
+
+The global `--config <FILE>` redirects the config home for the cache/title
+refresh and the cache probe: an explicit file makes refresh failures errors;
+discovery (default) makes them best-effort so a broken config never blocks
+the install.

@@ -86,9 +86,21 @@ pub fn select_root_title(cache: Option<&MenuCache>) -> String {
 /// [`FALLBACK_TITLE`].
 #[must_use]
 pub fn fallback_title() -> String {
-    let cache = AppPaths::discover()
+    AppPaths::discover()
+        .map(|paths| fallback_title_for(&paths))
+        .unwrap_or_else(|_| FALLBACK_TITLE.to_string())
+}
+
+/// Read the menu cache at explicit paths and return the verb label.
+///
+/// Never fails: a missing cache or corrupt JSON yields [`FALLBACK_TITLE`].
+/// Prefer this over [`fallback_title`] whenever the caller already resolved
+/// the config home (e.g. via `--config`), so the title always matches the
+/// cache that was just refreshed.
+#[must_use]
+pub fn fallback_title_for(paths: &AppPaths) -> String {
+    let cache = std::fs::read(paths.menu_cache_file())
         .ok()
-        .and_then(|paths| std::fs::read(paths.menu_cache_file()).ok())
         .and_then(|raw| serde_json::from_slice::<MenuCache>(&raw).ok());
     select_root_title(cache.as_ref())
 }
@@ -133,6 +145,69 @@ pub fn write_fallback(external_dir: &Path, title: &str) -> Result<()> {
     write_app_paths(external_dir)
 }
 
+/// Rewrite only the `MUIVerb` label on both fallback verbs.
+///
+/// Used after a locale change without reinstalling anything else. Returns
+/// `false` (no write) when either verb is missing — the caller turns that
+/// into "run `menu install` first".
+#[cfg(windows)]
+pub fn retitle_fallback(title: &str) -> Result<bool> {
+    let root = hkcu();
+    for verb_root in VERB_ROOTS {
+        if root.open_subkey(verb_key_path(verb_root)).is_err() {
+            return Ok(false);
+        }
+    }
+    for verb_root in VERB_ROOTS {
+        let verb = root
+            .open_subkey_with_flags(verb_key_path(verb_root), winreg::enums::KEY_SET_VALUE)
+            .map_err(reg_error)?;
+        verb.set_value("MUIVerb", &title).map_err(reg_error)?;
+    }
+    Ok(true)
+}
+
+/// Remove the `GuiPath`/`MenuDllPath` values, and the app subkey itself when
+/// it is left with no values and no subkeys. Returns whether anything
+/// changed.
+#[cfg(windows)]
+pub fn remove_app_values() -> Result<bool> {
+    let root = hkcu();
+    let mut changed = false;
+    let empty = match root.open_subkey_with_flags(
+        APP_SUBKEY,
+        winreg::enums::KEY_READ | winreg::enums::KEY_SET_VALUE,
+    ) {
+        Err(_) => return Ok(false),
+        Ok(app) => {
+            for value in [GUI_VALUE, DLL_VALUE] {
+                match app.delete_value(value) {
+                    Ok(()) => changed = true,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(reg_error(err)),
+                }
+            }
+            let has_values = app.enum_values().next().is_some();
+            let has_keys = app.enum_keys().next().is_some();
+            !has_values && !has_keys
+        }
+    };
+    if empty {
+        root.delete_subkey(APP_SUBKEY).map_err(reg_error)?;
+        changed = true;
+    }
+    Ok(changed)
+}
+
+/// True when either app value (`GuiPath`/`MenuDllPath`) is set.
+#[cfg(windows)]
+#[must_use]
+pub fn app_values_present() -> bool {
+    hkcu().open_subkey(APP_SUBKEY).is_ok_and(|app| {
+        app.get_value::<String, _>(GUI_VALUE).is_ok()
+            || app.get_value::<String, _>(DLL_VALUE).is_ok()
+    })
+}
 /// Record the GUI and menu-DLL locations for GUI discovery.
 #[cfg(windows)]
 pub fn write_app_paths(external_dir: &Path) -> Result<()> {
@@ -216,6 +291,26 @@ pub fn remove_fallback() -> Result<bool> {
 }
 
 #[cfg(not(windows))]
+pub fn retitle_fallback(_title: &str) -> Result<bool> {
+    Err(WitError::Config(
+        "shell menu install is only supported on Windows".to_string(),
+    ))
+}
+
+#[cfg(not(windows))]
+pub fn remove_app_values() -> Result<bool> {
+    Err(WitError::Config(
+        "shell menu uninstall is only supported on Windows".to_string(),
+    ))
+}
+
+#[cfg(not(windows))]
+#[must_use]
+pub fn app_values_present() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
 #[must_use]
 pub fn fallback_present() -> bool {
     false
@@ -285,6 +380,33 @@ mod tests {
             select_root_title(Some(&cache_with_locale("system"))),
             "What is this?"
         );
+    }
+
+    #[test]
+    fn cache_file_selects_title_by_its_own_locale() {
+        use wit_core::AppPaths;
+        let home = tempfile::tempdir().expect("temp home");
+        let paths = AppPaths::with_roots(home.path().to_path_buf(), home.path().to_path_buf());
+        // No cache file: the English literal.
+        assert_eq!(fallback_title_for(&paths), FALLBACK_TITLE);
+        // A Russian cache: the localized literal.
+        let cache = MenuCache {
+            version: 1,
+            locale: "ru".to_string(),
+            enabled: true,
+            show_settings_item: true,
+            titles: default_titles(),
+            providers: Vec::new(),
+        };
+        std::fs::write(
+            paths.menu_cache_file(),
+            serde_json::to_string(&cache).expect("cache JSON"),
+        )
+        .expect("seed cache");
+        assert_eq!(fallback_title_for(&paths), "Что это?");
+        // Corrupt cache: back to the literal, never an error.
+        std::fs::write(paths.menu_cache_file(), "{not json").expect("corrupt cache");
+        assert_eq!(fallback_title_for(&paths), FALLBACK_TITLE);
     }
 
     #[test]

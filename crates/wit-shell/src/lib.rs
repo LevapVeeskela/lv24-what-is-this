@@ -13,16 +13,30 @@
 //!    "Show more options" menu; the label is the localized literal from the
 //!    secret-free menu cache.
 //!
-//! Install writes the fallback first, then (unless `--no-top-level`) the
-//! package. Uninstall removes in the reverse dependency order — package,
-//! registry, cache — so no dead or duplicate entries remain.
+//! Install validates everything first (external dir and files, manifest,
+//! Developer Mode, `--dev` support) and only then writes: DLL sync, menu
+//! cache, registry fallback, package registration. A failed install leaves
+//! no half-written fallback. Uninstall removes in the reverse dependency
+//! order — package, registry verbs and app values, cache — verifies the
+//! package and verbs are actually gone, and returns the after-state.
+//!
+//! ## Desktop contract
+//!
+//! `menu install` refreshes `menu-cache.json` from the user config and
+//! writes the localized `MUIVerb` itself, so a fresh install always matches
+//! the configured locale. After the desktop changes `ui.locale` (or the
+//! provider set) via Settings/wizard, it calls [`refresh_fallback_title`]
+//! (Windows) to refresh the cache and re-write `MUIVerb` without
+//! reinstalling anything else. The global `--config <FILE>` redirects the
+//! config home used for the cache/title refresh: with an explicit file,
+//! refresh failures are errors; with discovery, they are best-effort.
 
 #![forbid(unsafe_code)]
 
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use wit_core::{Result, WitError};
+use wit_core::{AppPaths, Result, WitError};
 
 pub mod msix;
 pub mod registry;
@@ -33,6 +47,9 @@ pub const PACKAGE_NAME: &str = "LV24.WhatIsThis";
 
 /// Legacy `wit_menu.dll` build output, renamed into the external location.
 pub const LEGACY_DLL_FILE: &str = "wit_menu.dll";
+
+/// Env var disabling OS-keychain access (same test/CI seam as the CLI).
+const KEYRING_DISABLED_ENV: &str = "WIT_KEYRING_DISABLED";
 
 /// Installation status of the Windows shell-menu integration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,11 +84,31 @@ impl Default for MenuStatus {
     }
 }
 
-/// Report menu installation status. Never fails: every source degrades to
-/// absent (safe on non-Windows and on machines without PowerShell).
+/// Report menu installation status for the discovered config home. Never
+/// fails: every source degrades to absent (safe on non-Windows and on
+/// machines without PowerShell).
 #[must_use]
 pub fn status() -> MenuStatus {
     status::collect()
+}
+
+/// Report menu installation status for explicit paths. Never fails; the
+/// cache probe uses `paths` while package/registry/GUI readings are global.
+#[must_use]
+pub fn status_for(paths: &AppPaths) -> MenuStatus {
+    status::collect_for(paths)
+}
+
+/// Install the shell-menu integration (discovered config home).
+///
+/// See [`install_with_config`]; `config_file` is `None`.
+pub fn install(
+    dev: bool,
+    external_dir: Option<&Path>,
+    manifest_path: Option<&Path>,
+    top_level: bool,
+) -> Result<MenuStatus> {
+    install_with_config(dev, external_dir, manifest_path, top_level, None)
 }
 
 /// Install the shell-menu integration.
@@ -82,48 +119,57 @@ pub fn status() -> MenuStatus {
 /// `packaging/windows/msix/AppxManifest.xml` above the CLI. With `top_level`
 /// (default) the sparse package is registered too: `dev` selects the loose
 /// `-Register` dev path (Developer Mode required), while the signed release
-/// path is not available in this build.
+/// path is not available in this build. Registry-only mode (`top_level ==
+/// false`) needs only the GUI and the CLI — no menu DLL.
 ///
-/// The external dir must already hold `WhatIsThis.exe`, `what-is-this.exe`
-/// and `WhatIsThis.Menu.dll`; `wit_menu.dll` is copied over when that is the
-/// only piece missing.
+/// `config_file` (`--config`) redirects the config home used for the
+/// cache/title refresh: an explicit file makes refresh failures errors,
+/// discovery makes them best-effort.
+///
+/// The external dir must hold `WhatIsThis.exe` and `what-is-this.exe`, plus
+/// `WhatIsThis.Menu.dll` when `top_level`; a stale `WhatIsThis.Menu.dll` is
+/// refreshed from `wit_menu.dll` whenever the source differs.
 ///
 /// # Errors
 ///
 /// [`WitError::Config`] (exit 3) for missing files, a missing Developer Mode
 /// or the unavailable signed path; [`WitError::Provider`] (exit 4) when a
 /// registry or package command fails.
-pub fn install(
+pub fn install_with_config(
     dev: bool,
     external_dir: Option<&Path>,
     manifest_path: Option<&Path>,
     top_level: bool,
+    config_file: Option<&Path>,
 ) -> Result<MenuStatus> {
     #[cfg(not(windows))]
     {
-        let _ = (dev, external_dir, manifest_path, top_level);
+        let _ = (dev, external_dir, manifest_path, top_level, config_file);
         return Err(WitError::Config(
             "shell menu install is only supported on Windows".to_string(),
         ));
     }
     #[cfg(windows)]
-    install_windows(dev, external_dir, manifest_path, top_level)
+    install_windows(dev, external_dir, manifest_path, top_level, config_file)
 }
 
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 fn install_windows(
     dev: bool,
     external_dir: Option<&Path>,
     manifest_path: Option<&Path>,
     top_level: bool,
+    config_file: Option<&Path>,
 ) -> Result<MenuStatus> {
+    // Resolve everything first; no side effects below this line may precede
+    // a validation failure.
+    let paths = resolve_paths(config_file)?;
     // PowerShell (`Add-AppxPackage`) and the registry verbs need absolute
     // paths; the CLI accepts relative ones for ergonomics.
     let dir = absolutize(&resolve_external_dir(external_dir)?)?;
-    ensure_external_files(&dir)?;
-    registry::write_fallback(&dir, &registry::fallback_title()).map_err(command_error)?;
-    registry::write_app_paths(&dir).map_err(command_error)?;
-    if top_level {
+    check_external_files(&dir, top_level)?;
+    let manifest = if top_level {
         if !dev {
             return Err(WitError::Config(
                 "signed top-level install is not available in this build; \
@@ -133,17 +179,29 @@ fn install_windows(
             ));
         }
         msix::require_dev_mode()?;
-        let manifest = resolve_manifest(manifest_path, &dir)?;
-        let manifest = absolutize(&manifest)?;
+        Some(absolutize(&resolve_manifest(manifest_path, &dir)?)?)
+    } else {
+        None
+    };
+    // All validations passed: content sync, cache, registry, package.
+    sync_menu_dll(&dir, top_level)?;
+    if config_file.is_some() {
+        refresh_menu_cache(&paths)?;
+    } else {
+        let _ = refresh_menu_cache(&paths);
+    }
+    registry::write_fallback(&dir, &registry::fallback_title_for(&paths)).map_err(command_error)?;
+    registry::write_app_paths(&dir).map_err(command_error)?;
+    if let Some(manifest) = manifest {
         msix::register_dev(&manifest, &dir)?;
     }
-    Ok(status())
+    Ok(status_for(&paths))
 }
 
 /// Make a path absolute against the working directory, resolving `.`/`..`
 /// lexically so no `\\?\` verbatim prefix ever leaks into registry values
 /// or PowerShell commands.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn absolutize(path: &Path) -> Result<PathBuf> {
     let joined = if path.is_absolute() {
         path.to_path_buf()
@@ -166,35 +224,156 @@ fn absolutize(path: &Path) -> Result<PathBuf> {
     Ok(out)
 }
 
-/// Remove the shell-menu integration: package, then registry verbs, then the
-/// menu cache. Steps that find nothing are no-ops; the returned status is
-/// the after-state.
+/// Remove the shell-menu integration (discovered config home).
 ///
-/// The cache file (`menu-cache.json`) is removed only at its well-known
-/// managed path — the file the menu owns — and is recreated by the next
-/// `config`/`setup` write.
+/// See [`uninstall_with_config`]; `config_file` is `None`.
+pub fn uninstall() -> Result<MenuStatus> {
+    uninstall_with_config(None)
+}
+
+/// Remove the shell-menu integration: package, then registry verbs and app
+/// values, then the menu cache. Steps that find nothing are no-ops; the
+/// returned status is the verified after-state.
 ///
 /// # Errors
 ///
-/// [`WitError::Provider`] (exit 4) when a package or registry command
-/// fails; [`WitError::Config`] (exit 3) off Windows.
-pub fn uninstall() -> Result<MenuStatus> {
+/// [`WitError::Provider`] (exit 4) when the package or verbs survive removal
+/// or a package/registry command fails; [`WitError::Config`] (exit 3) off
+/// Windows.
+pub fn uninstall_with_config(config_file: Option<&Path>) -> Result<MenuStatus> {
     #[cfg(not(windows))]
     {
+        let _ = config_file;
         return Err(WitError::Config(
             "shell menu uninstall is only supported on Windows".to_string(),
         ));
     }
     #[cfg(windows)]
-    uninstall_windows()
+    uninstall_windows(config_file)
 }
 
 #[cfg(windows)]
-fn uninstall_windows() -> Result<MenuStatus> {
+fn uninstall_windows(config_file: Option<&Path>) -> Result<MenuStatus> {
+    let paths = resolve_paths(config_file)?;
     msix::remove_package(PACKAGE_NAME)?;
     registry::remove_fallback().map_err(command_error)?;
-    remove_menu_cache();
-    Ok(status())
+    registry::remove_app_values().map_err(command_error)?;
+    remove_menu_cache(&paths);
+    let after = status_for(&paths);
+    verify_uninstalled(&after)?;
+    Ok(after)
+}
+
+/// Fail when the after-state still shows package or fallback wiring.
+#[cfg(any(windows, test))]
+fn verify_uninstalled(after: &MenuStatus) -> Result<()> {
+    if after.top_level {
+        return Err(WitError::Provider(format!(
+            "package {} is still registered after uninstall; remove it manually with \
+             `Get-AppxPackage -Name {} | Remove-AppxPackage`",
+            after.package_name, after.package_name
+        )));
+    }
+    if after.fallback {
+        return Err(WitError::Provider(
+            "registry fallback is still present after uninstall; remove \
+             HKCU\\Software\\Classes\\*\\shell\\LV24WhatIsThis and \
+             HKCU\\Software\\Classes\\Directory\\shell\\LV24WhatIsThis manually"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Refresh `menu-cache.json` from the user config at `paths`.
+///
+/// A missing config file means defaults (fresh machine: locale resolves from
+/// the OS, zero providers → setup tree). Returns whether the cache was
+/// written; a malformed config or an unwritable cache is an error.
+///
+/// Prefer [`refresh_fallback_title`] after a locale change: it refreshes
+/// best-effort and always re-writes `MUIVerb`.
+pub fn refresh_menu_cache(paths: &AppPaths) -> Result<bool> {
+    refresh_menu_cache_inner(paths, keyring_disabled())
+}
+
+/// [`refresh_menu_cache`] with an explicit keyring seam (the flag cannot come
+/// from the process environment in unit tests: `unsafe` is forbidden here).
+fn refresh_menu_cache_inner(paths: &AppPaths, keyring_disabled: bool) -> Result<bool> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| paths.config_dir.clone());
+    let loaded = wit_core::Config::load(paths, &cwd).map_err(|err| {
+        WitError::Config(format!(
+            "cannot load {}: {err}",
+            paths.config_file().display()
+        ))
+    })?;
+    loaded.config.validate().map_err(|err| {
+        WitError::Config(format!(
+            "invalid config {}: {err}",
+            paths.config_file().display()
+        ))
+    })?;
+    let presence = wit_core::menu::key_presence(&loaded.config, keyring_disabled);
+    wit_core::menu::write_menu_cache(paths, &loaded.config, &presence).map_err(|err| {
+        WitError::Config(format!(
+            "cannot write {}: {err}",
+            paths.menu_cache_file().display()
+        ))
+    })?;
+    Ok(true)
+}
+
+/// Refresh the menu cache best-effort, then re-write the fallback `MUIVerb`
+/// from the (possibly stale) cache. Returns the installed title.
+///
+/// The desktop calls this after changing `ui.locale` or the provider set so
+/// the verb label follows without a reinstall. Errors when the fallback was
+/// never installed (run `menu install` first).
+///
+/// Off Windows: [`WitError::Config`].
+pub fn refresh_fallback_title(paths: &AppPaths) -> Result<String> {
+    #[cfg(not(windows))]
+    {
+        let _ = paths;
+        return Err(WitError::Config(
+            "shell menu refresh is only supported on Windows".to_string(),
+        ));
+    }
+    #[cfg(windows)]
+    {
+        let _ = refresh_menu_cache(paths);
+        let title = registry::fallback_title_for(paths);
+        if registry::retitle_fallback(&title).map_err(command_error)? {
+            Ok(title)
+        } else {
+            Err(WitError::Config(
+                "registry fallback is not installed; run `what-is-this menu install` first"
+                    .to_string(),
+            ))
+        }
+    }
+}
+
+/// True when the `WIT_KEYRING_DISABLED` test/CI seam is active.
+fn keyring_disabled() -> bool {
+    std::env::var(KEYRING_DISABLED_ENV)
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// Resolve the config home: the explicit `--config` file wins, otherwise
+/// platform discovery.
+#[cfg(windows)]
+fn resolve_paths(config_file: Option<&Path>) -> Result<AppPaths> {
+    match config_file {
+        Some(path) => Ok(AppPaths::from_config_file(path)),
+        None => AppPaths::discover(),
+    }
 }
 
 /// Resolve the external location: the explicit dir (must exist), else the
@@ -218,13 +397,26 @@ fn resolve_external_dir(external_dir: Option<&Path>) -> Result<PathBuf> {
         })
 }
 
-/// Ensure the external dir holds the GUI, the CLI and the menu DLL.
+/// DLL presence at the external location: usable as-is, refreshable from the
+/// raw build output, or absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(any(windows, test))]
+enum DllState {
+    /// `WhatIsThis.Menu.dll` is present.
+    Present,
+    /// Only `wit_menu.dll` is present; it will be copied over.
+    FromLegacy,
+    /// Neither file is present.
+    Missing,
+}
+
+/// Validate external files without writing anything.
 ///
-/// `wit_menu.dll` (the raw `cargo build -p wit-menu` output name) is copied
-/// to `WhatIsThis.Menu.dll` when that is the only piece missing; anything
-/// else missing is a config error naming the build that provides it.
-#[cfg(windows)]
-fn ensure_external_files(dir: &Path) -> Result<()> {
+/// The GUI and CLI are always required (fallback command and icon). The menu
+/// DLL is required only for the top-level package; registry-only mode skips
+/// it entirely.
+#[cfg(any(windows, test))]
+fn check_external_files(dir: &Path, top_level: bool) -> Result<DllState> {
     let (gui, cli, dll) = registry::external_files(dir);
     let mut missing = Vec::new();
     if !gui.is_file() {
@@ -239,31 +431,75 @@ fn ensure_external_files(dir: &Path) -> Result<()> {
             registry::CLI_FILE
         ));
     }
-    if !dll.is_file() {
-        let legacy = dir.join(LEGACY_DLL_FILE);
-        if legacy.is_file() {
-            std::fs::copy(&legacy, &dll).map_err(|err| {
-                WitError::Provider(format!(
-                    "cannot copy {} to {}: {err}",
-                    legacy.display(),
-                    dll.display()
-                ))
-            })?;
-        } else {
-            missing.push(format!(
-                "{} (run `cargo build -p wit-menu --release`)",
-                registry::MENU_DLL_FILE
-            ));
-        }
+    let dll_state = if dll.is_file() {
+        DllState::Present
+    } else if dir.join(LEGACY_DLL_FILE).is_file() {
+        DllState::FromLegacy
+    } else {
+        DllState::Missing
+    };
+    if top_level && dll_state == DllState::Missing {
+        missing.push(format!(
+            "{} (run `cargo build -p wit-menu --release`)",
+            registry::MENU_DLL_FILE
+        ));
     }
     if missing.is_empty() {
-        Ok(())
+        Ok(dll_state)
     } else {
         Err(WitError::Config(format!(
             "external dir {} is missing {}; see packaging/windows/msix/README.md",
             dir.display(),
             missing.join(", ")
         )))
+    }
+}
+
+/// Whether the installed DLL must be (re)copied from the build output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(any(windows, test))]
+enum DllSync {
+    /// Copy `wit_menu.dll` over `WhatIsThis.Menu.dll`.
+    Copy,
+    /// Contents are identical; nothing to do.
+    UpToDate,
+    /// No build output to copy from.
+    NoSource,
+}
+
+/// Compare the build output against the installed DLL by content: missing
+/// target or differing bytes mean copy; identical bytes mean keep (a merely
+/// newer mtime with identical content needs no rewrite).
+#[cfg(any(windows, test))]
+fn dll_sync_action(legacy: &Path, dll: &Path) -> DllSync {
+    let Some(legacy_bytes) = std::fs::read(legacy).ok() else {
+        return DllSync::NoSource;
+    };
+    match std::fs::read(dll).ok() {
+        None => DllSync::Copy,
+        Some(current) if current != legacy_bytes => DllSync::Copy,
+        Some(_) => DllSync::UpToDate,
+    }
+}
+
+/// Copy `wit_menu.dll` over `WhatIsThis.Menu.dll` when the source is
+/// newer/different; a no-op for registry-only mode and for identical DLLs.
+#[cfg(windows)]
+fn sync_menu_dll(dir: &Path, top_level: bool) -> Result<()> {
+    if !top_level {
+        return Ok(());
+    }
+    let legacy = dir.join(LEGACY_DLL_FILE);
+    let (_, _, dll) = registry::external_files(dir);
+    match dll_sync_action(&legacy, &dll) {
+        DllSync::UpToDate | DllSync::NoSource => Ok(()),
+        DllSync::Copy => std::fs::copy(&legacy, &dll).map(|_| ()).map_err(|err| {
+            WitError::Provider(format!(
+                "cannot copy {} to {}: {err}",
+                legacy.display(),
+                dll.display()
+            ))
+        }),
     }
 }
 
@@ -305,12 +541,10 @@ fn resolve_manifest(manifest_path: Option<&Path>, external_dir: &Path) -> Result
 
 /// Best-effort removal of the managed menu cache (never fails uninstall).
 #[cfg(windows)]
-fn remove_menu_cache() {
-    if let Ok(paths) = wit_core::AppPaths::discover() {
-        let cache = paths.menu_cache_file();
-        if cache.is_file() {
-            let _ = std::fs::remove_file(cache);
-        }
+fn remove_menu_cache(paths: &AppPaths) {
+    let cache = paths.menu_cache_file();
+    if cache.is_file() {
+        let _ = std::fs::remove_file(cache);
     }
 }
 
@@ -326,6 +560,14 @@ fn command_error(err: WitError) -> WitError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn seed_external_dir(dir: &Path, with_legacy_dll: bool) {
+        std::fs::write(dir.join(registry::GUI_FILE), b"gui").expect("seed gui");
+        std::fs::write(dir.join(registry::CLI_FILE), b"cli").expect("seed cli");
+        if with_legacy_dll {
+            std::fs::write(dir.join(LEGACY_DLL_FILE), b"dll").expect("seed legacy dll");
+        }
+    }
 
     #[test]
     fn default_status_is_not_installed() {
@@ -357,12 +599,189 @@ mod tests {
             "/no-such-wit-external-dir-xyz"
         });
         for top_level in [false, true] {
-            let err = install(true, Some(missing), Some(missing), top_level)
+            let err = install_with_config(true, Some(missing), Some(missing), top_level, None)
                 .expect_err("missing paths must fail");
             assert!(
                 matches!(err, WitError::Config(_)),
                 "missing paths are exit 3, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn registry_only_mode_needs_no_menu_dll() {
+        let dir = tempfile::tempdir().expect("temp external dir");
+        // GUI + CLI present, no DLL at all: registry-only passes validation.
+        std::fs::write(dir.path().join(registry::GUI_FILE), b"gui").expect("seed gui");
+        std::fs::write(dir.path().join(registry::CLI_FILE), b"cli").expect("seed cli");
+        assert_eq!(
+            check_external_files(dir.path(), false).expect("registry-only needs no DLL"),
+            DllState::Missing
+        );
+        // The same dir fails for the top-level package, naming the DLL.
+        let err = check_external_files(dir.path(), true).expect_err("top-level needs the DLL");
+        assert!(err.to_string().contains(registry::MENU_DLL_FILE), "{err}");
+    }
+
+    #[test]
+    fn missing_gui_and_cli_are_reported() {
+        let dir = tempfile::tempdir().expect("temp external dir");
+        let err = check_external_files(dir.path(), false).expect_err("empty dir must fail");
+        let message = err.to_string();
+        assert!(message.contains(registry::GUI_FILE), "{message}");
+        assert!(message.contains(registry::CLI_FILE), "{message}");
+    }
+
+    #[test]
+    fn legacy_dll_satisfies_top_level_validation() {
+        let dir = tempfile::tempdir().expect("temp external dir");
+        seed_external_dir(dir.path(), true);
+        assert_eq!(
+            check_external_files(dir.path(), true).expect("legacy dll is enough"),
+            DllState::FromLegacy
+        );
+    }
+
+    #[test]
+    fn dll_sync_copies_on_difference_only() {
+        let dir = tempfile::tempdir().expect("temp external dir");
+        let legacy = dir.path().join(LEGACY_DLL_FILE);
+        let (_, _, dll) = registry::external_files(dir.path());
+        // No source at all: nothing to do.
+        assert_eq!(dll_sync_action(&legacy, &dll), DllSync::NoSource);
+        // Missing target: copy.
+        std::fs::write(&legacy, b"v2").expect("seed legacy");
+        assert_eq!(dll_sync_action(&legacy, &dll), DllSync::Copy);
+        // Identical contents: keep, even if the source was touched after.
+        std::fs::write(&dll, b"v2").expect("seed dll");
+        assert_eq!(dll_sync_action(&legacy, &dll), DllSync::UpToDate);
+        // Rebuilt source: copy again.
+        std::fs::write(&legacy, b"v3").expect("rebuild legacy");
+        assert_eq!(dll_sync_action(&legacy, &dll), DllSync::Copy);
+    }
+
+    #[test]
+    fn uninstall_verification_rejects_leftovers() {
+        let clean = MenuStatus::default();
+        assert!(verify_uninstalled(&clean).is_ok());
+        let lingering_package = MenuStatus {
+            top_level: true,
+            installed: true,
+            ..MenuStatus::default()
+        };
+        let err = verify_uninstalled(&lingering_package).expect_err("package leftover must fail");
+        assert!(
+            matches!(err, WitError::Provider(_)),
+            "leftovers are exit 4, got: {err}"
+        );
+        assert!(err.to_string().contains("still registered"), "{err}");
+        let lingering_fallback = MenuStatus {
+            fallback: true,
+            installed: true,
+            ..MenuStatus::default()
+        };
+        let err = verify_uninstalled(&lingering_fallback).expect_err("fallback leftover must fail");
+        assert!(matches!(err, WitError::Provider(_)), "{err}");
+        assert!(err.to_string().contains("still present"), "{err}");
+    }
+
+    #[test]
+    fn cache_refresh_writes_a_secret_free_cache() {
+        let home = tempfile::tempdir().expect("temp home");
+        let paths = AppPaths::with_roots(home.path().to_path_buf(), home.path().to_path_buf());
+        std::fs::write(
+            paths.config_file(),
+            "default_provider = \"local\"\n\
+             \n\
+             [providers.local]\n\
+             kind = \"openai_compat\"\n\
+             label = \"Local\"\n\
+             base_url = \"http://127.0.0.1:11434/v1\"\n\
+             model = \"local-model\"\n\
+             api_key = \"none\"\n",
+        )
+        .expect("seed config");
+        assert!(
+            refresh_menu_cache_inner(&paths, true).expect("refresh writes the cache"),
+            "missing cache counts as written"
+        );
+        let raw = std::fs::read(paths.menu_cache_file()).expect("cache exists");
+        let cache: wit_core::menu::MenuCache = serde_json::from_slice(&raw).expect("cache parses");
+        assert!(!cache.locale.is_empty(), "locale is concrete");
+        assert_eq!(cache.providers.len(), 1);
+        assert!(
+            cache.providers[0].has_key,
+            "local keyless provider is usable"
+        );
+        let text = String::from_utf8(raw).expect("cache is UTF-8");
+        assert!(!text.contains("127.0.0.1"), "no base URLs in the cache");
+        assert!(!text.contains("api_key"), "no key sources in the cache");
+    }
+
+    #[test]
+    fn cache_refresh_rejects_a_malformed_config() {
+        let home = tempfile::tempdir().expect("temp home");
+        let paths = AppPaths::with_roots(home.path().to_path_buf(), home.path().to_path_buf());
+        std::fs::write(paths.config_file(), "providers = [unclosed").expect("seed config");
+        let err = refresh_menu_cache_inner(&paths, true).expect_err("malformed config fails");
+        assert!(matches!(err, WitError::Config(_)), "{err}");
+    }
+
+    /// Read the fallback verbs (label + command) for before/after comparison.
+    #[cfg(windows)]
+    fn snapshot_verbs() -> Vec<(String, Option<String>)> {
+        let root = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+        let mut out = Vec::new();
+        for scope in ["*", "Directory"] {
+            let base = format!(r"Software\Classes\{scope}\shell\LV24WhatIsThis");
+            for (key_path, value) in [
+                (base.clone(), "MUIVerb".to_string()),
+                (format!(r"{base}\command"), String::new()),
+            ] {
+                let got = root
+                    .open_subkey(&key_path)
+                    .ok()
+                    .and_then(|key| key.get_value::<String, _>(&value).ok());
+                out.push((format!("{key_path}!{value}"), got));
+            }
+        }
+        out
+    }
+
+    /// A failed install must not touch the registry: temp external dir with
+    /// dummy GUI/CLI/legacy files passes file validation, the isolated temp
+    /// config home keeps the cache refresh off the real home, and the missing
+    /// `--dev` support check fails before any write. The installed dev menu
+    /// (if any) is only read, never written.
+    #[cfg(windows)]
+    #[test]
+    fn failed_install_leaves_the_registry_untouched() {
+        let ext = tempfile::tempdir().expect("temp external dir");
+        seed_external_dir(ext.path(), true);
+        let home = tempfile::tempdir().expect("temp config home");
+        let config = home.path().join("config.toml"); // missing file → defaults
+        let real_cache: Option<Vec<u8>> = AppPaths::discover()
+            .ok()
+            .and_then(|paths| std::fs::read(paths.menu_cache_file()).ok());
+        let before = snapshot_verbs();
+        let err = install_with_config(false, Some(ext.path()), None, true, Some(&config))
+            .expect_err("signed top-level is unavailable in this build");
+        assert!(err.to_string().contains("signed"), "{err}");
+        assert_eq!(
+            snapshot_verbs(),
+            before,
+            "failed install must not touch the fallback verbs"
+        );
+        // The cache refresh runs only after all validations pass, so the
+        // isolated temp home must be untouched too — no write of any kind
+        // precedes the failure.
+        assert!(
+            !home.path().join("cache").join("menu-cache.json").is_file(),
+            "no cache write precedes validation"
+        );
+        let real_after: Option<Vec<u8>> = AppPaths::discover()
+            .ok()
+            .and_then(|paths| std::fs::read(paths.menu_cache_file()).ok());
+        assert_eq!(real_after, real_cache, "real cache untouched");
     }
 }

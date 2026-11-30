@@ -79,6 +79,45 @@ fn menu_install_validates_the_external_dir_before_any_write() {
 }
 
 #[test]
+fn menu_status_honors_the_global_config_override() {
+    // `--config FILE` redirects the cache probe without breaking anything:
+    // exit 0, all fields present, stderr empty.
+    let home = TestHome::new();
+    let file = home.config_file();
+    let mut cmd = home.cmd();
+    cmd.args(["--config"])
+        .arg(&file)
+        .args(["menu", "status"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("top-level:"))
+        .stdout(predicate::str::contains("cache:"))
+        .stderr(predicate::str::is_empty());
+}
+
+/// Registry-only install without a menu DLL: on non-Windows the platform
+/// gate fires first (exit 3, side-effect free). On Windows this path writes
+/// real HKCU verbs, so it is covered by `wit-shell` unit tests
+/// (`check_external_files`) instead — never run it here.
+#[cfg(not(windows))]
+#[test]
+fn menu_install_no_top_level_without_dll_is_windows_only() {
+    let home = TestHome::new();
+    let ext = TempDir::new().expect("temp external dir");
+    std::fs::write(ext.path().join("WhatIsThis.exe"), b"gui").expect("seed gui");
+    std::fs::write(ext.path().join("what-is-this.exe"), b"cli").expect("seed cli");
+    // No WhatIsThis.Menu.dll and no wit_menu.dll: registry-only mode would
+    // accept this on Windows; elsewhere the platform gate fires first.
+    let mut cmd = home.cmd();
+    cmd.args(["menu", "install", "--no-top-level", "--external-dir"])
+        .arg(ext.path())
+        .assert()
+        .failure()
+        .code(3)
+        .stderr(predicate::str::contains("only supported on Windows"));
+}
+
+#[test]
 fn menu_install_without_dev_and_with_top_level_is_a_config_error() {
     // The signed release path does not exist in this build: a config error
     // (exit 3), raised after the fallback validation so the message names

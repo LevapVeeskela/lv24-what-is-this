@@ -5,6 +5,8 @@
 
 use std::path::PathBuf;
 
+use wit_core::AppPaths;
+
 use crate::{MenuStatus, PACKAGE_NAME, msix, registry};
 
 /// `WhatIsThis` executable next to the current module/CLI, when present.
@@ -30,27 +32,46 @@ pub fn resolve_gui_path() -> Option<PathBuf> {
     }
 }
 
-/// Assemble [`MenuStatus`]. Never fails: every source degrades to absent.
+/// Assemble [`MenuStatus`] for explicit paths. Never fails: every source
+/// degrades to absent.
 #[must_use]
-pub fn collect() -> MenuStatus {
+pub fn collect_for(paths: &AppPaths) -> MenuStatus {
     let package = msix::query_package(PACKAGE_NAME);
     let top_level = package.is_some();
     let fallback = registry::fallback_present();
-    let (cache_present, gui_path) = match wit_core::AppPaths::discover() {
-        Ok(paths) => (
-            paths.menu_cache_file().is_file(),
-            // GUI discovery does not depend on the config home.
-            resolve_gui_path(),
-        ),
-        Err(_) => (false, resolve_gui_path()),
-    };
+    let cache_present = paths.menu_cache_file().is_file();
     MenuStatus {
         installed: top_level || fallback,
         top_level,
         fallback,
         cache_present,
-        gui_path,
+        gui_path: resolve_gui_path(),
         package_name: PACKAGE_NAME.to_string(),
         version: package.and_then(|info| info.version),
+    }
+}
+
+/// Assemble [`MenuStatus`] for the discovered config home.
+///
+/// Falls back to a degraded status (cache unknown) when discovery itself
+/// fails, so `status()` never fails.
+#[must_use]
+pub fn collect() -> MenuStatus {
+    match AppPaths::discover() {
+        Ok(paths) => collect_for(&paths),
+        Err(_) => {
+            let package = msix::query_package(PACKAGE_NAME);
+            let top_level = package.is_some();
+            let fallback = registry::fallback_present();
+            MenuStatus {
+                installed: top_level || fallback,
+                top_level,
+                fallback,
+                cache_present: false,
+                gui_path: resolve_gui_path(),
+                package_name: PACKAGE_NAME.to_string(),
+                version: package.and_then(|info| info.version),
+            }
+        }
     }
 }

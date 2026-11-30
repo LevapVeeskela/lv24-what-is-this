@@ -169,22 +169,50 @@ pub fn register_dev(manifest: &Path, external_dir: &Path) -> Result<()> {
 
 /// Best-effort package query: `None` when absent or unreadable (status path
 /// must never fail).
-#[cfg(windows)]
 #[must_use]
 pub fn query_package(package_name: &str) -> Option<PackageInfo> {
-    run_powershell(&query_script(package_name))
-        .ok()
-        .and_then(|stdout| parse_package_json(&stdout))
+    query_package_result(package_name).ok().flatten()
+}
+
+/// Fallible package query: `Ok(None)` when absent, `Err` when PowerShell
+/// itself fails. Removal and uninstall verification use this so a broken
+/// query never masquerades as "not installed".
+pub fn query_package_result(package_name: &str) -> Result<Option<PackageInfo>> {
+    #[cfg(windows)]
+    {
+        let stdout = run_powershell(&query_script(package_name))?;
+        Ok(parse_package_json(&stdout))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = package_name;
+        Err(WitError::Config(
+            "sparse-MSIX queries are only supported on Windows".to_string(),
+        ))
+    }
 }
 
 /// Remove the package. Returns whether one was registered.
+///
+/// # Errors
+///
+/// [`WitError::Provider`] when removal runs but the package is still
+/// registered afterwards — uninstall verification turns that into a hard
+/// failure instead of a silent leftover.
 #[cfg(windows)]
 pub fn remove_package(package_name: &str) -> Result<bool> {
-    if query_package(package_name).is_none() {
+    if query_package_result(package_name)?.is_none() {
         return Ok(false);
     }
     run_powershell(&remove_script(package_name))?;
-    Ok(query_package(package_name).is_none())
+    if query_package_result(package_name)?.is_some() {
+        return Err(WitError::Provider(format!(
+            "package {package_name} is still registered after removal; \
+             re-run `what-is-this menu uninstall` or remove it manually \
+             with `Get-AppxPackage -Name {package_name} | Remove-AppxPackage`"
+        )));
+    }
+    Ok(true)
 }
 
 #[cfg(not(windows))]
@@ -209,6 +237,13 @@ pub fn register_dev(_manifest: &Path, _external_dir: &Path) -> Result<()> {
 #[must_use]
 pub fn query_package(_package_name: &str) -> Option<PackageInfo> {
     None
+}
+
+#[cfg(not(windows))]
+pub fn query_package_result(_package_name: &str) -> Result<Option<PackageInfo>> {
+    Err(WitError::Config(
+        "sparse-MSIX queries are only supported on Windows".to_string(),
+    ))
 }
 
 #[cfg(not(windows))]
