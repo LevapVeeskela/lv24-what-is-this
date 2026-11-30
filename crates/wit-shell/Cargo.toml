@@ -15,5 +15,8 @@ serde_json.workspace = true
 thiserror.workspace = true
 wit-core.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
+
 [dev-dependencies]
 tempfile.workspace = true

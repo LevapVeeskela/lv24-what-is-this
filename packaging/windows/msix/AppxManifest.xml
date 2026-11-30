@@ -1,0 +1,86 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package
+  IgnorableNamespaces="uap uap10 rescap desktop4 desktop5 com"
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  xmlns:desktop4="http://schemas.microsoft.com/appx/manifest/desktop/windows10/4"
+  xmlns:desktop5="http://schemas.microsoft.com/appx/manifest/desktop/windows10/5"
+  xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10">
+
+  <Identity Name="LV24.WhatIsThis"
+            Publisher="CN=LV24"
+            Version="1.0.0.0"
+            ProcessorArchitecture="neutral" />
+
+  <Properties>
+    <DisplayName>What is this?</DisplayName>
+    <PublisherDisplayName>LV24</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+    <uap10:AllowExternalContent>true</uap10:AllowExternalContent>
+  </Properties>
+
+  <Resources>
+    <Resource Language="en-us" />
+  </Resources>
+
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop"
+                        MinVersion="10.0.19041.0"
+                        MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+    <rescap:Capability Name="unvirtualizedResources" />
+  </Capabilities>
+
+  <Applications>
+    <Application Id="WhatIsThis"
+                 Executable="WhatIsThis.exe"
+                 uap10:TrustLevel="mediumIL"
+                 uap10:RuntimeBehavior="win32App">
+      <uap:VisualElements AppListEntry="none"
+                          DisplayName="What is this?"
+                          Description="What is this?"
+                          BackgroundColor="transparent"
+                          Square150x150Logo="Assets\Square150x150Logo.png"
+                          Square44x44Logo="Assets\Square44x44Logo.png" />
+
+      <Extensions>
+        <!-- (a) the COM server: surrogate + class. The AppId is a separate
+             GUID from the class; both must match wit-menu's CLSID_MENU /
+             APPID_SURROGATE. com:Class/@Path resolves against the external
+             location root (AllowExternalContent), not the .msix. -->
+        <com:Extension Category="windows.comServer">
+          <com:ComServer>
+            <com:SurrogateServer AppId="6F1E9C2A-4B3D-4E7A-9C51-8A2B0D3E4F01"
+                                 DisplayName="What is this? menu">
+              <com:Class Id="6F1E9C2A-4B3D-4E7A-9C51-8A2B0D3E4F02"
+                         Path="WhatIsThis.Menu.dll"
+                         ThreadingModel="STA" />
+            </com:SurrogateServer>
+          </com:ComServer>
+        </com:Extension>
+
+        <!-- (b) the context menu registration. desktop5 (not desktop4:
+             desktop4:ItemType cannot express Directory) for * and Directory.
+             desktop5:Verb/@Id is an identifier, not display text — the label
+             comes from IExplorerCommand::GetTitle in WhatIsThis.Menu.dll. -->
+        <desktop4:Extension Category="windows.fileExplorerContextMenus">
+          <desktop4:FileExplorerContextMenus>
+            <desktop5:ItemType Type="*">
+              <desktop5:Verb Id="WhatIsThisFile"
+                             Clsid="6F1E9C2A-4B3D-4E7A-9C51-8A2B0D3E4F02" />
+            </desktop5:ItemType>
+            <desktop5:ItemType Type="Directory">
+              <desktop5:Verb Id="WhatIsThisDir"
+                             Clsid="6F1E9C2A-4B3D-4E7A-9C51-8A2B0D3E4F02" />
+            </desktop5:ItemType>
+          </desktop4:FileExplorerContextMenus>
+        </desktop4:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+</Package>

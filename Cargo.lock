@@ -5633,6 +5633,7 @@ dependencies = [
  "wit-contract",
  "wit-core",
  "wit-mcp",
+ "wit-shell",
 ]
 
 [[package]]
@@ -5703,6 +5704,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "winreg",
  "wit-core",
 ]
 
