@@ -16,16 +16,21 @@
 //!   `--api-key-stdin` reads one line from stdin into the keychain (the
 //!   two conflict at the clap level, exit 2). `--no-menu` skips the menu
 //!   cache.
-//! - `default_provider` is set only when empty; the config is validated and
-//!   saved, then the merged config is reloaded (`Config::load`) before the
-//!   menu cache is written, so project overlays are reflected.
+//! - `default_provider` is set only when the user layer leaves it empty; the
+//!   user layer alone is validated and saved (a project overlay is never
+//!   promoted into the user file), then the merged config is reloaded
+//!   (`Config::load`) before the menu cache is written, so project overlays
+//!   are reflected. With a project overlay in effect the merged result is
+//!   validated and the user file is rolled back on failure. A menu-cache
+//!   failure warns on stderr instead of failing after the config was saved.
 //! - Keychain failures are warnings with an env-key hint on stderr, never
 //!   silent success and never a hard failure.
 //! - Stdout is exactly two lines: what was saved (with the config path) and
 //!   a one-line next step. Nothing is ever logged to stdout.
 
 use std::collections::BTreeMap;
-use std::io::BufRead as _;
+use std::fs;
+use std::io::{BufRead as _, ErrorKind};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dialoguer::{Input, Password, Select};
@@ -46,8 +51,6 @@ pub async fn run(args: &SetupArgs, cli: &Cli) -> wit_core::Result<()> {
     }
 }
 
-/// Map a `dialoguer` prompt failure (including user abort) to a config
-/// error (exit 3) with a human-readable message.
 /// Map a `dialoguer` prompt failure (including user abort) to a config
 /// error (exit 3) with a human-readable message.
 fn prompt_err(err: dialoguer::Error) -> WitError {
@@ -128,6 +131,11 @@ async fn run_non_interactive(args: &SetupArgs, cli: &Cli) -> wit_core::Result<()
     } else {
         (ApiKeySource::Keyring, None)
     };
+    if matches!(api_key, ApiKeySource::Keyring) && verify_key.is_none() && !spec.local {
+        eprintln!(
+            "warn: no API key configured for non-local preset {preset_id:?}; continuing without a stored key (use --key-env VAR or --api-key-stdin)"
+        );
+    }
 
     let provider_cfg = ProviderConfig {
         kind: spec.kind.clone(),
@@ -206,17 +214,7 @@ async fn run_interactive(args: &SetupArgs, cli: &Cli) -> wit_core::Result<()> {
         headers: BTreeMap::new(),
     };
 
-    if args.skip_verify {
-        // Only reachable when flags were passed; clap requires `--model`.
-        provider_cfg.model = args.model.clone().unwrap_or_default();
-        if provider_cfg.model.trim().is_empty() {
-            return Err(WitError::Config(
-                "--skip-verify requires --model <MODEL>".to_string(),
-            ));
-        }
-    } else {
-        provider_cfg.model = pick_model(&provider_cfg, &provider_id, verify_key, &paths).await?;
-    }
+    provider_cfg.model = pick_model(&provider_cfg, &provider_id, verify_key, &paths).await?;
     save_and_finish(&paths, &provider_id, provider_cfg, args.no_menu)
 }
 
@@ -342,8 +340,11 @@ async fn verify_model(
     Ok(())
 }
 
-/// Insert the provider, set `default_provider` only when empty, validate,
-/// save, then reload the merged config and refresh the menu cache.
+/// Insert the provider into the user layer only, set `default_provider` only
+/// when the user layer leaves it empty, validate, save, then reload the
+/// merged config and refresh the menu cache. With a project overlay in
+/// effect the merged result is validated and the user file is rolled back
+/// on failure.
 fn save_and_finish(
     paths: &wit_core::AppPaths,
     provider_id: &str,
@@ -353,8 +354,30 @@ fn save_and_finish(
     let model = provider_cfg.model.clone();
     let cwd = std::env::current_dir()
         .map_err(|e| WitError::Config(format!("cannot determine working directory: {e}")))?;
-    let loaded = Config::load(paths, &cwd)?;
-    let mut config = loaded.config;
+    let user_path = paths.config_file();
+    let existed = user_path.is_file();
+    let previous: Option<Vec<u8>> =
+        if existed {
+            Some(fs::read(&user_path).map_err(|e| {
+                WitError::Config(format!("cannot read {}: {e}", user_path.display()))
+            })?)
+        } else {
+            None
+        };
+    // User layer only: a missing file means defaults. A project overlay is
+    // never promoted into the user file.
+    let mut config: Config = match fs::read_to_string(&user_path) {
+        Ok(raw) => toml::from_str(&raw).map_err(|e| {
+            WitError::Config(format!("failed to parse {}: {e}", user_path.display()))
+        })?,
+        Err(e) if e.kind() == ErrorKind::NotFound => Config::default(),
+        Err(e) => {
+            return Err(WitError::Config(format!(
+                "cannot read {}: {e}",
+                user_path.display()
+            )));
+        }
+    };
     config
         .providers
         .insert(provider_id.to_string(), provider_cfg);
@@ -366,12 +389,27 @@ fn save_and_finish(
         config.default_provider = Some(provider_id.to_string());
     }
     config.validate()?;
-    config.save(&paths.config_file())?;
+    config.save(&user_path)?;
     // Reload the merged config so overlays and current values — not just
-    // the saved user file — are reflected in the menu cache.
+    // the saved user file — are reflected in the menu cache. With a project
+    // overlay in effect, verify the merged result and roll back the user
+    // file when the merge turns invalid.
     let merged = Config::load(paths, &cwd)?;
-    if !no_menu {
-        wit_core::menu::write_menu_cache(paths, &merged.config)?;
+    if merged.project_path.is_some()
+        && let Err(err) = merged.config.validate()
+    {
+        match previous {
+            Some(bytes) => {
+                let _ = fs::write(&user_path, &bytes);
+            }
+            None => {
+                let _ = fs::remove_file(&user_path);
+            }
+        }
+        return Err(err);
+    }
+    if !no_menu && let Err(err) = wit_core::menu::write_menu_cache(paths, &merged.config) {
+        eprintln!("warn: could not refresh the menu cache: {err}");
     }
     println!(
         "Saved provider {provider_id:?} (model {model:?}) to {}",

@@ -24,8 +24,8 @@ pub use context::{
 };
 pub use error::{Result, WitError};
 pub use menu::{
-    MENU_CACHE_VERSION, MenuCache, MenuProvider, MenuTitles, build_menu_cache, default_titles,
-    write_menu_cache,
+    MENU_CACHE_VERSION, MenuCache, MenuProvider, MenuTitleSet, MenuTitles, build_menu_cache,
+    default_titles, write_menu_cache,
 };
 pub use paths::AppPaths;
 pub use providers::{

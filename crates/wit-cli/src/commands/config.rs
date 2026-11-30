@@ -87,7 +87,7 @@ fn cmd_get(cli: &Cli, key: &str) -> wit_core::Result<()> {
 
 /// Set a dotted key in the user config file.
 fn cmd_set(cli: &Cli, key: &str, value: &str) -> wit_core::Result<()> {
-    let (paths, loaded) = common::load_config(cli)?;
+    let (paths, _) = common::load_config(cli)?;
     let user_path = paths.config_file();
     let existed = user_path.is_file();
     let raw = read_user_file(&user_path)?;
@@ -121,30 +121,30 @@ fn cmd_set(cli: &Cli, key: &str, value: &str) -> wit_core::Result<()> {
     };
     let previous = existed.then(|| raw.into_bytes());
     atomic_write(&user_path, &bytes_to_write)?;
+    // Reload the merged config once: verify it when a project overlay is in
+    // effect (rolling back when the merge turns invalid), then refresh the
+    // secret-free menu cache from the same merged value.
+    let cwd = std::env::current_dir()
+        .map_err(|e| WitError::Config(format!("cannot determine working directory: {e}")))?;
+    let merged = Config::load(&paths, &cwd)?;
     // With a project overlay in effect, verify the merged result and roll
     // back when the merge turns invalid (e.g. the overlay overrides the key).
-    if loaded.project_path.is_some() {
-        let cwd = std::env::current_dir()
-            .map_err(|e| WitError::Config(format!("cannot determine working directory: {e}")))?;
-        let merged = Config::load(&paths, &cwd)?;
-        if let Err(err) = merged.config.validate() {
-            match previous {
-                Some(bytes) => {
-                    let _ = atomic_write(&user_path, &bytes);
-                }
-                None => {
-                    let _ = fs::remove_file(&user_path);
-                }
+    if merged.project_path.is_some()
+        && let Err(err) = merged.config.validate()
+    {
+        match previous {
+            Some(bytes) => {
+                let _ = atomic_write(&user_path, &bytes);
             }
-            return Err(err);
+            None => {
+                let _ = fs::remove_file(&user_path);
+            }
         }
+        return Err(err);
     }
     // Refresh the secret-free menu cache from the freshly reloaded
     // merged config, so project overlays are reflected. A stale cache is
     // worse than a warning, so a cache failure warns instead of failing.
-    let cwd = std::env::current_dir()
-        .map_err(|e| WitError::Config(format!("cannot determine working directory: {e}")))?;
-    let merged = Config::load(&paths, &cwd)?;
     if let Err(err) = wit_core::menu::write_menu_cache(&paths, &merged.config) {
         eprintln!("warn: could not refresh the menu cache: {err}");
     }

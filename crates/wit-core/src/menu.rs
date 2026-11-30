@@ -21,18 +21,28 @@ pub const MENU_CACHE_VERSION: u32 = 1;
 
 /// Localized menu titles: the app title plus the settings and setup entries.
 ///
-/// Each locale string carries its main title first (`contains` assertions
-/// keep working) followed by the settings and setup titles, so every
-/// user-visible menu string lives in the cache and nowhere else.
+/// Each locale carries a structured set (`root`, `settings`, `setup`) so the
+/// shell menu can address each string separately.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MenuTitleSet {
+    /// Main application title.
+    pub root: String,
+    /// Settings menu entry.
+    pub settings: String,
+    /// First-run setup menu entry.
+    pub setup: String,
+}
+
+/// Per-locale menu titles.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MenuTitles {
     /// English titles.
-    pub en: String,
+    pub en: MenuTitleSet,
     /// Russian titles.
-    pub ru: String,
+    pub ru: MenuTitleSet,
     /// Chinese (Simplified) titles.
     #[serde(rename = "zh-CN")]
-    pub zh_cn: String,
+    pub zh_cn: MenuTitleSet,
 }
 
 /// One provider entry in the menu cache: identity and display only.
@@ -63,9 +73,21 @@ pub struct MenuCache {
 #[must_use]
 pub fn default_titles() -> MenuTitles {
     MenuTitles {
-        en: "What is this? · Settings… · What is this? — Set up…".to_string(),
-        ru: "Что это? · Настройки… · Что это? — Настроить…".to_string(),
-        zh_cn: "这是什么？ · 设置… · 这是什么？— 设置…".to_string(),
+        en: MenuTitleSet {
+            root: "What is this?".to_string(),
+            settings: "Settings…".to_string(),
+            setup: "What is this? — Set up…".to_string(),
+        },
+        ru: MenuTitleSet {
+            root: "Что это?".to_string(),
+            settings: "Настройки…".to_string(),
+            setup: "Что это? — Настроить…".to_string(),
+        },
+        zh_cn: MenuTitleSet {
+            root: "这是什么？".to_string(),
+            settings: "设置…".to_string(),
+            setup: "这是什么？— 设置…".to_string(),
+        },
     }
 }
 
@@ -138,9 +160,15 @@ mod tests {
         let cache = build_menu_cache(&cfg);
         assert_eq!(cache.version, 1);
         assert_eq!(cache.locale, "en");
-        assert!(cache.titles.en.contains("What is this?"));
-        assert!(cache.titles.ru.contains("Что это?"));
-        assert!(cache.titles.zh_cn.contains("这是什么？"));
+        assert_eq!(cache.titles.en.root, "What is this?");
+        assert_eq!(cache.titles.en.settings, "Settings…");
+        assert_eq!(cache.titles.en.setup, "What is this? — Set up…");
+        assert_eq!(cache.titles.ru.root, "Что это?");
+        assert_eq!(cache.titles.ru.settings, "Настройки…");
+        assert_eq!(cache.titles.ru.setup, "Что это? — Настроить…");
+        assert_eq!(cache.titles.zh_cn.root, "这是什么？");
+        assert_eq!(cache.titles.zh_cn.settings, "设置…");
+        assert_eq!(cache.titles.zh_cn.setup, "这是什么？— 设置…");
         assert_eq!(
             cache
                 .providers
