@@ -28,7 +28,9 @@ pub struct PresetDto {
 
 /// Wizard completion input. `secret` is write-only (keychain); an empty key
 /// with `manual_model` lets keyless/local or later-key flows through.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// `Debug` is hand-written: even a debug log must never carry key material.
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetupInput {
     pub preset: String,
@@ -39,8 +41,27 @@ pub struct SetupInput {
     pub api_key: String,
     pub secret: Option<String>,
     pub locale: String,
+    pub allow_insecure_http: bool,
     pub install_menu: bool,
     pub dev_menu: bool,
+}
+
+impl std::fmt::Debug for SetupInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SetupInput")
+            .field("preset", &self.preset)
+            .field("id", &self.id)
+            .field("label", &self.label)
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("api_key", &self.api_key)
+            .field("secret", &self.secret.as_ref().map(|_| "[redacted]"))
+            .field("locale", &self.locale)
+            .field("allow_insecure_http", &self.allow_insecure_http)
+            .field("install_menu", &self.install_menu)
+            .field("dev_menu", &self.dev_menu)
+            .finish()
+    }
 }
 
 /// Setup result: refreshed state plus an optional (non-fatal) menu warning.
@@ -99,7 +120,7 @@ pub async fn setup_complete(
         api_key: input.api_key.clone(),
         context_window: preset_window(&input.preset),
         max_output_tokens: preset_max_output(&input.preset),
-        allow_insecure_http: false,
+        allow_insecure_http: input.allow_insecure_http,
         headers: std::collections::BTreeMap::new(),
         secret: input.secret.clone(),
         set_as_default: true,
@@ -119,8 +140,10 @@ pub async fn setup_complete(
     }
     crate::state::refresh_menu_cache(&state);
     crate::state::invalidate_menu_status(&state);
+    // The locale is already validated above: retitle from the input instead
+    // of paying for a keychain + shell-status snapshot.
+    super::state::apply_window_title(&app, &input.locale);
     let dto = snapshot(&state)?;
-    super::state::apply_window_title(&app, &dto.locale);
     Ok(SetupResultDto {
         state: dto,
         menu_warning,
@@ -175,5 +198,25 @@ mod tests {
             "openai_compat"
         );
         assert!(preset_kind("ghost", "https://x.example.com/v1").is_err());
+    }
+
+    #[test]
+    fn setup_debug_never_prints_the_secret() {
+        let input = SetupInput {
+            preset: "openai".to_string(),
+            id: "openai".to_string(),
+            label: "OpenAI".to_string(),
+            base_url: "https://api.openai.com/v1".to_string(),
+            model: "gpt-4o".to_string(),
+            api_key: "keyring".to_string(),
+            secret: Some("sk-live-secret".to_string()),
+            locale: "system".to_string(),
+            allow_insecure_http: false,
+            install_menu: false,
+            dev_menu: false,
+        };
+        let rendered = format!("{input:?}");
+        assert!(!rendered.contains("sk-live-secret"));
+        assert!(rendered.contains("[redacted]"));
     }
 }

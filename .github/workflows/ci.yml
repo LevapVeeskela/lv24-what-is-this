@@ -30,6 +30,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - run: node apps/desktop/scripts/prepare-resources.mjs --check-config
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter what-is-this-desktop lint
       - run: pnpm --filter what-is-this-desktop typecheck

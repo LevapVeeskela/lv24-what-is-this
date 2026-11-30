@@ -7,7 +7,7 @@
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "pnpm build",
+    "beforeBuildCommand": "pnpm build && pnpm bundle:resources",
     "frontendDist": "../dist"
   },
   "app": {
@@ -41,9 +41,9 @@
       "icons/icon.ico"
     ],
     "resources": {
-      "../../../target/release/what-is-this.exe": "what-is-this.exe",
-      "../../../target/release/what-is-this-mcp.exe": "what-is-this-mcp.exe",
-      "../../../target/release/wit_menu.dll": "WhatIsThis.Menu.dll",
+      "resources/what-is-this.exe": "what-is-this.exe",
+      "resources/what-is-this-mcp.exe": "what-is-this-mcp.exe",
+      "resources/WhatIsThis.Menu.dll": "WhatIsThis.Menu.dll",
       "../../../packaging/windows/msix/AppxManifest.xml": "msix/AppxManifest.xml",
       "../../../packaging/windows/msix/Install-Dev.ps1": "msix/Install-Dev.ps1",
       "../../../packaging/windows/msix/Uninstall.ps1": "msix/Uninstall.ps1",

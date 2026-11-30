@@ -61,6 +61,7 @@ export interface SetupInput {
   apiKey: string;
   secret?: string | null;
   locale: string;
+  allowInsecureHttp: boolean;
   installMenu: boolean;
   devMenu: boolean;
 }
@@ -108,6 +109,11 @@ export function installMenu(dev: boolean, topLevel: boolean): Promise<AppStateDt
 
 export function uninstallMenu(): Promise<AppStateDto> {
   return invoke<AppStateDto>("uninstall_menu");
+}
+
+/** List models for an unsaved provider form (wizard, new provider). */
+export function previewModels(input: ProviderInput): Promise<string[]> {
+  return invoke<string[]>("preview_models", { input });
 }
 
 /** Build a full `SettingsInput` from the current DTO with overrides. */

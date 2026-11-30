@@ -15,11 +15,9 @@ export interface SessionInfo {
   truncated: boolean;
 }
 
-export function newRequestId(): string {
-  if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
-    return crypto.randomUUID();
-  }
-  return `req-${Date.now()}-${Math.floor(Math.random() * 1e9)}`;
+/** Clear the backend multi-turn history (new chat keeps the context). */
+export function newChat(): Promise<void> {
+  return invoke<void>("new_chat");
 }
 
 export function prepareSession(
@@ -64,9 +62,4 @@ export function cancelChat(requestId: string): Promise<void> {
 
 export function listModels(id: string, refresh: boolean): Promise<string[]> {
   return invoke<string[]>("list_models", { id, refresh });
-}
-
-/** Clear the backend multi-turn history (new chat keeps the context). */
-export function newChat(): Promise<void> {
-  return invoke<void>("new_chat");
 }

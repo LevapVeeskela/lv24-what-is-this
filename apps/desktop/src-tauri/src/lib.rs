@@ -58,11 +58,15 @@ fn apply_request(app: &AppHandle, req: wit_contract::request::LaunchRequest) {
             let _ = app.emit("app://open-setup", ());
         }
         request::RequestDecision::OpenChat { paths, provider } => {
-            // New request replaces the session and cancels the stream.
-            // The bundle is prepared by the frontend via `prepare_session`
-            // so this callback stays fast and the window never stalls.
-            if let Err(err) = state::replace_session(&app_state, paths.clone()) {
-                eprintln!("replace_session failed for request: {err}");
+            // New request replaces the session and cancels the stream. The
+            // requested provider is stored synchronously (no file IO) so a
+            // cold start exposes it via `get_state`; the bundle itself is
+            // prepared by the frontend via `prepare_session` so this
+            // callback stays fast and the window never stalls.
+            if let Err(err) =
+                state::apply_launch_selection(&app_state, paths.clone(), provider.clone())
+            {
+                eprintln!("launch selection failed for request: {err}");
             }
             let _ = app.emit(
                 "app://request",
@@ -114,9 +118,8 @@ fn apply_startup_title(app: &AppHandle) {
     let Some(app_state) = app.try_state::<state::AppState>() else {
         return;
     };
-    let locale = state::snapshot(&app_state)
-        .map(|dto| dto.locale)
-        .unwrap_or_else(|_| "en".to_string());
+    // Cheap lock-only lookup: no keychain, no shell probe, no snapshot.
+    let locale = state::current_locale(&app_state);
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.set_title(&state::window_title_for(&locale));
     }
@@ -177,6 +180,7 @@ pub fn run() {
             commands::chat::new_chat,
             commands::chat::prepare_session,
             commands::chat::set_session_provider,
+            commands::providers::preview_models,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

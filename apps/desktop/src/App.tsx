@@ -26,6 +26,7 @@ import { MessageList } from "./components/MessageList";
 import { Settings } from "./components/Settings";
 import { Wizard } from "./components/Wizard";
 import { resolveLocale, translate } from "./i18n";
+import { resolveTheme } from "./api/validation";
 import type { Locale, MessageKey } from "./i18n";
 
 const FALLBACK_TITLE = "What is this?";
@@ -79,9 +80,23 @@ export function App() {
     document.title = state?.windowTitle ?? t("app.title");
   }, [state?.windowTitle, t]);
 
+  // Applied theme follows the config (`system` tracks the OS preference).
+  useEffect(() => {
+    const theme = state?.theme ?? "system";
+    const query = window.matchMedia("(prefers-color-scheme: dark)");
+    const apply = () => {
+      document.documentElement.dataset.theme = resolveTheme(theme, query.matches);
+    };
+    apply();
+    query.addEventListener("change", apply);
+    return () => query.removeEventListener("change", apply);
+  }, [state?.theme]);
+
   // Initial state load. The raw `localeSetting` (system/en/ru/zh-CN) seeds
   // the locale choice; the user override persists to the config, never to
-  // localStorage alone.
+  // localStorage alone. A consumed `pendingView` routes once and is cleared
+  // client-side; when a cold-start request left session paths behind, the
+  // bundle is prepared here (the launch event predates the listeners).
   useEffect(() => {
     let cancelled = false;
     invoke<AppStateDto>("get_state")
@@ -89,28 +104,51 @@ export function App() {
         if (cancelled) {
           return;
         }
-        setState(dto);
+        setState({ ...dto, pendingView: null });
         setLocaleChoice(
           dto.localeSetting === "en" || dto.localeSetting === "ru" || dto.localeSetting === "zh-CN"
             ? dto.localeSetting
             : "system",
         );
         setSessionPaths(dto.sessionPaths);
-        setSessionProviderId(dto.sessionProvider ?? dto.defaultProvider ?? null);
-        const provider = dto.providers.find(
-          (p) => p.id === (dto.sessionProvider ?? dto.defaultProvider),
-        );
-        setSessionModel(dto.sessionModel ?? provider?.model ?? "");
-        setSummary({
-          files: dto.contextSummary.fileCount,
-          totalBytes: dto.contextSummary.totalBytes,
-          estimatedTokens: dto.contextSummary.estimatedTokens,
-          truncated: false,
-        });
+        const storedProvider = dto.sessionProvider ?? dto.defaultProvider ?? null;
+        setSessionProviderId(storedProvider);
+        const provider = dto.providers.find((p) => p.id === storedProvider);
+        const storedModel = dto.sessionModel ?? provider?.model ?? "";
+        setSessionModel(storedModel);
         if (dto.pendingView !== null) {
           setView(dto.pendingView === "settings" ? "settings" : "wizard");
         } else if (dto.providers.length === 0) {
           setView("wizard");
+        }
+        if (dto.sessionPaths.length > 0) {
+          setSummary({
+            files: dto.sessionPaths.length,
+            totalBytes: 0,
+            estimatedTokens: 0,
+            truncated: false,
+          });
+          void prepareSession(dto.sessionPaths, storedProvider, storedModel !== "" ? storedModel : null)
+            .then((info) => {
+              if (cancelled) {
+                return;
+              }
+              setSummary(summaryFromSession(info));
+              setSessionProviderId(info.provider);
+              setSessionModel(info.model);
+            })
+            .catch((err: unknown) => {
+              if (!cancelled) {
+                setNotice(err instanceof Error ? err.message : String(err));
+              }
+            });
+        } else {
+          setSummary({
+            files: dto.contextSummary.fileCount,
+            totalBytes: dto.contextSummary.totalBytes,
+            estimatedTokens: dto.contextSummary.estimatedTokens,
+            truncated: false,
+          });
         }
       })
       .catch((err: unknown) => {
@@ -306,6 +344,12 @@ export function App() {
 
   const changeProvider = useCallback(
     (id: string) => {
+      // Switching mid-stream terminates the UI turn first: the backend
+      // aborts the handle, and `stopTurn` emits the terminal cancelled
+      // event so the composer never sticks in "Thinking…".
+      if (activeRequestId.current !== null) {
+        stopTurn();
+      }
       void setSessionProvider(id, null)
         .then((info) => {
           setSummary(summaryFromSession(info));
@@ -317,13 +361,16 @@ export function App() {
           setNotice(err instanceof Error ? err.message : String(err));
         });
     },
-    [],
+    [stopTurn],
   );
 
   const changeModel = useCallback(
     (next: string) => {
       if (providerId === null) {
         return;
+      }
+      if (activeRequestId.current !== null) {
+        stopTurn();
       }
       void setSessionProvider(providerId, next)
         .then((info) => {
@@ -336,7 +383,7 @@ export function App() {
           setNotice(err instanceof Error ? err.message : String(err));
         });
     },
-    [providerId],
+    [providerId, stopTurn],
   );
 
   const refreshModels = useCallback(() => {
@@ -360,7 +407,7 @@ export function App() {
   const dismissChatError = useCallback(() => dispatch({ type: "clearError" }), []);
 
   const applyState = useCallback((dto: AppStateDto) => {
-    setState(dto);
+    setState({ ...dto, pendingView: null });
     setLocaleChoice(
       dto.localeSetting === "en" || dto.localeSetting === "ru" || dto.localeSetting === "zh-CN"
         ? dto.localeSetting
@@ -439,6 +486,7 @@ export function App() {
         modelsLoading={modelsLoading}
         modelsError={modelsError}
         contextLabel={contextLabel}
+        streaming={chat.activeRequestId !== null}
         localeChoice={localeChoice}
         systemLocale={systemLocale}
         onProviderChange={changeProvider}

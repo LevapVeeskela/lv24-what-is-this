@@ -84,9 +84,10 @@ pub async fn save_settings(
     })?;
     crate::state::refresh_menu_cache(&state);
     crate::state::invalidate_menu_status(&state);
-    let dto = snapshot(&state)?;
-    apply_window_title(&app, &dto.locale);
-    Ok(dto)
+    // The new locale is already validated above: retitle from the input
+    // instead of paying for a keychain + shell-status snapshot.
+    apply_window_title(&app, &input.locale);
+    snapshot(&state)
 }
 
 /// Localize the native window title (I-3). `document.title` is only a

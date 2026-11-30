@@ -8,6 +8,7 @@ import type { AppStateDto, ProviderDto } from "../api/state";
 import { listModels } from "../api/chat";
 import {
   installMenu,
+  previewModels,
   removeProvider,
   saveProvider,
   saveSettings,
@@ -17,7 +18,13 @@ import {
   uninstallMenu,
 } from "../api/settings";
 import type { ProviderInput } from "../api/settings";
-import { normalizeApiKeySource, parseExtraIgnore } from "../api/validation";
+import {
+  formatHeaders,
+  isValidBaseUrl,
+  normalizeApiKeySource,
+  parseExtraIgnore,
+  parseHeaders,
+} from "../api/validation";
 
 interface SettingsProps {
   t: Translate;
@@ -36,6 +43,8 @@ interface EditorState {
   envName: string;
   secret: string;
   clearKey: boolean;
+  allowInsecureHttp: boolean;
+  headersText: string;
   contextWindow: string;
   maxOutputTokens: string;
   setAsDefault: boolean;
@@ -58,6 +67,8 @@ function editorFor(p: ProviderDto): EditorState {
     envName: env,
     secret: "",
     clearKey: false,
+    allowInsecureHttp: p.allowInsecureHttp,
+    headersText: formatHeaders(p.headers),
     contextWindow: p.contextWindow !== null ? String(p.contextWindow) : "",
     maxOutputTokens: String(p.maxOutputTokens),
     setAsDefault: false,
@@ -75,6 +86,8 @@ function blankEditor(): EditorState {
     envName: "",
     secret: "",
     clearKey: false,
+    allowInsecureHttp: false,
+    headersText: "",
     contextWindow: "",
     maxOutputTokens: "4096",
     setAsDefault: true,
@@ -101,13 +114,18 @@ export function Settings({ t, dto, onState, onClose }: SettingsProps) {
     setFormError(err instanceof Error ? err.message : typeof err === "string" ? err : fallback);
   }
 
-  async function run(fn: () => Promise<AppStateDto>): Promise<void> {
+  /** Runs `fn`, applying the returned state. Resolves `true` on success,
+   *  `false` on failure — callers gate follow-ups (close editor, show the
+   *  saved note) on success so failures never look like saves. */
+  async function run(fn: () => Promise<AppStateDto>): Promise<boolean> {
     setBusy(true);
     setFormError(null);
     try {
       onState(await fn());
+      return true;
     } catch (err) {
       fail(err, "save failed");
+      return false;
     } finally {
       setBusy(false);
     }
@@ -127,30 +145,39 @@ export function Settings({ t, dto, onState, onClose }: SettingsProps) {
     setFormError(null);
   }
 
-  function editorInput(): ProviderInput | null {
+  function editorInput(reportErrors = true): ProviderInput | null {
     if (editing === null) {
       return null;
     }
-    if (editing.id.trim() === "" || editing.model.trim() === "" || editing.baseUrl.trim() === "") {
-      setFormError("id, base URL and model are required");
+    const failInput = (message: string): null => {
+      if (reportErrors) {
+        setFormError(message);
+      }
       return null;
+    };
+    if (editing.id.trim() === "" || editing.model.trim() === "" || editing.baseUrl.trim() === "") {
+      return failInput("id, base URL and model are required");
+    }
+    if (!isValidBaseUrl(editing.baseUrl, editing.allowInsecureHttp)) {
+      return failInput("invalid base URL (https, or loopback/allowed http)");
     }
     const apiKey =
       editing.apiKeyMode === "env" ? `env:${editing.envName.trim()}` : editing.apiKeyMode;
     if (normalizeApiKeySource(apiKey).ok === false) {
-      setFormError("invalid key source");
-      return null;
+      return failInput("invalid key source");
+    }
+    const headers = parseHeaders(editing.headersText);
+    if (headers.ok === false) {
+      return failInput(headers.error);
     }
     const maxOutput = Number(editing.maxOutputTokens);
     if (!Number.isInteger(maxOutput) || maxOutput <= 0) {
-      setFormError("max output tokens must be positive");
-      return null;
+      return failInput("max output tokens must be positive");
     }
     const contextWindow =
       editing.contextWindow.trim() === "" ? null : Number(editing.contextWindow);
     if (contextWindow !== null && (!Number.isInteger(contextWindow) || contextWindow <= 0)) {
-      setFormError("context window must be positive");
-      return null;
+      return failInput("context window must be positive");
     }
     return {
       id: editing.id.trim(),
@@ -161,10 +188,41 @@ export function Settings({ t, dto, onState, onClose }: SettingsProps) {
       apiKey,
       contextWindow,
       maxOutputTokens: maxOutput,
-      allowInsecureHttp: false,
-      headers: {},
+      allowInsecureHttp: editing.allowInsecureHttp,
+      headers: headers.value,
       secret: editing.clearKey ? "" : editing.secret !== "" ? editing.secret : undefined,
       setAsDefault: editing.setAsDefault,
+    };
+  }
+
+  /** Build the candidate input for a model refresh (saved or not). */
+  function refreshCandidate(): ProviderInput | null {
+    if (editing === null) {
+      return null;
+    }
+    const saved = dto.providers.find((p) => p.id === editing.id);
+    const input = editorInput(false);
+    if (input !== null) {
+      return input;
+    }
+    // Fall back to the stored provider so a refresh never needs a valid
+    // half-typed form: only reachable when the editor has errors.
+    if (saved === undefined) {
+      return null;
+    }
+    return {
+      id: saved.id,
+      kind: saved.kind,
+      label: saved.label,
+      baseUrl: saved.baseUrl,
+      model: saved.model,
+      apiKey: saved.apiKeySource,
+      contextWindow: saved.contextWindow,
+      maxOutputTokens: saved.maxOutputTokens,
+      allowInsecureHttp: saved.allowInsecureHttp,
+      headers: saved.headers,
+      secret: undefined,
+      setAsDefault: false,
     };
   }
 
@@ -172,9 +230,30 @@ export function Settings({ t, dto, onState, onClose }: SettingsProps) {
     if (editing === null) {
       return;
     }
+    if (isNew) {
+      // New providers have nothing saved: preview against the typed form
+      // (validation errors are reported) so refresh works on first run.
+      const input = editorInput();
+      if (input === null) {
+        return;
+      }
+      setBusy(true);
+      try {
+        setModels(await previewModels(input));
+      } catch (err) {
+        fail(err, "model list failed");
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+    const candidate = refreshCandidate();
+    if (candidate === null) {
+      return;
+    }
     setBusy(true);
     try {
-      setModels(await listModels(editing.id, true));
+      setModels(await listModels(candidate.id, true));
     } catch (err) {
       fail(err, "model list failed");
     } finally {
@@ -291,7 +370,11 @@ export function Settings({ t, dto, onState, onClose }: SettingsProps) {
             e.preventDefault();
             const input = editorInput();
             if (input !== null) {
-              void run(() => saveProvider(input)).then(() => setEditing(null));
+              void run(() => saveProvider(input)).then((ok) => {
+                if (ok) {
+                  setEditing(null);
+                }
+              });
             }
           }}
         >
@@ -330,6 +413,22 @@ export function Settings({ t, dto, onState, onClose }: SettingsProps) {
             />
           </label>
           <label>
+            <input
+              type="checkbox"
+              checked={editing.allowInsecureHttp}
+              onChange={(e) => setEditing({ ...editing, allowInsecureHttp: e.target.checked })}
+            />{" "}
+            {t("settings.allowInsecure")}
+          </label>
+          <label>
+            {t("settings.headers")}
+            <textarea
+              rows={2}
+              value={editing.headersText}
+              onChange={(e) => setEditing({ ...editing, headersText: e.target.value })}
+            />
+          </label>
+          <label>
             {t("settings.model")}
             <input
               value={editing.model}
@@ -342,7 +441,7 @@ export function Settings({ t, dto, onState, onClose }: SettingsProps) {
               ))}
             </datalist>
           </label>
-          <button type="button" disabled={busy || isNew} onClick={() => void refreshEditorModels()}>
+          <button type="button" disabled={busy} onClick={() => void refreshEditorModels()}>
             {t("settings.refreshModels")}
           </button>
           <label>
@@ -451,7 +550,11 @@ export function Settings({ t, dto, onState, onClose }: SettingsProps) {
                 menuShowSettingsItem: form.menuShowSettingsItem,
               }),
             ),
-          ).then(() => setSavedNote(t("settings.saved")));
+          ).then((ok) => {
+            if (ok) {
+              setSavedNote(t("settings.saved"));
+            }
+          });
         }}
       >
         <label>

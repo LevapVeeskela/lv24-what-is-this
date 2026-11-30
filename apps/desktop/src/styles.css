@@ -2,6 +2,15 @@
   color-scheme: light dark;
 }
 
+/* Forced theme from Settings (system = attribute absent = OS preference). */
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+}
+
 body {
   margin: 0;
   font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
@@ -52,6 +61,14 @@ body {
   .inline-error {
     color: #f2b8b5;
   }
+}
+
+:root[data-theme="dark"] .inline-error {
+  color: #f2b8b5;
+}
+
+:root[data-theme="light"] .inline-error {
+  color: #b3261e;
 }
 
 .context-bar {

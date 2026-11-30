@@ -5,10 +5,11 @@
 
 import { useEffect, useState } from "react";
 import type { Translate } from "./Header";
-import { listModels } from "../api/chat";
 import { listPresets, setupComplete } from "../api/settings";
-import type { PresetDto } from "../api/settings";
+import type { PresetDto, ProviderInput } from "../api/settings";
+import { previewModels } from "../api/settings";
 import {
+  isValidBaseUrl,
   keyWarningFor,
   normalizeApiKeySource,
   setupDefaultsForPreset,
@@ -36,6 +37,7 @@ export function Wizard({ t, systemLocale, onDone, onClose }: WizardProps) {
   const [modelsLoading, setModelsLoading] = useState(false);
   const [apiKey, setApiKey] = useState("env:OPENAI_API_KEY");
   const [secret, setSecret] = useState("");
+  const [allowInsecureHttp, setAllowInsecureHttp] = useState(false);
   const [locale, setLocale] = useState("system");
   const [installMenu, setInstallMenu] = useState(true);
   const [devMenu, setDevMenu] = useState(false);
@@ -78,11 +80,44 @@ export function Wizard({ t, systemLocale, onDone, onClose }: WizardProps) {
     }
   }
 
+  /** Candidate input for a model preview: the typed form, never persisted. */
+  function previewCandidate(): ProviderInput | null {
+    if (preset === null) {
+      return null;
+    }
+    const id = providerId.trim() === "" ? preset.id : providerId.trim();
+    if (!isValidBaseUrl(preset.id === "custom" ? baseUrl : preset.baseUrl, allowInsecureHttp)) {
+      setError(t("wizard.needsBaseUrl"));
+      return null;
+    }
+    if (normalizeApiKeySource(apiKey).ok === false) {
+      setError(t("wizard.keylessCloudWarning"));
+      return null;
+    }
+    return {
+      id,
+      kind: preset.kind,
+      label: label.trim() === "" ? preset.label : label.trim(),
+      baseUrl: preset.id === "custom" ? baseUrl.trim() : preset.baseUrl,
+      model: model.trim() === "" ? "preview" : model.trim(),
+      apiKey: apiKey.trim(),
+      contextWindow: preset.contextWindow,
+      maxOutputTokens: preset.maxOutputTokens,
+      allowInsecureHttp,
+      headers: {},
+      secret: secret !== "" ? secret : undefined,
+      setAsDefault: false,
+    };
+  }
+
   async function refreshModels(): Promise<void> {
     setModelsLoading(true);
     setError(null);
     try {
-      setModels(await listModels(providerId, true));
+      const candidate = previewCandidate();
+      if (candidate !== null) {
+        setModels(await previewModels(candidate));
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -96,7 +131,7 @@ export function Wizard({ t, systemLocale, onDone, onClose }: WizardProps) {
       return;
     }
     const trimmedBase = baseUrl.trim();
-    if (preset.id === "custom" && trimmedBase === "") {
+    if (preset.id === "custom" && !isValidBaseUrl(trimmedBase, allowInsecureHttp)) {
       setError(t("wizard.needsBaseUrl"));
       return;
     }
@@ -120,6 +155,7 @@ export function Wizard({ t, systemLocale, onDone, onClose }: WizardProps) {
         apiKey: apiKey.trim(),
         secret: secret !== "" ? secret : undefined,
         locale,
+        allowInsecureHttp,
         installMenu,
         devMenu,
       });
@@ -203,6 +239,14 @@ export function Wizard({ t, systemLocale, onDone, onClose }: WizardProps) {
               <input value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} />
             </label>
           )}
+          <label>
+            <input
+              type="checkbox"
+              checked={allowInsecureHttp}
+              onChange={(e) => setAllowInsecureHttp(e.target.checked)}
+            />{" "}
+            {t("settings.allowInsecure")}
+          </label>
           <label>
             {t("wizard.model")}
             <input

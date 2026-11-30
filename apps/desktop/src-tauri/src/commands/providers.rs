@@ -92,7 +92,9 @@ fn parse_api_key(raw: &str) -> wit_core::Result<wit_core::ApiKeySource> {
 
 /// Build the [`wit_core::ProviderConfig`] for `input`, validating every
 /// field but touching neither the disk nor the keychain.
-fn build_provider_config(input: &ProviderInput) -> Result<wit_core::ProviderConfig, String> {
+pub(crate) fn build_provider_config(
+    input: &ProviderInput,
+) -> Result<wit_core::ProviderConfig, String> {
     if !valid_id(&input.id) {
         return Err(format!(
             "invalid provider id {:?}: use only [a-z0-9_-]",
@@ -266,6 +268,41 @@ pub async fn list_models(
     Ok(models.into_iter().map(|m| m.id).collect())
 }
 
+/// List models for an unsaved provider form (first-run wizard, new
+/// provider): the candidate is validated exactly like a save (same config
+/// rules, including the plain-HTTP opt-in), but nothing is persisted — no
+/// config write, no keychain write, no cache entry.
+///
+/// The typed `secret`, when non-empty, is used for this preview call only.
+#[tauri::command(async)]
+pub async fn preview_models(input: ProviderInput) -> Result<Vec<String>, String> {
+    let cfg = build_provider_config(&input)?;
+    // Same rules a save would enforce, minus persistence.
+    let mut candidate = wit_core::Config::default();
+    candidate.providers.insert(input.id.clone(), cfg.clone());
+    candidate.validate().map_err(|e| sanitize_error(&e))?;
+    // Preview key: the typed secret wins (preview only, never stored),
+    // otherwise resolve from the configured source like a live call.
+    let key = match input.secret.as_deref().filter(|s| !s.is_empty()) {
+        Some(secret) => Some(wit_core::SecretString::new(secret)),
+        None => resolve_key(&cfg, &input.id).map_err(|e| sanitize_error(&e))?,
+    };
+    if key.is_none() && !wit_core::providers::is_local_provider(&cfg) {
+        return Err(sanitize_error(&wit_core::WitError::Secret(format!(
+            "no API key for provider {:?}; type one above or save first",
+            input.id
+        ))));
+    }
+    let client = wit_core::ProviderClient::build(&cfg, key).map_err(|e| sanitize_error(&e))?;
+    let models = with_timeout("model preview", client.list_models())
+        .await
+        .map_err(|e| sanitize_error(&e))?;
+    let mut ids: Vec<String> = models.into_iter().map(|m| m.id).collect();
+    ids.sort();
+    ids.dedup();
+    Ok(ids)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,5 +359,35 @@ mod tests {
         let mut good_env = input(None);
         good_env.api_key = "env:OPENAI_API_KEY".to_string();
         assert!(build_provider_config(&good_env).is_ok());
+    }
+
+    #[test]
+    fn corporate_http_round_trips_with_the_opt_in_flag() {
+        // A corporate plain-HTTP provider validates only with the opt-in;
+        // the flag must survive a build so re-saving never breaks it.
+        let mut corp = input(None);
+        corp.id = "corp".to_string();
+        corp.base_url = "http://gateway.corp.example/v1".to_string();
+        corp.api_key = "env:CORP_KEY".to_string();
+        corp.allow_insecure_http = true;
+        corp.headers
+            .insert("X-Tenant".to_string(), "acme".to_string());
+        let cfg = build_provider_config(&corp).unwrap();
+        assert!(cfg.allow_insecure_http);
+        assert_eq!(
+            cfg.headers.get("X-Tenant").map(String::as_str),
+            Some("acme")
+        );
+        // Candidate-level validation (the same rules a save enforces).
+        let mut candidate = wit_core::Config::default();
+        candidate.providers.insert("corp".to_string(), cfg);
+        candidate.validate().unwrap();
+        // ... while the same URL without the flag is rejected.
+        let mut plain = corp;
+        plain.allow_insecure_http = false;
+        let cfg = build_provider_config(&plain).unwrap();
+        let mut candidate = wit_core::Config::default();
+        candidate.providers.insert("corp".to_string(), cfg);
+        assert!(candidate.validate().is_err());
     }
 }

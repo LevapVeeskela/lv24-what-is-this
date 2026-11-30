@@ -1,8 +1,6 @@
 // DTOs mirrored from the Rust backend (`src-tauri/src/state.rs`).
 // Secret-free by construction: providers carry `hasKey`, never key material.
 
-import type { SessionInfo } from "./chat";
-
 export interface ProviderDto {
   id: string;
   label: string;
@@ -15,6 +13,8 @@ export interface ProviderDto {
   apiKeySource: string;
   contextWindow: number | null;
   maxOutputTokens: number;
+  allowInsecureHttp: boolean;
+  headers: Record<string, string>;
 }
 
 export interface ContextSummaryDto {
@@ -28,7 +28,6 @@ export interface MenuStatusDto {
   topLevel: boolean;
   fallback: boolean;
   cachePresent: boolean;
-  guiPath: string | null;
   packageName: string;
   version: string | null;
 }
@@ -45,14 +44,12 @@ export interface AppStateDto {
   systemLocale: string;
   theme: string;
   menuStatus: MenuStatusDto;
-  guiPath: string | null;
   version: string;
   windowTitle: string;
   contextSummary: ContextSummaryDto;
   sessionPaths: string[];
   sessionProvider: string | null;
   sessionModel: string | null;
-  sessionSummary: SessionInfo | null;
   maxFiles: number;
   maxFileBytes: number;
   maxTotalBytes: number;

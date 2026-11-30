@@ -19,6 +19,8 @@ interface HeaderProps {
   modelsLoading: boolean;
   modelsError: string | null;
   contextLabel: string;
+  /** True while a turn streams: selectors lock so a switch cannot orphan it. */
+  streaming: boolean;
   localeChoice: LocaleChoice;
   systemLocale: string;
   onProviderChange: (id: string) => void;
@@ -40,6 +42,7 @@ export function Header(props: HeaderProps) {
     modelsLoading,
     modelsError,
     contextLabel,
+    streaming,
     localeChoice,
     systemLocale,
     onProviderChange,
@@ -59,7 +62,7 @@ export function Header(props: HeaderProps) {
           <select
             aria-label={t("header.provider")}
             value={providerId ?? ""}
-            disabled={providers.length === 0}
+            disabled={providers.length === 0 || streaming}
             onChange={(e) => onProviderChange(e.target.value)}
           >
             {providers.map((p) => (
@@ -74,7 +77,7 @@ export function Header(props: HeaderProps) {
           <select
             aria-label={t("header.model")}
             value={model}
-            disabled={providerId === null || modelsLoading}
+            disabled={providerId === null || modelsLoading || streaming}
             onChange={(e) => onModelChange(e.target.value)}
           >
             {modelOptions.map((m) => (
@@ -88,7 +91,7 @@ export function Header(props: HeaderProps) {
           type="button"
           title={t("header.refreshModels")}
           aria-label={t("header.refreshModels")}
-          disabled={providerId === null || modelsLoading}
+          disabled={providerId === null || modelsLoading || streaming}
           onClick={onRefreshModels}
         >
           ⟳

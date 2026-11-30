@@ -72,6 +72,13 @@ pub struct ProviderDto {
     pub api_key_source: String,
     pub context_window: Option<u32>,
     pub max_output_tokens: u32,
+    /// Plain-`http` opt-in for trusted private hosts. Round-tripped so
+    /// editing a corporate provider never silently drops (and then fails
+    /// validation on) it.
+    pub allow_insecure_http: bool,
+    /// Custom request headers. Round-tripped for lossless editing;
+    /// reserved/secret headers stay rejected by validation.
+    pub headers: std::collections::BTreeMap<String, String>,
 }
 
 /// Context totals for the header (paths only; no file contents).
@@ -91,7 +98,6 @@ pub struct MenuStatusDto {
     pub top_level: bool,
     pub fallback: bool,
     pub cache_present: bool,
-    pub gui_path: Option<PathBuf>,
     pub package_name: String,
     pub version: Option<String>,
 }
@@ -109,14 +115,12 @@ pub struct AppStateDto {
     pub system_locale: String,
     pub theme: String,
     pub menu_status: MenuStatusDto,
-    pub gui_path: Option<PathBuf>,
     pub version: String,
     pub window_title: String,
     pub context_summary: ContextSummaryDto,
     pub session_paths: Vec<PathBuf>,
     pub session_provider: Option<String>,
     pub session_model: Option<String>,
-    pub session_summary: Option<SessionInfo>,
     /// Context budgets and filters (mirrors `[context]`).
     pub max_files: usize,
     pub max_file_bytes: usize,
@@ -172,15 +176,14 @@ struct Inner {
 const MENU_CACHE_TTL_SECS: u64 = 10;
 
 fn menu_status_dto() -> MenuStatusDto {
-    let shell_status = wit_shell::status();
+    let status = wit_shell::status();
     MenuStatusDto {
-        installed: shell_status.installed,
-        top_level: shell_status.top_level,
-        fallback: shell_status.fallback,
-        cache_present: shell_status.cache_present,
-        gui_path: shell_status.gui_path,
-        package_name: shell_status.package_name,
-        version: shell_status.version,
+        installed: status.installed,
+        top_level: status.top_level,
+        fallback: status.fallback,
+        cache_present: status.cache_present,
+        package_name: status.package_name,
+        version: status.version,
     }
 }
 
@@ -322,6 +325,8 @@ pub fn provider_dto(id: &str, cfg: &wit_core::ProviderConfig, has_key: bool) -> 
         api_key_source: api_key_source_name(&cfg.api_key),
         context_window: cfg.context_window,
         max_output_tokens: cfg.max_output_tokens,
+        allow_insecure_http: cfg.allow_insecure_http,
+        headers: cfg.headers.clone(),
     }
 }
 
@@ -460,14 +465,12 @@ pub fn snapshot(state: &AppState) -> Result<AppStateDto, String> {
         system_locale,
         theme: data.config.ui.theme.clone(),
         menu_status,
-        gui_path: std::env::current_exe().ok(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         window_title: window_title_for(&locale),
         context_summary,
         session_paths: data.session_paths,
         session_provider,
         session_model,
-        session_summary: data.session_summary,
         max_files: data.config.context.max_files,
         max_file_bytes: data.config.context.max_file_bytes,
         max_total_bytes: data.config.context.max_total_bytes,
@@ -511,19 +514,34 @@ pub fn invalidate_menu_status(state: &AppState) {
 
 /// Best-effort menu-cache refresh from the current merged config. Never
 /// fails: errors are logged as warnings.
+///
+/// The config and paths are cloned under a short lock; the keychain-backed
+/// key presence and the cache write run after the lock is released, so a
+/// slow OS keychain can never stall other commands waiting on the mutex.
 pub fn refresh_menu_cache(state: &AppState) {
-    let result = (|| -> wit_core::Result<()> {
-        let inner = state
-            .inner
-            .lock()
-            .map_err(|_| WitError::Config("backend state is unavailable".to_string()))?;
-        let presence = wit_core::menu::key_presence(&inner.config, keyring_disabled());
-        wit_core::write_menu_cache(&inner.paths, &inner.config, &presence)?;
-        Ok(())
-    })();
-    if let Err(e) = result {
+    let (paths, config) = match state.lock() {
+        Ok(inner) => (inner.paths.clone(), inner.config.clone()),
+        Err(e) => {
+            eprintln!("warning: menu cache refresh skipped: {e}");
+            return;
+        }
+    };
+    let presence = wit_core::menu::key_presence(&config, keyring_disabled());
+    if let Err(e) = wit_core::write_menu_cache(&paths, &config, &presence) {
         eprintln!("warning: menu cache refresh failed: {}", sanitize_error(&e));
     }
+}
+
+/// Resolved concrete UI locale without touching the keychain or the shell:
+/// a short lock plus process-OS lookup only. Use for the native window
+/// title instead of a full [`snapshot`].
+#[must_use]
+pub fn current_locale(state: &AppState) -> String {
+    let raw = state
+        .lock()
+        .map(|inner| inner.config.ui.locale.clone())
+        .unwrap_or_else(|_| "system".to_string());
+    wit_core::resolve_locale(&raw).to_string()
 }
 
 /// Replace the stored session paths, abort any in-flight chat and clear the
@@ -537,6 +555,29 @@ pub fn replace_session(state: &AppState, paths: Vec<PathBuf>) -> Result<(), Stri
     inner.session_bundle = None;
     inner.session_summary = None;
     inner.session_paths = paths;
+    Ok(())
+}
+
+/// Store a launch request's paths plus its requested provider without any
+/// file IO: the selection (provider + that provider's configured model) is
+/// resolved and kept, so a cold-start `get_state` already exposes it and the
+/// frontend can prepare the bundle for it. An unknown provider leaves the
+/// selection empty (the frontend falls back to the default and surfaces the
+/// prepare error).
+pub fn apply_launch_selection(
+    state: &AppState,
+    paths: Vec<PathBuf>,
+    provider: Option<String>,
+) -> Result<(), String> {
+    replace_session(state, paths)?;
+    if let Some(id) = provider {
+        let config = state.lock()?.config.clone();
+        if let Ok((provider_id, model_id)) =
+            resolve_session_selection(&config, Some(&id), None, None)
+        {
+            state.lock()?.session_selection = Some((provider_id, model_id));
+        }
+    }
     Ok(())
 }
 
@@ -1395,5 +1436,59 @@ mod tests {
         }
         assert!(persist_user_config(&paths, &cfg).is_err());
         assert!(!paths.config_file().exists());
+    }
+
+    #[test]
+    fn launch_selection_persists_the_requested_provider() {
+        // Menu → app cold start: the request provider (and its configured
+        // model) is stored synchronously, so `get_state` exposes it before
+        // any bundle is prepared.
+        let (state, dir) = test_state(two_provider_config());
+        let file = write_sample(dir.path());
+        apply_launch_selection(&state, vec![file], Some("b".to_string())).unwrap();
+        let dto = snapshot(&state).unwrap();
+        assert_eq!(dto.session_paths.len(), 1);
+        assert_eq!(dto.session_provider.as_deref(), Some("b"));
+        assert_eq!(dto.session_model.as_deref(), Some("model-b"));
+        // No summary yet: the frontend prepares the bundle on mount.
+        assert_eq!(dto.context_summary.file_count, 1);
+        assert_eq!(dto.context_summary.total_bytes, 0);
+        // Unknown providers leave the selection empty instead of failing:
+        // the frontend falls back to the default.
+        apply_launch_selection(&state, Vec::new(), Some("ghost".to_string())).unwrap();
+        let dto = snapshot(&state).unwrap();
+        assert!(dto.session_provider.is_none());
+        assert!(dto.session_paths.is_empty());
+        // And no provider at all keeps the default path working.
+        apply_launch_selection(&state, Vec::new(), None).unwrap();
+        let dto = snapshot(&state).unwrap();
+        assert!(dto.session_provider.is_none());
+    }
+
+    #[test]
+    fn current_locale_needs_no_keychain_or_shell() {
+        let (state, _dir) = test_state(two_provider_config());
+        // Default config is `system`: resolves through the OS locale.
+        assert!(["en", "ru", "zh-CN"].contains(&current_locale(&state).as_str()));
+    }
+
+    #[test]
+    fn provider_dto_round_trips_insecure_flag_and_headers() {
+        let mut cfg = provider(
+            "http://gateway.corp.example/v1",
+            wit_core::ApiKeySource::Env("CORP_KEY".to_string()),
+        );
+        cfg.allow_insecure_http = true;
+        cfg.headers
+            .insert("X-Tenant".to_string(), "acme".to_string());
+        let dto = provider_dto("corp", &cfg, true);
+        assert!(dto.allow_insecure_http);
+        assert_eq!(
+            dto.headers.get("X-Tenant").map(String::as_str),
+            Some("acme")
+        );
+        let raw = serde_json::to_string(&dto).unwrap();
+        assert!(raw.contains("allowInsecureHttp"));
+        assert!(!raw.contains("secret"));
     }
 }
