@@ -17,6 +17,8 @@ use tauri::{AppHandle, Emitter, Manager};
 struct RequestPayload {
     paths: Vec<std::path::PathBuf>,
     provider: Option<String>,
+    model: Option<String>,
+    summary: Option<state::SessionInfo>,
 }
 
 /// Payload for `app://second-instance`: raw args for diagnostics only.
@@ -45,8 +47,35 @@ fn apply_request(app: &AppHandle, req: wit_contract::request::LaunchRequest) {
         }
         request::RequestDecision::OpenChat { paths, provider } => {
             // New request replaces the session and cancels the stream.
-            let _ = state::replace_session(&app_state, paths.clone());
-            let _ = app.emit("app://request", RequestPayload { paths, provider });
+            // Prepare the bundle at once so the frontend gets the summary
+            // with the event; on failure still replace the paths and let the
+            // frontend retry the prepare (surfacing the error inline).
+            match state::prepare_session(&app_state, paths.clone(), provider.clone(), None) {
+                Ok(info) => {
+                    let _ = app.emit(
+                        "app://request",
+                        RequestPayload {
+                            paths,
+                            provider,
+                            model: Some(info.model.clone()),
+                            summary: Some(info),
+                        },
+                    );
+                }
+                Err(err) => {
+                    eprintln!("prepare_session failed for request: {err}");
+                    let _ = state::replace_session(&app_state, paths.clone());
+                    let _ = app.emit(
+                        "app://request",
+                        RequestPayload {
+                            paths,
+                            provider,
+                            model: None,
+                            summary: None,
+                        },
+                    );
+                }
+            }
         }
     }
 }
@@ -134,6 +163,8 @@ pub fn run() {
             commands::providers::list_models,
             commands::chat::chat_start,
             commands::chat::chat_cancel,
+            commands::chat::prepare_session,
+            commands::chat::set_session_provider,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

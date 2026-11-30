@@ -1,4 +1,4 @@
-// DTOs mirrored from the Rust backend (`src-tauri/src/commands/state.rs`).
+// DTOs mirrored from the Rust backend (`src-tauri/src/state.rs`).
 // Secret-free by construction: providers carry `hasKey`, never key material.
 
 export interface ProviderDto {
@@ -27,6 +27,8 @@ export interface MenuStatusDto {
   version: string | null;
 }
 
+export type PendingView = "settings" | "setup";
+
 export interface AppStateDto {
   providers: ProviderDto[];
   defaultProvider: string | null;
@@ -37,4 +39,8 @@ export interface AppStateDto {
   version: string;
   windowTitle: string;
   contextSummary: ContextSummaryDto;
+  sessionPaths: string[];
+  sessionProvider: string | null;
+  sessionModel: string | null;
+  pendingView: PendingView | null;
 }

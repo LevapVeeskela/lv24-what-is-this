@@ -1,5 +1,7 @@
 // Event names and payload shapes shared with the Rust backend.
-// Task 4 adds streaming/chat listeners on top of these.
+// `app://request` carries the prepared session summary (never file text).
+
+import type { SessionInfo } from "./chat";
 
 export const APP_EVENTS = {
   openSettings: "app://open-settings",
@@ -13,7 +15,9 @@ export const APP_EVENTS = {
 
 export interface RequestPayload {
   paths: string[];
-  provider?: string;
+  provider?: string | null;
+  model?: string | null;
+  summary?: SessionInfo | null;
 }
 
 export interface ChatDeltaPayload {

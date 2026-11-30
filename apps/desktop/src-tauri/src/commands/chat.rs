@@ -8,7 +8,11 @@ use tauri::{AppHandle, Emitter, State};
 use tokio::sync::mpsc;
 
 use crate::commands::require_key_for_network;
-use crate::state::{AppState, chat_snapshot, sanitize_error, store_chat, store_session, take_chat};
+use crate::state::{
+    AppState, SessionInfo, ensure_session_bundle, prepare_session as prepare_session_state,
+    sanitize_error, set_session_provider as set_session_provider_state, store_chat, store_session,
+    take_chat,
+};
 
 /// Usage totals attached to `chat://done`.
 #[derive(Debug, Clone, Serialize)]
@@ -42,37 +46,35 @@ struct ErrorPayload {
 
 /// Start streaming an answer for `prompt` over the current session context.
 /// Replaces any in-flight stream.
+///
+/// The provider/model resolve with explicit > session > default precedence
+/// (`None` keeps the session selection); the stored bundle is reused when it
+/// matches the session paths and selection, otherwise it is prepared first
+/// (no network for the prepare step itself).
 #[tauri::command]
 pub async fn chat_start(
     app: AppHandle,
     state: State<'_, AppState>,
     request_id: String,
     prompt: String,
+    provider: Option<String>,
+    model: Option<String>,
 ) -> Result<(), String> {
-    let (config, _, session_paths) = chat_snapshot(&state)?;
-    // Pick the chat provider: the default, else the single configured one.
-    let (provider_id, provider_cfg) = pick_provider(&config)?;
-    let key = require_key_for_network(&provider_cfg, &provider_id)?;
-    // Build context from the session paths within the provider window.
-    let walked = wit_core::walk(&session_paths, &config.context).map_err(|e| sanitize_error(&e))?;
-    let bundle = wit_core::assemble(
-        &walked,
-        &config.context,
-        provider_cfg.context_window,
-        provider_cfg.max_output_tokens,
-    )
-    .map_err(|e| sanitize_error(&e))?;
+    let (config, bundle, provider_id, model_id) =
+        ensure_session_bundle(&state, provider.as_deref(), model.as_deref())?;
+    let provider_cfg = config
+        .providers
+        .get(&provider_id)
+        .ok_or_else(|| format!("unknown provider {provider_id:?}"))?;
+    let key = require_key_for_network(provider_cfg, &provider_id)?;
     let messages = wit_core::build_messages(&bundle, &prompt);
-    let session = wit_core::ChatSession::new(
-        provider_id.clone(),
-        provider_cfg.model.clone(),
-        messages.clone(),
-    );
+    let session =
+        wit_core::ChatSession::new(provider_id.clone(), model_id.clone(), messages.clone());
     store_session(&state, session)?;
     let client =
-        wit_core::ProviderClient::build(&provider_cfg, key).map_err(|e| sanitize_error(&e))?;
+        wit_core::ProviderClient::build(provider_cfg, key).map_err(|e| sanitize_error(&e))?;
     let req = wit_core::ChatRequest {
-        model: provider_cfg.model.clone(),
+        model: model_id,
         messages,
         max_output_tokens: provider_cfg.max_output_tokens,
     };
@@ -84,23 +86,27 @@ pub async fn chat_start(
     Ok(())
 }
 
-fn pick_provider(config: &wit_core::Config) -> Result<(String, wit_core::ProviderConfig), String> {
-    if let Some(default) = &config.default_provider {
-        return config
-            .providers
-            .get(default)
-            .cloned()
-            .map(|cfg| (default.clone(), cfg))
-            .ok_or_else(|| format!("unknown default_provider {default:?}"));
-    }
-    if config.providers.len() == 1 {
-        let (id, cfg) = config.providers.iter().next().expect("single provider");
-        return Ok((id.clone(), cfg.clone()));
-    }
-    if config.providers.is_empty() {
-        return Err("no provider configured; open setup to add one".to_string());
-    }
-    Err("multiple providers configured but no default_provider is set".to_string())
+/// Walk/assemble `paths` once, store the bundle and selection, and return
+/// the summary (never the bundle text). No network.
+#[tauri::command]
+pub fn prepare_session(
+    state: State<'_, AppState>,
+    paths: Vec<std::path::PathBuf>,
+    provider: Option<String>,
+    model: Option<String>,
+) -> Result<SessionInfo, String> {
+    prepare_session_state(&state, paths, provider, model)
+}
+
+/// Switch the session provider/model and rebuild the bundle over the current
+/// session paths. No network.
+#[tauri::command]
+pub fn set_session_provider(
+    state: State<'_, AppState>,
+    provider: Option<String>,
+    model: Option<String>,
+) -> Result<SessionInfo, String> {
+    set_session_provider_state(&state, provider, model)
 }
 
 async fn run_stream(
