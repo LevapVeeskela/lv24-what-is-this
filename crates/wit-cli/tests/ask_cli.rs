@@ -1,0 +1,279 @@
+//! One-shot `ask` contract tests (Tasks 13+14 package B, ask half).
+//!
+//! Written from `task-14-brief.md`, not from the implementation. Isolation is
+//! via `WIT_CONFIG_DIR` plus controlled child-process `env:` key values;
+//! answers come from [`common::MockProvider`] loopback SSE servers — no real
+//! network, never the real keychain.
+//!
+//! Advisor pins applied here: exact exit map (config 3, provider 4, no
+//! usable context 5); stdout purity (plain mode prints exactly the answer
+//! plus one newline; `--json` prints exactly one object, no delta text
+//! outside it; stderr empty on success); errors on stderr, never stdout, and
+//! never echoing key values.
+//!
+//! Assumptions (see the package-B report):
+//! - A missing cloud key is a `Secret`-class error (exit 4) naming the
+//!   `what-is-this setup` hint with empty stdout (advisor contract ruling).
+
+mod common;
+
+use common::{MockProvider, TestHome, chat_sse};
+use predicates::prelude::*;
+use serde_json::Value;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, ResponseTemplate};
+
+const KEY_ENV: &str = "WIT_TEST_API_KEY";
+const KEY_VALUE: &str = "sk-test-fake-secret-value";
+
+fn mock_openai(home: &TestHome, mock: &MockProvider) {
+    home.write_mock_provider(
+        "openai",
+        &format!("{}/v1", mock.base_uri()),
+        "gpt-x",
+        KEY_ENV,
+    );
+}
+
+fn ask_args(target: &std::path::Path, extra: &[&str]) -> Vec<String> {
+    let mut args = vec![
+        "ask".to_string(),
+        "-q".to_string(),
+        "What is this?".to_string(),
+        "--provider".to_string(),
+        "openai".to_string(),
+    ];
+    args.extend(extra.iter().map(ToString::to_string));
+    args.push(target.to_string_lossy().into_owned());
+    args
+}
+
+#[test]
+fn ask_streams_plain_text_to_stdout() {
+    let mock = MockProvider::start();
+    let home = TestHome::new();
+    mock_openai(&home, &mock);
+    let target = home.work_file("a.txt", "hello context");
+    mock.mount(
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(chat_sse(&["Hello"], None)),
+            ),
+    );
+
+    home.cmd()
+        .env(KEY_ENV, KEY_VALUE)
+        .args(ask_args(&target, &[]))
+        .assert()
+        .success()
+        .stdout(predicate::str::diff("Hello\n"))
+        .stderr(predicate::str::is_empty());
+}
+
+#[test]
+fn ask_json_stdout_is_exactly_one_object() {
+    let mock = MockProvider::start();
+    let home = TestHome::new();
+    mock_openai(&home, &mock);
+    let target = home.work_file("a.txt", "hello context");
+    mock.mount(
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(chat_sse(&["Hello"], Some((3, 2)))),
+            ),
+    );
+
+    let output = home
+        .cmd()
+        .env(KEY_ENV, KEY_VALUE)
+        .args(ask_args(&target, &["--json"]))
+        .output()
+        .expect("run ask --json");
+    assert!(
+        output.status.success(),
+        "ask --json must succeed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "success must not log to stderr, got: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // Exactly one JSON object: a full parse of the trimmed stdout, with
+    // braces proving no delta text leaked outside it.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let trimmed = stdout.trim();
+    assert!(
+        trimmed.starts_with('{') && trimmed.ends_with('}'),
+        "stdout must be exactly one object, got:\n{stdout}"
+    );
+    let value: Value = serde_json::from_str(trimmed).expect("stdout must parse as one JSON object");
+
+    assert_eq!(value["version"], 1, "json must carry version 1");
+    assert_eq!(value["provider"], "openai");
+    assert_eq!(value["model"], "gpt-x");
+    assert_eq!(value["answer"], "Hello");
+    assert_eq!(value["usage"]["input_tokens"], 3);
+    assert_eq!(value["usage"]["output_tokens"], 2);
+    let files = value["context"]["files"]
+        .as_array()
+        .expect("context.files must be an array");
+    assert_eq!(files.len(), 1, "one file selected, got: {files:?}");
+    let path = files[0]["path"].as_str().expect("file path is a string");
+    assert!(
+        path.ends_with("a.txt"),
+        "file entry must name a.txt, got: {path}"
+    );
+    assert_eq!(files[0]["bytes"], 13);
+    assert_eq!(files[0]["included_bytes"], 13);
+    assert_eq!(files[0]["status"], "included");
+    assert!(value["context"]["total_bytes"].is_number());
+    assert!(value["context"]["estimated_tokens"].is_number());
+    assert!(value["context"]["truncated"].is_boolean());
+}
+
+#[test]
+fn ask_secret_only_selection_exits_5() {
+    let mock = MockProvider::start();
+    let home = TestHome::new();
+    mock_openai(&home, &mock);
+    // `.env` matches the secret-name globs: the only selected file is
+    // skipped, so no usable context remains.
+    let target = home.work_file(".env", "SECRET=topsecret\n");
+
+    let output = home
+        .cmd()
+        .env(KEY_ENV, KEY_VALUE)
+        .args(ask_args(&target, &[]))
+        .output()
+        .expect("run ask");
+    assert!(!output.status.success(), "secret-only selection must fail");
+    assert_eq!(
+        output.status.code(),
+        Some(5),
+        "no usable context must exit 5, got {:?}: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "errors go to stderr, stdout must be empty, got: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(!output.stderr.is_empty(), "stderr must explain the failure");
+}
+
+#[test]
+fn ask_provider_error_exits_4_and_does_not_leak_the_key() {
+    let mock = MockProvider::start();
+    let home = TestHome::new();
+    mock_openai(&home, &mock);
+    let target = home.work_file("a.txt", "hello context");
+    let live_key = "sk-live-secret-999";
+    // 500 body echoes the key: the CLI must surface the status/message
+    // while redacting the secret.
+    mock.mount(
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(500).set_body_json(serde_json::json!({
+                "error": {"message": format!("bad key {live_key}")}
+            }))),
+    );
+
+    let output = home
+        .cmd()
+        .env(KEY_ENV, live_key)
+        .args(ask_args(&target, &[]))
+        .output()
+        .expect("run ask");
+    assert!(!output.status.success(), "provider 500 must fail");
+    assert_eq!(
+        output.status.code(),
+        Some(4),
+        "provider failure must exit 4, got {:?}: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "errors go to stderr, stdout must be empty, got: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("500"),
+        "stderr must name the status, got: {stderr}"
+    );
+    assert!(
+        !stderr.contains(live_key),
+        "stderr must never leak the key, got: {stderr}"
+    );
+}
+
+#[test]
+fn ask_missing_cloud_key_hints_setup() {
+    let home = TestHome::new();
+    // Cloud provider whose env key is absent.
+    home.write_mock_provider(
+        "openai",
+        "https://api.example.com/v1",
+        "gpt-x",
+        "WIT_TEST_MISSING_KEY_XYZ",
+    );
+    let target = home.work_file("a.txt", "hello context");
+
+    let output = home
+        .cmd()
+        .env_remove("WIT_TEST_MISSING_KEY_XYZ")
+        .args(ask_args(&target, &[]))
+        .output()
+        .expect("run ask");
+    assert!(!output.status.success(), "ask with no key must fail");
+    assert_eq!(
+        output.status.code(),
+        Some(4),
+        "missing cloud key is a secret error and must exit 4, got {:?}: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "errors go to stderr, stdout must be empty, got: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("what-is-this setup"),
+        "stderr must hint at `what-is-this setup`, got: {stderr}"
+    );
+}
+
+#[test]
+fn ask_invalid_config_exits_3() {
+    let home = TestHome::new();
+    home.write_config("default_provider = \"ghost\"\n");
+    let target = home.work_file("a.txt", "hello context");
+
+    let output = home
+        .cmd()
+        .args(ask_args(&target, &[]))
+        .output()
+        .expect("run ask");
+    assert!(
+        !output.status.success(),
+        "ask with an invalid config must fail"
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "config failure must exit 3, got {:?}: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

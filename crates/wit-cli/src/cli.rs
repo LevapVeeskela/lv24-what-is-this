@@ -35,6 +35,36 @@ pub enum Command {
         #[command(subcommand)]
         action: ConfigAction,
     },
+    /// Inspect providers and cached model lists.
+    Providers {
+        /// Provider action to run.
+        #[command(subcommand)]
+        action: ProvidersAction,
+    },
+    /// Check the configuration, keys and (optionally) the network.
+    Doctor {
+        /// Also check that each provider's model endpoint is reachable.
+        #[arg(long)]
+        network: bool,
+    },
+    /// Ask a question about the selected files or directories.
+    Ask {
+        /// Question to answer.
+        #[arg(short, long, value_name = "QUESTION")]
+        question: String,
+        /// Provider id (defaults to the configured default provider).
+        #[arg(long, value_name = "ID")]
+        provider: Option<String>,
+        /// Model id (defaults to the provider's model).
+        #[arg(long, value_name = "MODEL")]
+        model: Option<String>,
+        /// Print exactly one JSON object instead of streaming text.
+        #[arg(long)]
+        json: bool,
+        /// Files or directories to ask about.
+        #[arg(value_name = "PATH", num_args(1..))]
+        paths: Vec<PathBuf>,
+    },
 }
 
 /// `config` subcommand actions.
@@ -61,4 +91,27 @@ pub enum ConfigAction {
     Validate,
     /// Open the user config file in `$VISUAL`/`$EDITOR` (`notepad.exe` on Windows).
     Edit,
+}
+
+/// `providers` subcommand actions.
+#[derive(Debug, Subcommand)]
+pub enum ProvidersAction {
+    /// List configured providers and their key state (never prints secrets).
+    List,
+    /// Print cached model ids for a provider (`--refresh` refetches).
+    Models {
+        /// Provider id.
+        id: String,
+        /// Ignore the cache and refetch from the network.
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Check that a provider is reachable (`--chat` sends a test prompt).
+    Test {
+        /// Provider id.
+        id: String,
+        /// Send `Reply with exactly: OK` and print the answer.
+        #[arg(long)]
+        chat: bool,
+    },
 }

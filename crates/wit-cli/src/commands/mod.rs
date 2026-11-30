@@ -2,8 +2,11 @@
 
 //! Subcommand implementations.
 
+pub mod ask;
 pub mod common;
 pub mod config;
+pub mod doctor;
+pub mod providers;
 
 use crate::cli::{Cli, Command};
 
@@ -11,5 +14,24 @@ use crate::cli::{Cli, Command};
 pub async fn dispatch(cli: &Cli) -> wit_core::Result<()> {
     match &cli.command {
         Command::Config { action } => config::run(action, cli).await,
+        Command::Providers { action } => providers::run(action, cli).await,
+        Command::Doctor { network } => doctor::run(cli, *network).await,
+        Command::Ask {
+            question,
+            provider,
+            model,
+            json,
+            paths,
+        } => {
+            ask::run(
+                question,
+                provider.as_deref(),
+                model.as_deref(),
+                *json,
+                paths,
+                cli,
+            )
+            .await
+        }
     }
 }
