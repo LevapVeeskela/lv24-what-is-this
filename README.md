@@ -39,7 +39,7 @@ Check the installation:
 
 ```sh
 what-is-this --version
-what-is-this config validate   # needs a config; see below (exit 3 when none exists)
+what-is-this config validate   # exit 0 with built-in defaults; exit 3 only when the config is invalid
 ```
 
 ## Setup
@@ -65,8 +65,8 @@ what-is-this setup --preset openai --provider openai --model gpt-4o --key-env OP
 `setup` prints exactly two lines on success (what was saved, and the next step).
 Without `--skip-verify` it fetches the provider's model list to verify the model;
 with it, the model is kept as-is. `--no-menu` skips refreshing the secret-free menu
-cache. On Windows the success output ends with `Next: run \`what-is-this doctor\` to
-verify the setup`.
+cache. The success output ends with
+`Next: run \`what-is-this doctor\` to verify the setup` on every platform.
 
 ### Provider presets
 
@@ -77,7 +77,7 @@ Built in (`setup --preset <id>`):
 | `openai` | `openai_compat` | `https://api.openai.com/v1` | `env:OPENAI_API_KEY` |
 | `anthropic` | `anthropic` | `https://api.anthropic.com/v1` | `env:ANTHROPIC_API_KEY` |
 | `gemini` | `gemini` | `https://generativelanguage.googleapis.com/v1beta` | `env:GEMINI_API_KEY` |
-| `openrouter` | `openai_compat` | `https://api.openrouter.ai/api/v1` | `env:OPENROUTER_API_KEY` |
+| `openrouter` | `openai_compat` | `https://openrouter.ai/api/v1` | `env:OPENROUTER_API_KEY` |
 | `groq` | `openai_compat` | `https://api.groq.com/openai/v1` | `env:GROQ_API_KEY` |
 | `mistral` | `openai_compat` | `https://api.mistral.ai/v1` | `env:MISTRAL_API_KEY` |
 | `deepseek` | `openai_compat` | `https://api.deepseek.com/v1` | `env:DEEPSEEK_API_KEY` |
@@ -164,15 +164,17 @@ api_key = "keyring"            # OS keychain, service by.lv24.what-is-this
 - A GUI or service launched from Explorer/the OS may not see variables exported in a
   terminal: for the CLI and MCP, env keys work; `doctor` reports
   `env var not visible to this process` when one is missing.
-- `WIT_KEYRING_DISABLED=1` disables keychain access. It is a **test/CI seam**, not a
-  user feature — never set it in production.
+- `WIT_KEYRING_DISABLED=1` disables keychain access: reads resolve to no key and
+  `setup --api-key-stdin` refuses to store one. It is a **test/CI seam**, not a user
+  feature — never set it in production.
 
 ## MCP clients
 
 Point your client at the `mcp` subcommand (or the standalone `what-is-this-mcp`
 binary, which takes only `--config <FILE>`). Stdout is protocol-only; diagnostics go
-to stderr. Four read-only tools: `wit_ask`, `wit_list_providers`, `wit_list_models`,
-`wit_context_preview` (see `docs/mcp.md` for exact schemas).
+to stderr. Four tools: `wit_ask`, `wit_list_providers`, `wit_list_models`,
+`wit_context_preview` (see `docs/mcp.md` for exact schemas). All are read-only except
+the model-list cache that `wit_list_models` refreshes.
 
 Claude Code (`.claude.json` / MCP settings):
 

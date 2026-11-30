@@ -170,12 +170,14 @@ what-is-this doctor --network
 what-is-this ask -q <QUESTION> [--provider ID] [--model MODEL] [--json] [PATH]...
 ```
 
-At least one `PATH` is required (files and/or directories; exit `2` when missing).
+At least one `PATH` is required (clap usage error, exit `2` when missing).
 Provider resolution: `--provider` or `default_provider`, else the single configured
 provider; ambiguous/dangling exits `3`. A cloud provider with no key exits `4`;
 loopback providers proceed keyless. Context is built with `walk` + `assemble`
-(secret-looking and binary files skipped with reasons, budgets applied); when every
-item is skipped the command exits `5` without touching the network.
+(secret-looking and binary files skipped with reasons, budgets applied). Directly
+selected files that are all skipped exit `5` without touching the network; a selected
+directory is still usable when every file inside it is skipped — the answer is built
+from the tree and skip reasons, with no file contents sent.
 
 - Plain mode: streams answer deltas to stdout (flushed), then a final newline.
   Errors after partial output go to stderr; the exit code still reflects the failure.
@@ -222,8 +224,10 @@ The standalone `what-is-this-mcp [--config <FILE>]` binary serves the same tools
 
 ## Environment variables
 
+Besides the global `--config <FILE>` flag (not an environment variable), the process
+reads:
+
 | Variable | Effect |
 |---|---|
-| `--config <FILE>` | Highest precedence: use this exact config file (cache in `<parent>/cache`). |
 | `WIT_CONFIG_DIR` | Config root: `<dir>/config.toml`, cache in `<dir>/cache`. Empty/unset → platform discovery. |
-| `WIT_KEYRING_DISABLED` | Truthy (`1`/`true`/`yes`/`on`, any case) disables OS-keychain access. **Test/CI seam, not a user feature** — never set in production. Keyring sources resolve to "no key" / `keyring (unavailable)`. |
+| `WIT_KEYRING_DISABLED` | Truthy (`1`/`true`/`yes`/`on`, any case) disables OS-keychain access: reads resolve to "no key" / `keyring (unavailable)`, and `setup --api-key-stdin` refuses to store a key. **Test/CI seam, not a user feature** — never set in production. |

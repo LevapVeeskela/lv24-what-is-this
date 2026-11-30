@@ -10,17 +10,20 @@ Two entry points serve the same four tools:
   accepted; `--help`/`-h` prints `usage: what-is-this-mcp [--config <FILE>]` to
   stderr and exits `0`; any other argument exits `1`.
 
-Both load the layered config (`--config` > `WIT_CONFIG_DIR` > platform dirs >
-project overlay) and validate it before serving (fail fast, exit `3` on invalid
-config). Transport is stdio: **stdout carries only JSON-RPC**; all diagnostics and
+Both load the layered config (`--config` > `WIT_CONFIG_DIR` > platform dirs; a project
+overlay is merged on top of the chosen base file) and validate it before serving. The
+`mcp` subcommand fails fast with exit `3` on an invalid config; the standalone binary
+reports argument, config and startup errors with exit `1` (usage/`--help` exits `0`).
+Transport is stdio: **stdout carries only JSON-RPC**; all diagnostics and
 logs go to stderr. Malformed or missing tool parameters are rejected before the
 handler runs and come back as a tool-level error result (`isError: true`, message
 `failed to deserialize parameters: …`); unknown tools and protocol violations remain
 JSON-RPC errors. Tool-level failures (unknown provider, missing key, network error,
 no usable context) surface as `isError` results (`Err(String)`), never as crashes.
 
-Config validation happens once at startup; there is no config mutation and no key
-access through MCP in v1 — tools only report key *presence* (`has_key`), never values.
+Config validation happens once at startup; there is no config or key mutation through
+MCP in v1. Keys are resolved in memory only to call the provider; tools expose key
+*presence* (`has_key`), never values.
 
 ## Tools
 
