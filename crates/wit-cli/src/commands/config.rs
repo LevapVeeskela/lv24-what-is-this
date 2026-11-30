@@ -5,9 +5,11 @@
 //! Notes on the contract (Task 12 brief + advisor rulings):
 //!
 //! - `path` never loads or validates the config, so it works on broken setups.
-//! - `show`/`get`/`set`/`validate` validate the merged config; `get` prints
-//!   scalars unquoted (strings without quotes) and tables/arrays as a TOML
-//!   fragment, with no extra lines on stdout.
+//! - `show`/`get` print the merged config without validating, so a broken
+//!   config (e.g. a dangling `default_provider`) can still be inspected
+//!   (TOML parse errors still fail); `set`/`validate` validate, and `get`
+//!   prints scalars unquoted (strings without quotes) and tables/arrays as
+//!   a TOML fragment, with no extra lines on stdout.
 //! - `set` edits the user file with `toml_edit` (comments and formatting are
 //!   preserved), parses the value as a TOML scalar when possible and falls
 //!   back to a quoted string, validates before writing, and writes atomically.
@@ -49,20 +51,20 @@ fn cmd_path(cli: &Cli) -> wit_core::Result<()> {
     Ok(())
 }
 
-/// Print the resolved (merged) config as TOML.
+/// Print the resolved (merged) config as TOML, without validating so a
+/// broken config can still be inspected (parse errors still fail).
 fn cmd_show(cli: &Cli) -> wit_core::Result<()> {
     let (_, loaded) = common::load_config(cli)?;
-    loaded.config.validate()?;
     let json = serde_json::to_value(&loaded.config)?;
     let doc = json_to_doc(&json)?;
     print!("{doc}");
     Ok(())
 }
 
-/// Print one dotted key: scalars unquoted, tables/arrays as a TOML fragment.
+/// Print one dotted key without validating, so a broken config can still be
+/// inspected: scalars unquoted, tables/arrays as a TOML fragment.
 fn cmd_get(cli: &Cli, key: &str) -> wit_core::Result<()> {
     let (_, loaded) = common::load_config(cli)?;
-    loaded.config.validate()?;
     let json = serde_json::to_value(&loaded.config)?;
     let target = lookup_key(&json, key)?;
     match target {
@@ -100,21 +102,21 @@ fn cmd_set(cli: &Cli, key: &str, value: &str) -> wit_core::Result<()> {
     insert_dotted(doc.as_table_mut(), key, &parts, parse_set_value(value))?;
     let edited_json = item_to_json(&Item::Table(doc.as_table().clone()));
     // Format-preserving minimal write when the edited file stands alone;
-    // otherwise complete missing tables from defaults (fresh/minimal files)
-    // and write the completed document.
+    // otherwise complete only the edited top-level section from defaults
+    // (fresh/minimal files) and write the document, preserving the rest of
+    // the file (comments, formatting, other tables).
     let standalone_valid = serde_json::from_value::<Config>(edited_json.clone())
         .is_ok_and(|cfg| cfg.validate().is_ok());
     let bytes_to_write: Vec<u8> = if standalone_valid {
         doc.to_string().into_bytes()
     } else {
-        let defaults_json = serde_json::to_value(Config::default())?;
-        let merged_json = deep_merge(defaults_json, edited_json);
-        let candidate: Config = serde_json::from_value(merged_json).map_err(|e| {
+        complete_section(&mut doc, parts[0])?;
+        let completed_json = item_to_json(&Item::Table(doc.as_table().clone()));
+        let candidate: Config = serde_json::from_value(completed_json).map_err(|e| {
             WitError::Config(format!("invalid config in {}: {e}", user_path.display()))
         })?;
         candidate.validate()?;
-        let full_json = serde_json::to_value(&candidate)?;
-        json_to_doc(&full_json)?.to_string().into_bytes()
+        doc.to_string().into_bytes()
     };
     let previous = existed.then(|| raw.into_bytes());
     atomic_write(&user_path, &bytes_to_write)?;
@@ -214,17 +216,16 @@ fn read_user_file(path: &Path) -> wit_core::Result<String> {
     }
 }
 
-/// Parse a `set` value: a TOML scalar when the text round-trips exactly as
-/// one, otherwise a plain (quoted on write) string.
+/// Parse a `set` value: a TOML integer, float, bool or quoted string when
+/// the text round-trips exactly as one, otherwise a plain (quoted on write)
+/// string. Datetimes are deliberately excluded: no config field is a
+/// datetime, and a bare `2026-11-30` written as a datetime literal would
+/// parse for validation yet fail to load as a string field afterwards.
 fn parse_set_value(raw: &str) -> Value {
     let trimmed = raw.trim();
     if !trimmed.is_empty()
         && let Ok(parsed) = trimmed.parse::<Value>()
-        && (parsed.is_integer()
-            || parsed.is_float()
-            || parsed.is_bool()
-            || parsed.is_str()
-            || parsed.is_datetime())
+        && (parsed.is_integer() || parsed.is_float() || parsed.is_bool() || parsed.is_str())
         && parsed.to_string() == trimmed
     {
         return parsed;
@@ -250,6 +251,65 @@ fn insert_dotted(
         _ => Err(WitError::Config(format!(
             "cannot set {full_key:?}: {head:?} is not a table"
         ))),
+    }
+}
+
+/// Complete only the edited top-level `section` in `doc` from defaults.
+///
+/// Whole missing tables are filled with [`Default`]; fields inside a present
+/// table are required, so a partial section (e.g. a lone
+/// `context.max_files` in a fresh file) cannot stand alone. Filling just
+/// the edited section keeps the rest of the file (comments, formatting,
+/// other tables) untouched, unlike regenerating the whole document.
+fn complete_section(doc: &mut DocumentMut, section: &str) -> wit_core::Result<()> {
+    let defaults_json = serde_json::to_value(Config::default())?;
+    let Json::Object(defaults_map) = &defaults_json else {
+        return Err(WitError::Config(
+            "internal error: config defaults are not a table".to_string(),
+        ));
+    };
+    let Some(default_section) = defaults_map.get(section) else {
+        return Ok(()); // Unknown top-level key: validation below reports it.
+    };
+    if !default_section.is_object() {
+        return Ok(()); // Scalars/options (`version`, `default_provider`): nothing to fill.
+    }
+    let edited_json = item_to_json(&Item::Table(doc.as_table().clone()));
+    let edited_section = edited_json.get(section).cloned().unwrap_or(Json::Null);
+    if !edited_section.is_object() {
+        return Ok(()); // Non-table overlay (e.g. `context = 5`): validation rejects it.
+    }
+    let merged = deep_merge(default_section.clone(), edited_section);
+    let Json::Object(merged_map) = &merged else {
+        return Ok(());
+    };
+    let slot = doc
+        .as_table_mut()
+        .entry(section)
+        .or_insert(Item::Table(Table::new()));
+    let Item::Table(table) = slot else {
+        return Ok(());
+    };
+    complete_table(table, merged_map);
+    Ok(())
+}
+
+/// Fill keys missing from `table` with their already-merged defaults,
+/// recursing into nested tables; present user values (and their
+/// formatting) always win.
+fn complete_table(table: &mut Table, merged: &serde_json::Map<String, Json>) {
+    for (key, value) in merged {
+        match table.get_mut(key) {
+            None => {
+                table.insert(key, json_to_item_block(value));
+            }
+            Some(Item::Table(inner)) => {
+                if let Json::Object(nested) = value {
+                    complete_table(inner, nested);
+                }
+            }
+            Some(_) => {}
+        }
     }
 }
 
@@ -551,6 +611,56 @@ mod tests {
     }
 
     #[test]
+    fn date_like_values_parse_as_strings_and_load() {
+        for raw in [
+            "2026-11-30",
+            "2026-11-30T12:00:00Z",
+            "2026-11-30T12:00:00+03:00",
+        ] {
+            let value = parse_set_value(raw);
+            assert_eq!(value.as_str(), Some(raw), "{raw}");
+            assert!(!value.is_datetime(), "{raw} must not be a datetime");
+        }
+        // A date-like model written via `set` stays a quoted string in
+        // TOML, so the file loads back as a string field instead of
+        // bricking on a datetime literal.
+        let mut cfg = Config::default();
+        cfg.providers.insert("openai".to_string(), valid_provider());
+        cfg.default_provider = Some("openai".to_string());
+        let json = serde_json::to_value(&cfg).expect("config serializes");
+        let mut doc = json_to_doc(&json).expect("doc renders");
+        insert_dotted(
+            doc.as_table_mut(),
+            "providers.openai.model",
+            &["providers", "openai", "model"],
+            parse_set_value("2026-11-30"),
+        )
+        .expect("insert works");
+        let rendered = doc.to_string();
+        assert!(
+            rendered.contains(r#"model = "2026-11-30""#),
+            "date-like model must be quoted, got:\n{rendered}"
+        );
+        let reparsed: DocumentMut = rendered.parse().expect("rendered output is TOML");
+        assert_eq!(
+            reparsed["providers"]["openai"]["model"].as_str(),
+            Some("2026-11-30"),
+            "{rendered}"
+        );
+        assert!(
+            reparsed["providers"]["openai"]["model"]
+                .as_datetime()
+                .is_none(),
+            "{rendered}"
+        );
+        let back: Config =
+            serde_json::from_value(item_to_json(&Item::Table(reparsed.as_table().clone())))
+                .expect("edited config parses");
+        back.validate().expect("edited config validates");
+        assert_eq!(back.providers["openai"].model, "2026-11-30");
+    }
+
+    #[test]
     fn dotted_insert_creates_tables_and_rejects_non_tables() {
         let mut doc = "".parse::<DocumentMut>().expect("empty doc parses");
         insert_dotted(
@@ -647,5 +757,40 @@ mod tests {
             Some(7),
             "{completed}"
         );
+    }
+
+    #[test]
+    fn set_completion_is_section_scoped() {
+        let raw = "# keep me\n[ui]\nlocale = \"ru\"\ntheme = \"dark\"\n";
+        let mut doc: DocumentMut = raw.parse().expect("fixture parses");
+        insert_dotted(
+            doc.as_table_mut(),
+            "context.max_files",
+            &["context", "max_files"],
+            parse_set_value("7"),
+        )
+        .expect("insert works");
+        // A lone partial table cannot stand alone ...
+        let edited = item_to_json(&Item::Table(doc.as_table().clone()));
+        assert!(serde_json::from_value::<Config>(edited).is_err());
+        // ... but section-scoped completion fixes just that section.
+        complete_section(&mut doc, "context").expect("completion works");
+        let rendered = doc.to_string();
+        assert!(rendered.contains("# keep me"), "{rendered}");
+        assert!(rendered.contains("locale = \"ru\""), "{rendered}");
+        assert!(rendered.contains("theme = \"dark\""), "{rendered}");
+        let reparsed: DocumentMut = rendered.parse().expect("completed output is TOML");
+        assert_eq!(
+            reparsed["context"]["max_files"].as_integer(),
+            Some(7),
+            "{rendered}"
+        );
+        let cfg: Config =
+            serde_json::from_value(item_to_json(&Item::Table(reparsed.as_table().clone())))
+                .expect("completed config parses");
+        assert_eq!(cfg.context.max_files, 7);
+        assert_eq!(cfg.ui.locale, "ru");
+        assert_eq!(cfg.ui.theme, "dark");
+        cfg.validate().expect("completed config validates");
     }
 }

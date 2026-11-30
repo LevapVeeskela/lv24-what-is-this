@@ -287,3 +287,272 @@ fn config_get_missing_key_fails_with_clear_error() {
         "stderr must name the missing key, got: {stderr}"
     );
 }
+
+// --- Task 12 review regression pins (Important fixes + behaviours) ---
+//
+// These tests pin the review fixes; they are written from the brief/spec,
+// not from the pre-fix implementation.
+
+#[test]
+fn set_datetime_like_value_stays_a_string_and_config_loads() {
+    let home = TestHome::new();
+    home.write_valid_provider("openai", "gpt-4o");
+
+    // A date-shaped value must be stored as a string, not a TOML datetime.
+    home.cmd()
+        .args(["config", "set", "providers.openai.model", "2026-11-30"])
+        .assert()
+        .success()
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::is_empty());
+
+    // The resulting file must still load: validation passes ...
+    home.cmd().args(["config", "validate"]).assert().success();
+
+    // ... and the value reads back verbatim.
+    home.cmd()
+        .args(["config", "get", "providers.openai.model"])
+        .assert()
+        .success()
+        .stdout(predicate::str::diff("2026-11-30\n"))
+        .stderr(predicate::str::is_empty());
+
+    let raw = std::fs::read_to_string(home.config_file()).expect("read back config.toml");
+    let doc = parse_toml(&raw, "config.toml after datetime-like set");
+    assert_eq!(
+        doc["providers"]["openai"]["model"].as_str(),
+        Some("2026-11-30"),
+        "datetime-like value must stay a TOML string, got:\n{raw}"
+    );
+}
+
+#[test]
+fn show_and_get_inspect_an_invalid_config() {
+    let home = TestHome::new();
+    home.write_config("default_provider = \"missing\"\n");
+
+    // Inspection does not validate: `show` succeeds and shows the value.
+    let output = home
+        .cmd()
+        .args(["config", "show"])
+        .output()
+        .expect("run config show");
+    assert!(
+        output.status.success(),
+        "config show must succeed on an invalid config"
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "show must not log to stderr, got: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let _doc = parse_toml(&stdout, "config show output on invalid config");
+    assert!(
+        stdout.contains("missing"),
+        "show must surface the configured value, got:\n{stdout}"
+    );
+
+    // ... and so does `get` for the offending scalar.
+    home.cmd()
+        .args(["config", "get", "default_provider"])
+        .assert()
+        .success()
+        .stdout(predicate::str::diff("missing\n"))
+        .stderr(predicate::str::is_empty());
+
+    // Validation still rejects the same file with exit code 3.
+    home.cmd()
+        .args(["config", "validate"])
+        .assert()
+        .failure()
+        .code(3)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("missing"));
+}
+
+#[test]
+fn set_preserves_comments_when_target_section_is_absent() {
+    let home = TestHome::new();
+    home.write_config(
+        "# keep me: hand-tuned providers\n\
+         default_provider = \"openai\"\n\
+         \n\
+         [providers.openai]\n\
+         kind = \"openai_compat\"\n\
+         label = \"Test\"\n\
+         base_url = \"https://api.example.com/v1\"\n\
+         model = \"gpt-4o\"\n\
+         api_key = \"none\"\n",
+    );
+
+    home.cmd()
+        .args(["config", "set", "context.max_files", "9"])
+        .assert()
+        .success()
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::is_empty());
+
+    let raw = std::fs::read_to_string(home.config_file()).expect("read back config.toml");
+    assert!(
+        raw.contains("# keep me: hand-tuned providers"),
+        "set must preserve comments, got:\n{raw}"
+    );
+    let doc = parse_toml(&raw, "config.toml after set with absent section");
+    assert_eq!(
+        doc["context"]["max_files"].as_integer(),
+        Some(9),
+        "context.max_files must be 9, got:\n{raw}"
+    );
+    // The touched section is completed from defaults so the file loads ...
+    assert_eq!(
+        doc["context"]["max_file_bytes"].as_integer(),
+        Some(131_072),
+        "context must be completed from defaults, got:\n{raw}"
+    );
+    // ... but untouched sections stay absent (defaults apply at load).
+    for section in ["[ui]", "[menu]", "[update]"] {
+        assert!(
+            !raw.contains(section),
+            "only the context section may be completed, found {section} in:\n{raw}"
+        );
+    }
+    // Pre-existing values survive the completion.
+    assert_eq!(
+        doc["providers"]["openai"]["model"].as_str(),
+        Some("gpt-4o"),
+        "provider entry must survive, got:\n{raw}"
+    );
+
+    home.cmd().args(["config", "validate"]).assert().success();
+    home.cmd()
+        .args(["config", "get", "context.max_files"])
+        .assert()
+        .success()
+        .stdout(predicate::str::diff("9\n"))
+        .stderr(predicate::str::is_empty());
+}
+
+#[test]
+fn failed_set_leaves_file_byte_identical() {
+    let home = TestHome::new();
+    home.write_valid_provider("openai", "gpt-4o");
+    let before = std::fs::read(home.config_file()).expect("read config.toml fixture");
+
+    // Setting a key under an unknown provider cannot validate: exit 3,
+    // nothing on stdout (errors go to stderr).
+    home.cmd()
+        .args(["config", "set", "providers.missing.model", "x"])
+        .assert()
+        .failure()
+        .code(3)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::is_empty().not());
+
+    let after = std::fs::read(home.config_file()).expect("read config.toml");
+    assert_eq!(
+        before, after,
+        "a failed set must leave the config file byte-identical"
+    );
+
+    // No atomic-write temp leftovers may remain in the config dir.
+    let leftovers: Vec<_> = std::fs::read_dir(home.root())
+        .expect("read config dir")
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path() != home.config_file())
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "no temp files may remain after a failed set, found: {leftovers:?}"
+    );
+}
+
+#[test]
+fn get_table_prints_fragment() {
+    let home = TestHome::new();
+    home.write_valid_provider("openai", "gpt-4o");
+
+    let output = home
+        .cmd()
+        .args(["config", "get", "context"])
+        .output()
+        .expect("run config get context");
+    assert!(
+        output.status.success(),
+        "config get for a table must succeed"
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "get must not log to stderr, got: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("max_files"),
+        "table fragment must contain max_files, got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("extra_ignore"),
+        "table fragment must contain extra_ignore, got:\n{stdout}"
+    );
+}
+
+#[test]
+fn set_into_existing_section_preserves_comments() {
+    let home = TestHome::new();
+    home.write_config(
+        "# context tuning below\n\
+         \n\
+         [context]\n\
+         max_file_bytes = 131072\n\
+         max_total_bytes = 1048576\n\
+         max_files = 500\n\
+         use_gitignore = true\n\
+         follow_symlinks = false\n\
+         skip_secret_files = true\n\
+         extra_ignore = [\".git\"]\n\
+         \n\
+         # provider section\n\
+         [providers.openai]\n\
+         kind = \"openai_compat\"\n\
+         label = \"Test\"\n\
+         base_url = \"https://api.example.com/v1\"\n\
+         model = \"gpt-4o\"\n\
+         api_key = \"none\"\n",
+    );
+
+    home.cmd()
+        .args(["config", "set", "context.max_files", "9"])
+        .assert()
+        .success()
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::is_empty());
+
+    let raw = std::fs::read_to_string(home.config_file()).expect("read back config.toml");
+    assert!(
+        raw.contains("# context tuning below"),
+        "set must keep the section comment, got:\n{raw}"
+    );
+    assert!(
+        raw.contains("# provider section"),
+        "set must keep unrelated comments, got:\n{raw}"
+    );
+    let doc = parse_toml(&raw, "config.toml after in-section set");
+    assert_eq!(
+        doc["context"]["max_files"].as_integer(),
+        Some(9),
+        "context.max_files must be 9, got:\n{raw}"
+    );
+    assert_eq!(
+        doc["context"]["max_file_bytes"].as_integer(),
+        Some(131_072),
+        "sibling values must survive, got:\n{raw}"
+    );
+    assert_eq!(
+        doc["providers"]["openai"]["model"].as_str(),
+        Some("gpt-4o"),
+        "provider entry must survive, got:\n{raw}"
+    );
+
+    home.cmd().args(["config", "validate"]).assert().success();
+}
