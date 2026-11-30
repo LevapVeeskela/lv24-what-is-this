@@ -3,7 +3,7 @@
 //! Command-line surface for `what-is-this`.
 //!
 //! The binary takes a global `--config <FILE>` override plus one subcommand:
-//! `config`, `providers`, `doctor` or `ask`.
+//! `setup`, `config`, `providers`, `doctor`, `ask` or `mcp`.
 
 use std::path::PathBuf;
 
@@ -50,6 +50,9 @@ pub enum Command {
         #[arg(long)]
         network: bool,
     },
+    /// Serve the MCP server over stdio (`wit_ask`, `wit_list_providers`,
+    /// `wit_list_models`, `wit_context_preview`).
+    Mcp,
     /// Ask a question about the selected files or directories.
     Ask {
         /// Question to answer.

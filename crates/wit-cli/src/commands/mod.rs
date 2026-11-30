@@ -6,6 +6,7 @@ pub mod ask;
 pub mod common;
 pub mod config;
 pub mod doctor;
+pub mod mcp;
 pub mod providers;
 pub mod setup;
 
@@ -18,6 +19,7 @@ pub async fn dispatch(cli: &Cli) -> wit_core::Result<()> {
         Command::Config { action } => config::run(action, cli).await,
         Command::Providers { action } => providers::run(action, cli).await,
         Command::Doctor { network } => doctor::run(cli, *network).await,
+        Command::Mcp => mcp::run(cli).await,
         Command::Ask {
             question,
             provider,
