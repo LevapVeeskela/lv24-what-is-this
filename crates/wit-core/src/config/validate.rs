@@ -43,6 +43,15 @@ impl Config {
                     provider.base_url
                 ))
             })?;
+            if !url.username().is_empty()
+                || url.password().is_some()
+                || url.query().is_some()
+                || url.fragment().is_some()
+            {
+                return Err(WitError::Config(format!(
+                    "provider {id:?}: base_url must not contain userinfo, query or fragment"
+                )));
+            }
             match url.scheme() {
                 "https" => {
                     if url.host_str().is_none_or(str::is_empty) {
@@ -232,6 +241,27 @@ mod tests {
                         ApiKeySource::Env("9BAD".to_string());
                 }),
             ),
+            (
+                "userinfo in base_url",
+                config_with(|c| {
+                    c.providers.get_mut("good").unwrap().base_url =
+                        "https://user:secret-token@example.com/v1".to_string();
+                }),
+            ),
+            (
+                "query in base_url",
+                config_with(|c| {
+                    c.providers.get_mut("good").unwrap().base_url =
+                        "https://api.example.com/v1?key=secret-token".to_string();
+                }),
+            ),
+            (
+                "fragment in base_url",
+                config_with(|c| {
+                    c.providers.get_mut("good").unwrap().base_url =
+                        "https://api.example.com/v1#frag".to_string();
+                }),
+            ),
         ];
         for (name, cfg) in cases {
             assert!(cfg.validate().is_err(), "case {name} must fail validation");
@@ -247,6 +277,28 @@ mod tests {
                 c.providers.get_mut("good").unwrap().base_url = url.to_string();
             });
             assert!(cfg.validate().is_ok(), "url {url} must validate");
+        }
+    }
+
+    #[test]
+    fn base_url_with_userinfo_query_or_fragment_never_echoes_url() {
+        for url in [
+            "https://user:secret-token@example.com/v1",
+            "https://api.example.com/v1?key=secret-token",
+            "https://api.example.com/v1#frag",
+        ] {
+            let cfg = config_with(|c| {
+                c.providers.get_mut("good").unwrap().base_url = url.to_string();
+            });
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("must not contain userinfo, query or fragment"),
+                "unexpected message for {url}: {err}"
+            );
+            assert!(
+                !err.contains("secret-token"),
+                "error must not echo the raw URL for {url}: {err}"
+            );
         }
     }
 }

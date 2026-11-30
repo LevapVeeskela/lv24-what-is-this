@@ -65,8 +65,10 @@ pub struct CachedModels {
 /// every other provider's entry is preserved and the file is written
 /// atomically. A cache-write failure is best-effort: the fresh models are
 /// still returned with `from_cache = false`. On fetch error the stale
-/// cached entry (when any) is returned with `from_cache = true`; without a
-/// cached entry the original provider error is returned.
+/// cached entry (when any) is returned with `from_cache = true` — unless
+/// `force` is set, in which case the fetch error is returned so an explicit
+/// refresh never silently serves stale data. Without a cached entry the
+/// original provider error is returned.
 pub async fn list_models_cached(
     cfg: &ProviderConfig,
     provider_id: &str,
@@ -108,6 +110,9 @@ pub async fn list_models_cached(
             Ok((ids.into_iter().map(|id| ModelInfo { id }).collect(), false))
         }
         Err(error) => {
+            if force {
+                return Err(error);
+            }
             if let Some(entry) = stale {
                 Ok((to_model_infos(&entry), true))
             } else {
@@ -333,6 +338,39 @@ mod tests {
             ["m9"]
         );
         assert!(from_cache);
+    }
+
+    #[tokio::test]
+    async fn forced_refresh_surfaces_fetch_error() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+            .mount(&server)
+            .await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache_path = dir.path().join("models-cache.json");
+        let mut stale = fresh_file(1_000_000, &["m9"]);
+        stale.providers.get_mut("main").unwrap().fetched_at_unix = 1_000_000 - 90_000;
+        write_cache(&cache_path, &stale);
+
+        let err = list_models_cached(
+            &cfg(&server.uri()),
+            "main",
+            None,
+            &cache_path,
+            1_000_000,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, crate::error::WitError::Provider(_)),
+            "forced refresh must surface the fetch error, got: {err}"
+        );
     }
 
     #[tokio::test]

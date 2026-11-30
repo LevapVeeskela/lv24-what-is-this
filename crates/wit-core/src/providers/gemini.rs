@@ -183,13 +183,13 @@ impl GeminiProvider {
                 .await
                 .map_err(|error| http::transport_error(error, self.key.as_ref()))?;
             let Some(bytes) = chunk else { break };
-            for event in decoder.push(&bytes) {
+            for event in decoder.push(&bytes)? {
                 if handle_stream_event(&event, &tx, &mut usage, self.key.as_ref()).await? {
                     return Ok(());
                 }
             }
         }
-        for event in decoder.finish() {
+        for event in decoder.finish()? {
             if handle_stream_event(&event, &tx, &mut usage, self.key.as_ref()).await? {
                 return Ok(());
             }

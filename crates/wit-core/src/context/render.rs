@@ -25,9 +25,17 @@ const FENCE_LANGUAGES: &[&str] = &[
 ];
 
 /// Assembled prompt plus per-file accounting.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// `text` holds the full prompt (file contents included) and is therefore
+/// **never serialized or debug-printed**: [`serde`] skips it on both
+/// serialization and deserialization (a deserialized bundle starts with an
+/// empty `text`), and the manual [`std::fmt::Debug`] impl reports only
+/// `text_len` plus accounting. Use [`ContextBundle::text`] explicitly when
+/// the prompt itself is needed.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextBundle {
     /// Full prompt text: manifest, tree, then one fenced block per file.
+    #[serde(skip)]
     pub text: String,
     /// Per-file accounting in walk (path) order.
     pub files: Vec<ContextFile>,
@@ -40,6 +48,21 @@ pub struct ContextBundle {
     /// True when a file/tree was truncated to fit the budget, or the
     /// `max_files` cap dropped files.
     pub truncated: bool,
+}
+
+impl std::fmt::Debug for ContextBundle {
+    /// Debug without the prompt: `text` may embed file contents, so only
+    /// its length plus accounting metadata is shown.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ContextBundle")
+            .field("text_len", &self.text.len())
+            .field("file_count", &self.files.len())
+            .field("files", &self.files)
+            .field("total_bytes", &self.total_bytes)
+            .field("estimated_tokens", &self.estimated_tokens)
+            .field("truncated", &self.truncated)
+            .finish()
+    }
 }
 
 /// Accounting for one walked file.
@@ -924,5 +947,35 @@ mod tests {
             "\"too_many_files\""
         );
         assert_eq!(SkipReason::TooManyFiles.as_str(), "too_many_files");
+    }
+
+    #[test]
+    fn bundle_serialization_and_debug_never_leak_prompt_text() {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(&dir, "secret.txt", b"SENTINEL-CONTENT-abc123\n");
+        let cfg = ContextConfig::default();
+        let walked = walk(&[dir.path().to_path_buf()], &cfg).unwrap();
+        let bundle = assemble_defaults(&walked, &cfg);
+        assert!(
+            bundle.text.contains("SENTINEL-CONTENT-abc123"),
+            "precondition: sentinel must be in the prompt text"
+        );
+
+        let json = serde_json::to_value(&bundle).unwrap();
+        let raw = json.to_string();
+        assert!(
+            !raw.contains("SENTINEL-CONTENT-abc123"),
+            "serialized bundle must not contain file contents: {raw}"
+        );
+
+        let debug = format!("{bundle:?}");
+        assert!(
+            !debug.contains("SENTINEL-CONTENT-abc123"),
+            "Debug must not print file contents: {debug}"
+        );
+        assert!(
+            debug.contains("text_len"),
+            "Debug must report text_len instead: {debug}"
+        );
     }
 }

@@ -489,6 +489,14 @@ api_key = "keyring"
         "doctor must report the skipped fetch, got:\n{stdout}"
     );
     assert!(
+        stdout.contains("warn: provider \"cloud\": keychain unavailable, skipping network check"),
+        "the StoreUnavailable skip must be a warn:, got:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("fail:"),
+        "a keychain-unavailable skip is a warning, no fail: line expected, got:\n{stdout}"
+    );
+    assert!(
         !stdout.contains("unreachable"),
         "a skipped fetch is not an unreachable provider, got:\n{stdout}"
     );
@@ -536,6 +544,10 @@ api_key = "env:WIT_TEST_DOCTOR_NET_MISSING"
     assert!(
         combined.contains("skipping network check"),
         "doctor must report the skipped fetch, got:\n{combined}"
+    );
+    assert!(
+        combined.contains("fail: provider \"openai\": no API key, skipping network check"),
+        "the missing-key skip must stay a fail:, got:\n{combined}"
     );
     assert!(
         !combined.contains("unreachable"),

@@ -105,19 +105,27 @@ pub async fn run(cli: &Cli, network: bool) -> wit_core::Result<()> {
         for (id, cfg) in &loaded.config.providers {
             // A cloud provider known to have no key — or whose key cannot
             // be verified (broken/disabled keychain) — must not hit the
-            // network: the key failure is already reported and counted in
-            // (d) (warn for an unreachable keychain, fail for a missing
-            // key); fetching would only mislabel a 401 as "unreachable"
-            // (and flip the pinned exit 3 to 4). Local providers still
-            // attempt the fetch: they never need a key.
+            // network: the key state is already reported in (d) (warn for
+            // an unreachable keychain, fail for a missing key); fetching
+            // would only mislabel a 401 as "unreachable" (and flip the
+            // pinned exit 3 to 4). The skip itself follows the (d) level:
+            // `warn:` when the keychain is unavailable (exit stays 0),
+            // `fail:` when the key is missing (already counted in (d),
+            // exit 3). Local providers still attempt the fetch: they never
+            // need a key.
+            let state = common::key_state(cfg, id);
             let known_keyless = matches!(
-                common::key_state(cfg, id),
+                state,
                 common::KeyState::Missing
                     | common::KeyState::NoneSource
                     | common::KeyState::StoreUnavailable
             ) && !common::is_local_provider(cfg);
             if known_keyless {
-                println!("fail: provider {id:?}: no API key, skipping network check");
+                if state == common::KeyState::StoreUnavailable {
+                    println!("warn: provider {id:?}: keychain unavailable, skipping network check");
+                } else {
+                    println!("fail: provider {id:?}: no API key, skipping network check");
+                }
                 continue;
             }
             let key = common::resolve_api_key(cfg, id).unwrap_or(None);

@@ -234,7 +234,28 @@ async fn run_interactive(args: &SetupArgs, cli: &Cli) -> wit_core::Result<()> {
         headers: BTreeMap::new(),
     };
 
-    provider_cfg.model = pick_model(&provider_cfg, &provider_id, verify_key, &paths).await?;
+    // Skipped API-key prompt for a hosted provider: there is no key to
+    // authenticate the model-list fetch, so skip the network picker and
+    // take the model id as free text instead of failing with
+    // `missing_key_error`. Local providers and the key-present path keep
+    // using the network picker below.
+    let key_available = verify_key.is_some()
+        || common::resolve_api_key(&provider_cfg, &provider_id)
+            .unwrap_or(None)
+            .is_some();
+    if !key_available && !common::is_local_provider(&provider_cfg) {
+        let raw_model: String = Input::new()
+            .with_prompt("Model id")
+            .interact_text()
+            .map_err(prompt_err)?;
+        let model = raw_model.trim().to_string();
+        if model.is_empty() {
+            return Err(WitError::Config("model id must not be empty".to_string()));
+        }
+        provider_cfg.model = model;
+    } else {
+        provider_cfg.model = pick_model(&provider_cfg, &provider_id, verify_key, &paths).await?;
+    }
     save_and_finish(&paths, &provider_id, provider_cfg, args.no_menu)
 }
 
