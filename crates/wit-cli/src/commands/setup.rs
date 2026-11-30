@@ -452,7 +452,13 @@ fn save_and_finish(
         rollback_user_file(&user_path, previous);
         return Err(err);
     }
-    if !no_menu && let Err(err) = wit_core::menu::write_menu_cache(paths, &merged.config) {
+    if !no_menu
+        && let Err(err) = wit_core::menu::write_menu_cache(
+            paths,
+            &merged.config,
+            &common::key_presence(&merged.config),
+        )
+    {
         eprintln!("warn: could not refresh the menu cache: {err}");
     }
     println!(

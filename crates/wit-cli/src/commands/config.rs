@@ -145,7 +145,11 @@ fn cmd_set(cli: &Cli, key: &str, value: &str) -> wit_core::Result<()> {
     // Refresh the secret-free menu cache from the freshly reloaded
     // merged config, so project overlays are reflected. A stale cache is
     // worse than a warning, so a cache failure warns instead of failing.
-    if let Err(err) = wit_core::menu::write_menu_cache(&paths, &merged.config) {
+    if let Err(err) = wit_core::menu::write_menu_cache(
+        &paths,
+        &merged.config,
+        &common::key_presence(&merged.config),
+    ) {
         eprintln!("warn: could not refresh the menu cache: {err}");
     }
     Ok(())

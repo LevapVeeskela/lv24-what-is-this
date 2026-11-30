@@ -77,9 +77,40 @@ fn defaults_match_the_spec() {
         cfg.context.extra_ignore,
         vec![".git", "node_modules", ".venv", "target", "dist", "build"]
     );
-    assert_eq!(cfg.ui.locale, "en");
+    assert_eq!(cfg.ui.locale, "system");
     assert_eq!(cfg.update.channel, "stable");
     cfg.validate().unwrap();
+}
+
+#[test]
+fn validation_accepts_system_and_supported_locales() {
+    for locale in ["system", "en", "ru", "zh-CN"] {
+        let mut cfg = single_provider_config("a");
+        cfg.ui.locale = locale.to_string();
+        assert!(cfg.validate().is_ok(), "locale {locale:?} must validate");
+    }
+}
+
+#[test]
+fn validation_rejects_unknown_locale_with_a_clear_message() {
+    let mut cfg = single_provider_config("a");
+    cfg.ui.locale = "de".to_string();
+    let err = cfg
+        .validate()
+        .expect_err("unknown locale must fail with WitError::Config");
+    assert!(
+        matches!(err, WitError::Config(_)),
+        "unknown locale must fail with WitError::Config, got: {err}"
+    );
+    assert!(
+        err.to_string()
+            .contains("ui.locale must be system, en, ru or zh-CN"),
+        "error must name the accepted locales, got: {err}"
+    );
+    assert!(
+        err.to_string().contains("\"de\""),
+        "error must echo the rejected value, got: {err}"
+    );
 }
 
 #[test]

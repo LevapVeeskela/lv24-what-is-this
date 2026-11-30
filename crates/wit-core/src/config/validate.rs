@@ -2,6 +2,7 @@
 
 use super::model::{ApiKeySource, Config, is_valid_env_name};
 use crate::error::{Result, WitError};
+use crate::locale::SUPPORTED_LOCALES;
 
 /// Header names that must never be set explicitly (case-insensitive).
 /// `anthropic-version` is owned by the Anthropic adapter (`2023-06-01`); a
@@ -132,6 +133,12 @@ impl Config {
                  must be positive"
                     .to_string(),
             ));
+        }
+        if self.ui.locale != "system" && !SUPPORTED_LOCALES.contains(&self.ui.locale.as_str()) {
+            return Err(WitError::Config(format!(
+                "ui.locale must be system, en, ru or zh-CN, got {:?}",
+                self.ui.locale
+            )));
         }
         Ok(())
     }

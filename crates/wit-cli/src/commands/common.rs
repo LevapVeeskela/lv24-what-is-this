@@ -12,6 +12,7 @@
 //! [`KEYRING_DISABLED_ENV`] is a test/CI seam: when truthy, keyring-backed
 //! lookups never touch the OS keychain (see its docs).
 
+use std::collections::BTreeMap;
 use std::env;
 use std::future::Future;
 
@@ -212,6 +213,28 @@ fn key_state_inner(cfg: &ProviderConfig, provider_id: &str, keyring_disabled: bo
     }
 }
 
+/// Key presence per provider id for the secret-free menu cache.
+///
+/// Maps every configured provider id to whether the shell menu may invoke
+/// it: [`KeyState::Keyring`] and [`KeyState::Env`] count as present, as does
+/// [`KeyState::NoneSource`] for a local (loopback) provider that needs no
+/// key; a cloud provider configured with `none` still counts as absent
+/// (its config is invalid without a key). [`KeyState::Missing`] and
+/// [`KeyState::StoreUnavailable`] count as absent. Never exposes a value.
+pub fn key_presence(cfg: &Config) -> BTreeMap<String, bool> {
+    cfg.providers
+        .iter()
+        .map(|(id, provider)| {
+            let present = match key_state(provider, id) {
+                KeyState::Keyring | KeyState::Env(_) => true,
+                KeyState::NoneSource => is_local_provider(provider),
+                KeyState::Missing | KeyState::StoreUnavailable => false,
+            };
+            (id.clone(), present)
+        })
+        .collect()
+}
+
 /// Display label for a [`KeyState`]: source names only, never values.
 pub fn key_state_label(state: &KeyState) -> String {
     match state {
@@ -365,6 +388,50 @@ mod tests {
             matches!(err, WitError::Secret(_)),
             "missing cloud key is a secret error (exit 4), got: {err}"
         );
+    }
+
+    #[test]
+    fn key_presence_maps_key_state_to_bool() {
+        use wit_core::Config;
+
+        let mut cfg = Config::default();
+        // A cloud provider with `none` needs a key: absent.
+        cfg.providers.insert(
+            "none-cloud".to_string(),
+            ProviderConfig {
+                api_key: ApiKeySource::None,
+                ..provider_with("https://api.example.com/v1")
+            },
+        );
+        // A local keyless provider (loopback URL) is invokable: present.
+        cfg.providers.insert(
+            "none-local".to_string(),
+            ProviderConfig {
+                api_key: ApiKeySource::None,
+                ..provider_with("http://127.0.0.1:11434/v1")
+            },
+        );
+        cfg.providers.insert(
+            "missing".to_string(),
+            ProviderConfig {
+                api_key: ApiKeySource::Env("WIT_TEST_MISSING_KEY_XYZ".to_string()),
+                ..provider_with("https://api.example.com/v1")
+            },
+        );
+        cfg.providers.insert(
+            "env".to_string(),
+            ProviderConfig {
+                api_key: ApiKeySource::Env("PATH".to_string()),
+                ..provider_with("https://api.example.com/v1")
+            },
+        );
+        // PATH is always set and non-empty where tests run (see
+        // `key_state_reports_source_without_values` above).
+        let presence = key_presence(&cfg);
+        assert_eq!(presence.get("none-cloud"), Some(&false));
+        assert_eq!(presence.get("none-local"), Some(&true));
+        assert_eq!(presence.get("missing"), Some(&false));
+        assert_eq!(presence.get("env"), Some(&true));
     }
 
     #[test]

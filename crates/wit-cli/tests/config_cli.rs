@@ -253,7 +253,7 @@ fn config_show_prints_resolved_toml() {
     );
     assert_eq!(
         doc["ui"]["locale"].as_str(),
-        Some("en"),
+        Some("system"),
         "show must contain the default locale, got:\n{stdout}"
     );
 }
