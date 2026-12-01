@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { AppErrorPayload, ChatDonePayload } from "./events";
-import { APP_EVENTS } from "./events";
+import type { AppErrorPayload, ChatDonePayload, ChatReasoningPayload } from "./events";
+import { APP_EVENTS, CHAT_EVENTS } from "./events";
 
 describe("event contract", () => {
   it("uses the app:// and chat:// namespaces", () => {
@@ -9,8 +9,16 @@ describe("event contract", () => {
     expect(APP_EVENTS.openSetup).toBe("app://open-setup");
     expect(APP_EVENTS.appError).toBe("app://error");
     expect(APP_EVENTS.chatDelta).toBe("chat://delta");
+    expect(APP_EVENTS.chatReasoning).toBe("chat://reasoning");
     expect(APP_EVENTS.chatDone).toBe("chat://done");
     expect(APP_EVENTS.chatError).toBe("chat://error");
+  });
+
+  it("exposes the grouped chat event names", () => {
+    expect(CHAT_EVENTS.delta).toBe("chat://delta");
+    expect(CHAT_EVENTS.reasoning).toBe("chat://reasoning");
+    expect(CHAT_EVENTS.done).toBe("chat://done");
+    expect(CHAT_EVENTS.error).toBe("chat://error");
   });
 
   it("keeps the app and chat namespaces disjoint and complete", () => {
@@ -25,9 +33,19 @@ describe("event contract", () => {
     ]) {
       expect(name.startsWith("app://")).toBe(true);
     }
-    for (const name of [APP_EVENTS.chatDelta, APP_EVENTS.chatDone, APP_EVENTS.chatError]) {
+    for (const name of [
+      APP_EVENTS.chatDelta,
+      APP_EVENTS.chatReasoning,
+      APP_EVENTS.chatDone,
+      APP_EVENTS.chatError,
+    ]) {
       expect(name.startsWith("chat://")).toBe(true);
     }
+  });
+
+  it("keeps reasoning payloads separate from answer text", () => {
+    const payload: ChatReasoningPayload = { requestId: "r1", text: "thinking" };
+    expect(JSON.parse(JSON.stringify(payload)) as ChatReasoningPayload).toEqual(payload);
   });
 
   it("keeps app-level errors free of any request id field", () => {

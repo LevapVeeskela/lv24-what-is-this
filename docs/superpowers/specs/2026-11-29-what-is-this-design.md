@@ -338,21 +338,31 @@ Input: selected paths (files and/or folders), budgets from config, and the targe
 
 ## 10. Chat UI
 
-One small window (default 520×680, resizable, centered). No tray in v1.
+One window (default 1100×760, minimum 900×600, resizable, centered) with a ChatGPT-like
+layout: a 260 px sidebar (brand, New chat, context, providers, Settings) and a main chat column.
+No tray in v1.
 
 ```
-┌ What is this? ── OpenAI · gpt-4.1 ── 3 files · 41 KB ──────── ⚙ ┐
-│  ▸ context: src/main.rs, Cargo.toml, README.md (expand)        │
-│  You: what does this project do?                               │
-│  AI: It is a Rust CLI that …                                   │
-│                                                                │
-│  [ Ask about these files…                              ] [→]   │
-└────────────────────────────────────────────────────────────────┘
+┌ sidebar ─────────┬ main ──────────────────────────────────────────┐
+│ What is this?     │ OpenAI ▾  gpt-4.1 ▾  ⟳   3 files · 41 KB · ~14k │
+│ + New chat        │                                               │
+│ CONTEXT           │  You: what does this project do?              │
+│ 3 files · 41 KB   │  AI: It is a Rust CLI that …                  │
+│ PROVIDERS         │  ▸ Thinking… 2s / reasoning (collapsible)      │
+│ • OpenAI          │                                               │
+│   Ollama          │  [ Ask about these files…              ] [↑]   │
+│ ⚙ Settings        │  Enter — send · Shift+Enter — new line         │
+└───────────────────┴───────────────────────────────────────────────┘
 ```
 
-- Header: provider, model (switchable from the provider's model list), context size in bytes and
-  estimated tokens, gear.
-- Streaming tokens via Tauri events; stop button; markdown (no raw HTML); copy message.
+- Header/top bar: provider, model (switchable from the provider's model list), compact context
+  chips (files, bytes, estimated tokens), locale/theme. The native window title is the only
+  visible app title; no duplicated in-chat heading.
+- Context is formatted (`41 KB`, `~14k`), never raw byte/token counts. Selections over
+  ~100k estimated tokens show a subtle "large context — the answer may take longer" warning.
+- Streaming tokens via Tauri events; reasoning/thinking output (`chat://reasoning`) is shown in a
+  collapsible, timer-labelled ("Thinking… N s") block and never mixed into the answer or history.
+  Stop button; markdown (no raw HTML); copy message.
 - "New chat" resets the session. A new menu invocation **replaces** the current session: an
   in-flight stream is cancelled, the transcript is cleared, and the new selection loads. One
   window, one session in v1; selections are never merged silently. The same request-file JSON is

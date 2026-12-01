@@ -74,8 +74,15 @@ pub struct Usage {
 /// One event on a chat stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatEvent {
-    /// A slice of generated text.
+    /// A slice of generated answer text.
     Delta(String),
+    /// A slice of provider reasoning/thinking text.
+    ///
+    /// This is the model's chain-of-thought style scratch output (e.g.
+    /// OpenAI-compatible `delta.reasoning_content`), never part of the
+    /// answer: consumers must not print it as the reply or store it in
+    /// conversation history.
+    Reasoning(String),
     /// The stream finished, optionally with usage.
     Done {
         /// Token usage, when the provider reported it.

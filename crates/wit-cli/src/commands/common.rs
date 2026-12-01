@@ -278,6 +278,10 @@ pub async fn collect_stream(
                 }
                 text.push_str(&piece);
             }
+            // Reasoning is the model's scratch output, never the answer:
+            // drop it so it cannot reach stdout (plain or `--json`) and is
+            // never stored as the collected answer.
+            ChatEvent::Reasoning(_) => {}
             ChatEvent::Done { usage: done_usage } => {
                 usage = done_usage;
             }
@@ -438,5 +442,43 @@ mod tests {
                 .expect("none never errors")
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn collect_stream_keeps_only_the_answer_not_reasoning() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use wit_core::{ChatMessage, ChatRole};
+
+        let server = MockServer::start().await;
+        let sse_body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Thinking\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning\":\"Hard\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse_body),
+            )
+            .mount(&server)
+            .await;
+        let client =
+            ProviderClient::build(&provider_with(&format!("{}/v1", server.uri())), None).unwrap();
+        let req = ChatRequest {
+            model: "m".to_string(),
+            messages: vec![ChatMessage {
+                role: ChatRole::User,
+                content: "hi".to_string(),
+            }],
+            max_output_tokens: 64,
+        };
+        let (text, usage) = collect_stream(client, req, false).await.unwrap();
+        // Reasoning never reaches stdout/`--json`: only the answer is kept.
+        assert_eq!(text, "Hi");
+        assert!(usage.is_none(), "no usage chunk was sent");
     }
 }
