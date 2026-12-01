@@ -8,6 +8,10 @@
 //! exits on its own without touching the request) proves the success path,
 //! a dangling path proves the failure path (exit 3, GUI hint on stderr,
 //! empty stdout, no leftover request files).
+//!
+//! Menu-mode tests (`--provider wit-menu`) exercise the registry-fallback
+//! coalescing: a seeded sibling pending entry must be merged into the same
+//! request, and settings navigation must bypass coalescing entirely.
 
 mod common;
 
@@ -18,7 +22,7 @@ use assert_cmd::Command;
 use common::TestHome;
 use predicates::prelude::*;
 use tempfile::TempDir;
-use wit_contract::request::read_request;
+use wit_contract::request::{LaunchRequest, REQUEST_VERSION, read_request, write_request};
 
 /// Fake GUI that spawns successfully and ignores its args: `cmd.exe`
 /// starts an interactive shell on the inherited stdio (its banner/prompt
@@ -199,4 +203,94 @@ fn open_request_stdin_round_trip() {
     assert_eq!(request.provider.as_deref(), Some("transitcard"));
     assert_eq!(request.paths, vec![target]);
     assert!(!request.settings && !request.setup);
+}
+
+/// A v1 menu request (no provider): what a shell-menu process stores as its
+/// pending entry.
+fn menu_request(paths: Vec<PathBuf>) -> LaunchRequest {
+    LaunchRequest {
+        version: REQUEST_VERSION,
+        provider: None,
+        paths,
+        settings: false,
+        setup: false,
+    }
+}
+
+/// Pending entries land in a subdirectory of the request dir.
+fn pending_dir(tmp: &TempDir) -> std::path::PathBuf {
+    tmp.path().join("what-is-this").join("pending")
+}
+
+#[test]
+fn open_menu_invocation_coalesces_a_sibling_pending_entry() {
+    let home = TestHome::new();
+    let (mut cmd, tmp) = cmd_with_temp(&home);
+    let target = home.work_file("menu.txt", "hello");
+    let sibling = home.work_file("sibling.txt", "earlier");
+    // A sibling menu process (Explorer launches one per selected file)
+    // already announced its own selection.
+    write_request(&menu_request(vec![sibling.clone()]), &pending_dir(&tmp))
+        .expect("seed sibling pending entry");
+    cmd.args(["open", "--provider", "wit-menu"])
+        .arg(&target)
+        .env("WIT_GUI_PATH", fake_gui())
+        .assert()
+        .success();
+    let files = request_files(&tmp);
+    assert_eq!(files.len(), 1, "one merged request, got: {files:?}");
+    let request = read_request(&files[0]).expect("merged request is valid");
+    assert_eq!(request.provider, None, "the sentinel never reaches the GUI");
+    let mut paths = request.paths.clone();
+    paths.sort();
+    let mut expected = vec![target, sibling];
+    expected.sort();
+    assert_eq!(paths, expected, "both selections in one request");
+    let leftover: Vec<PathBuf> = fs::read_dir(pending_dir(&tmp))
+        .expect("pending dir exists")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "pending entries are consumed after the launch, got: {leftover:?}"
+    );
+}
+
+#[test]
+fn open_menu_invocation_single_selection_launches_without_provider() {
+    let home = TestHome::new();
+    let (mut cmd, tmp) = cmd_with_temp(&home);
+    let target = home.work_file("solo.txt", "only");
+    cmd.args(["open", "--provider", "wit-menu"])
+        .arg(&target)
+        .env("WIT_GUI_PATH", fake_gui())
+        .assert()
+        .success();
+    let files = request_files(&tmp);
+    assert_eq!(files.len(), 1, "one request file, got: {files:?}");
+    let request = read_request(&files[0]).expect("written request is valid");
+    assert_eq!(request.provider, None);
+    assert_eq!(request.paths, vec![target]);
+    assert!(!request.settings && !request.setup);
+}
+
+#[test]
+fn open_menu_sentinel_with_settings_is_not_intercepted() {
+    let home = TestHome::new();
+    let (mut cmd, tmp) = cmd_with_temp(&home);
+    cmd.args(["open", "--provider", "wit-menu", "--settings"])
+        .env("WIT_GUI_PATH", fake_gui())
+        .assert()
+        .success();
+    let files = request_files(&tmp);
+    assert_eq!(files.len(), 1, "one settings request, got: {files:?}");
+    let request = read_request(&files[0]).expect("written request is valid");
+    assert!(request.settings);
+    assert_eq!(request.provider.as_deref(), Some("wit-menu"));
+    assert!(
+        !pending_dir(&tmp).exists(),
+        "settings navigation never enters the coalescing path"
+    );
 }

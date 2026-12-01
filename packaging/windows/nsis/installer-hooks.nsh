@@ -11,6 +11,10 @@
 ;   title from the menu cache when present (concrete locale + all three title
 ;   sets) and falls back to English, exactly like the dev install in
 ;   `packaging/windows/msix/README.md`. No duplication, no NSIS JSON parsing.
+;   The verb command it writes is
+;   `"<cli>" open --provider wit-menu "%1"` — the sentinel provider marks a
+;   shell-menu invocation so the CLI coalesces the per-file Explorer burst
+;   into one GUI launch.
 ; - The top-level sparse-MSIX registration is deliberately NOT done here: it
 ;   needs Developer Mode (dev `-Register`) or a signed package plus one UAC
 ;   prompt, so it stays an explicit first-run/wizard/Settings action
@@ -20,9 +24,20 @@
 ;   in PREUNINSTALL while the CLI still exists; POSTUNINSTALL removes the same
 ;   HKCU keys natively so a half-removed install still uninstalls cleanly.
 ;   All uninstall steps are best-effort: return codes are ignored.
+; - Only core instructions (ExecWait/IntCmp/MessageBox) are used in the hook
+;   bodies: the hooks are `!include`d before MUI2.nsh, so LogicLib (${If})
+;   is not guaranteed to exist at insert time in every Tauri version.
 
 !macro NSIS_HOOK_POSTINSTALL
-  ExecWait '"$INSTDIR\what-is-this.exe" menu install --no-top-level'
+  ; Per-user registry fallback via the tested CLI path (HKCU, no elevation).
+  ExecWait '"$INSTDIR\what-is-this.exe" menu install --no-top-level' $0
+  ; A non-zero exit means the Explorer menu entry is missing; keep the
+  ; install valid but tell the user how to recover. `/SD IDOK` keeps silent
+  ; installs non-interactive.
+  IntCmp $0 0 wit_menu_install_ok wit_menu_install_warn wit_menu_install_warn
+wit_menu_install_warn:
+  MessageBox MB_ICONEXCLAMATION "The Explorer context menu could not be registered (what-is-this menu install exited with code $0).$\r$\nYou can retry later from the app: Settings, then Install menu." /SD IDOK
+wit_menu_install_ok:
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL

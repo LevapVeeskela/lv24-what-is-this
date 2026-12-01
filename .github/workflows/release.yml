@@ -1,0 +1,130 @@
+name: release
+# Publishes a signed release for every `v*` tag:
+#   - CLI + MCP archives per OS/arch
+#   - checksums.txt
+#   - release.json (signed by wit-release-tools) + release.json.sig
+#
+# Cost policy (spec §13): only free GitHub-hosted runners and Releases storage.
+# macOS runners are deliberately absent until phase 2 (they bill minutes even on
+# public repositories). MSIX publishing is omitted until a code-signing
+# certificate exists; the manifest schema already has a `msix` asset kind.
+on:
+  push:
+    tags:
+      - "v*"
+permissions:
+  contents: write
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build ${{ matrix.slug }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            slug: windows-x86_64
+          - os: ubuntu-latest
+            slug: linux-x86_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.95.0"
+      - uses: Swatinem/rust-cache@v2
+      - name: Build CLI and MCP
+        run: cargo build --release --locked -p wit-cli -p wit-mcp
+      - name: Package archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $files = @("target/release/what-is-this.exe", "target/release/what-is-this-mcp.exe")
+          foreach ($file in $files) {
+            if (-not (Test-Path $file)) { throw "missing build output: $file" }
+          }
+          Compress-Archive -Path $files -DestinationPath "dist/what-is-this-${{ matrix.slug }}.zip"
+      - name: Package archive (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p dist
+          test -f target/release/what-is-this
+          test -f target/release/what-is-this-mcp
+          zip -j "dist/what-is-this-${{ matrix.slug }}.zip" target/release/what-is-this target/release/what-is-this-mcp
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.slug }}
+          path: dist/*.zip
+          if-no-files-found: error
+
+  publish:
+    name: sign and publish
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.95.0"
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum ./*.zip | tee checksums.txt
+      - name: Build and sign the release manifest
+        env:
+          WIT_RELEASE_SIGNING_KEY: ${{ secrets.WIT_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${WIT_RELEASE_SIGNING_KEY:-}" ]; then
+            echo "::error::WIT_RELEASE_SIGNING_KEY is not configured; refusing to publish an unsigned release"
+            exit 1
+          fi
+          VERSION="${GITHUB_REF_NAME#v}"
+          if printf '%s' "$GITHUB_REF_NAME" | grep -q '-'; then
+            CHANNEL=beta
+          else
+            CHANNEL=stable
+          fi
+          assets=()
+          for file in dist/*.zip; do
+            name="$(basename "$file")"
+            sha="$(sha256sum "$file" | cut -d' ' -f1)"
+            case "$name" in
+              *windows*) os=windows ;;
+              *) os=linux ;;
+            esac
+            assets+=(--asset "cli,$os,x86_64,$name,https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/${name},${sha}")
+          done
+          cargo run --quiet --locked -p wit-release-tools -- \
+            manifest --version "$VERSION" --channel "$CHANNEL" --min-config-version 1 \
+            "${assets[@]}" --out dist/release.json
+          cargo run --quiet --locked -p wit-release-tools -- \
+            sign --key-env WIT_RELEASE_SIGNING_KEY \
+            --manifest dist/release.json --out dist/release.json.sig
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          prerelease=""
+          if printf '%s' "$GITHUB_REF_NAME" | grep -q '-'; then
+            prerelease="--prerelease"
+          fi
+          # `--verify-tag` guarantees the release matches the pushed tag; the
+          # repository's immutable-release setting (configured once by the
+          # owner) keeps published assets from being replaced afterwards.
+          gh release create "$GITHUB_REF_NAME" \
+            --verify-tag \
+            --title "What Is This? ${GITHUB_REF_NAME#v}" \
+            --generate-notes \
+            $prerelease \
+            dist/*.zip dist/checksums.txt dist/release.json dist/release.json.sig

@@ -29,6 +29,7 @@ fn test_config(extra_ignore: &[&str]) -> ContextConfig {
         max_file_bytes: 64,
         max_total_bytes: 1_048_576,
         max_files: 500,
+        max_context_tokens: None,
         use_gitignore: true,
         follow_symlinks: false,
         skip_secret_files: true,

@@ -86,6 +86,7 @@ async fn cmd_test(cli: &Cli, id: &str, chat: bool) -> wit_core::Result<()> {
                 content: "Reply with exactly: OK".to_string(),
             }],
             max_output_tokens: 8,
+            reasoning_effort: None,
         };
         let (answer, _) = common::with_timeout(
             &format!("provider {id:?} chat"),

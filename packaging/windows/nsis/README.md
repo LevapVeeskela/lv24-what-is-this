@@ -22,3 +22,52 @@ CLI — never by reimplementing registry/package calls:
 - **Arch**: the external location's `WhatIsThis.Menu.dll` must match the OS
   (x64 vs arm64); `wit_menu.dll` is renamed/refreshed by `menu install`, so
   shipping `wit_menu.dll` under that name also works.
+
+## Install path (productName)
+
+With `installMode: "currentUser"` Tauri's NSIS template installs to
+`$LOCALAPPDATA\${PRODUCTNAME}` — for `productName: "What is this"` (note the
+spaces, from `apps/desktop/src-tauri/tauri.conf.json`) that is:
+
+```
+%LOCALAPPDATA%\What is this\
+    WhatIsThis.exe            <- GUI (mainBinaryName "WhatIsThis")
+    what-is-this.exe          <- CLI (fallback verb command target)
+    what-is-this-mcp.exe      <- MCP server
+    WhatIsThis.Menu.dll       <- COM menu DLL
+    msix\AppxManifest.xml     (+ scripts, Assets)
+```
+
+All hook commands quote `"$INSTDIR\..."`, so the spaces are safe. The user
+can override the directory (`/D=` or the directory page); `menu install`
+writes the actually-used path into `GuiPath`/`MenuDllPath`, so discovery
+never depends on the default.
+
+## Hook behavior
+
+- `POSTINSTALL` runs the fallback install and checks the exit code: a
+  non-zero result shows a non-fatal warning dialog (auto-answered in silent
+  installs) telling the user to retry from Settings — the install itself
+  stays valid.
+- `PREUNINSTALL` runs `menu uninstall` while the CLI still exists;
+  `POSTUNINSTALL` deletes the same HKCU keys natively as a backstop. All
+  uninstall steps are best-effort.
+- Hook bodies use only core NSIS instructions (`ExecWait`, `IntCmp`,
+  `MessageBox`): the hooks are included before MUI2.nsh, so `LogicLib`
+  (`${If}`) is not guaranteed to exist at insert time.
+
+## Verify an install (non-destructive)
+
+```powershell
+powershell -ExecutionPolicy Bypass -File packaging\windows\nsis\verify-install.ps1
+# custom location:
+powershell -ExecutionPolicy Bypass -File packaging\windows\nsis\verify-install.ps1 -InstallDir "D:\Apps\WhatIsThis"
+```
+
+Read-only checks: layout-contract files (GUI/CLI/MCP/DLL/manifest), x64 PE
+headers, both HKCU verbs (`MUIVerb`, `Icon`, `MultiSelectModel`,
+`command = "<cli>" open --provider wit-menu "%1"`), the `GuiPath` /
+`MenuDllPath` app values and `menu status`. Nothing is installed or
+uninstalled — safe to run next to a working dev menu. The `wit-menu`
+sentinel in the expected command is the marker the CLI uses to coalesce
+per-file multi-select bursts (see `docs/windows-menu.md`).

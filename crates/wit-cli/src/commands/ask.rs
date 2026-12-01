@@ -52,6 +52,7 @@ pub async fn run(
         model: model.clone(),
         messages,
         max_output_tokens: pcfg.max_output_tokens,
+        reasoning_effort: None,
     };
     if json {
         let (answer, usage) = common::collect_stream(client, req, false).await?;

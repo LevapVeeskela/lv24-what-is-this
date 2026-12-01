@@ -8,11 +8,12 @@ or any OpenAI-compatible endpoint). The same engine is also exposed as an MCP se
 (`wit_ask`, `wit_list_providers`, `wit_list_models`, `wit_context_preview`) for
 Claude, Codex, OpenCode and other MCP clients.
 
-> Status: this build is the headless core (CLI + MCP server, v0.1.0) plus the
-> Windows desktop chat window (`WhatIsThis.exe`, Tauri 2) and the Windows 11
-> Explorer context menu (`WhatIsThis.Menu.dll` + sparse MSIX + registry
-> fallback). Auto-update and macOS/Linux integrations are separate plans and
-> are **not** in this build. See [Not yet included](#not-yet-included).
+> Status: this build includes the core CLI + MCP server (v0.1.0), the Windows
+> desktop chat window (`WhatIsThis.exe`, Tauri 2), the Windows 11 Explorer
+> context menu (`WhatIsThis.Menu.dll` + sparse MSIX + registry fallback) and
+> the updater core (`what-is-this update`; signed public releases still need an
+> embedded release key). macOS/Linux integrations are separate plans. See
+> [Not yet included](#not-yet-included).
 
 ## Requirements
 
@@ -184,6 +185,26 @@ what-is-this doctor --network  # additionally fetches each provider's model list
 (use `env:NAME` keys instead), never a failure. Exit `0` when usable, `3` on
 config/key problems, `4` when `--network` finds an unreachable provider.
 
+## Updates
+
+```sh
+what-is-this update            # report only (same as --check)
+what-is-this update --yes      # download, verify and apply
+what-is-this update --rollback # restore the *.previous files
+what-is-this update --channel beta
+```
+
+Releases are published on GitHub Releases from `v*` tags with a signed
+`release.json`; selection is by semantic version (`stable` skips prereleases,
+`beta` accepts them). Only a manifest signed by a key embedded in the build is
+trusted, and every artifact is pinned by SHA-256 before it is staged or
+applied. Ordinary commands run a notify-only check at most once per 24 h
+(3 s timeout, 30 min backoff after a failure); `WIT_NO_UPDATE=1` disables it.
+
+This build embeds the placeholder `TRUSTED_RELEASE_KEYS = &[]`, so it refuses
+every update until the owner generates the offline release key and embeds the
+public half — see `docs/release-signing.md`.
+
 ## API keys
 
 API keys are **never** stored in `config.toml`, logs, the menu cache or MCP output.
@@ -257,8 +278,12 @@ enough for an MCP-only machine — no GUI install needed.
 
 ## Not yet included
 
-- **Updater** — signed `release.json`, channels, rollback, release workflow.
-- **macOS / Linux integrations** — Quick Action / file-manager scripts.
+- **MSIX re-registration and the detached apply retry helper** — the updater
+  checks, stages, applies and rolls back signed releases, but a file locked by a
+  long-lived process still fails the apply (the current build is restored), and
+  a signed sparse package is not re-registered after an update.
+- **macOS / Linux integrations** — Quick Action / file-manager scripts, and the
+  macOS release runner (deferred to phase 2 by the CI cost policy).
 
 Details live in `docs/superpowers/specs/2026-11-29-what-is-this-design.md`.
 
@@ -268,6 +293,7 @@ Details live in `docs/superpowers/specs/2026-11-29-what-is-this-design.md`.
 - `docs/mcp.md` — MCP tool schemas and client config.
 - `docs/desktop.md` — chat, settings, wizard, localization, request-file/single-instance, privacy.
 - `docs/windows-menu.md` — top-level vs fallback, Developer Mode/UAC, install/status/uninstall, localization, troubleshooting.
+- `docs/release-signing.md` — release keys, `release.json`, the GitHub release workflow and updater policy.
 - `docs/architecture.md` — crates, layering, data flow.
 
 ## License

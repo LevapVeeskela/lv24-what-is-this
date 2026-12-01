@@ -27,6 +27,7 @@ function dto(): AppStateDto {
     maxFiles: 500,
     maxFileBytes: 131072,
     maxTotalBytes: 1048576,
+    maxContextTokens: null,
     useGitignore: true,
     skipSecretFiles: true,
     extraIgnore: [".git"],
@@ -48,6 +49,7 @@ describe("settingsFromDto", () => {
       maxFiles: 500,
       maxFileBytes: 131072,
       maxTotalBytes: 1048576,
+      maxContextTokens: null,
       useGitignore: true,
       skipSecretFiles: true,
       extraIgnore: [".git"],
@@ -63,5 +65,14 @@ describe("settingsFromDto", () => {
     expect(switched.locale).toBe("ru");
     expect(switched.theme).toBe("system");
     expect(switched.maxFiles).toBe(500);
+  });
+
+  it("maps the context token cap through untouched (null stays null)", () => {
+    const capped = { ...dto(), maxContextTokens: 16384 };
+    expect(settingsFromDto(capped).maxContextTokens).toBe(16384);
+    // The quick action lowers the cap through this override.
+    const reduced = settingsFromDto(capped, { maxContextTokens: 8192 });
+    expect(reduced.maxContextTokens).toBe(8192);
+    expect(settingsFromDto(dto()).maxContextTokens).toBeNull();
   });
 });

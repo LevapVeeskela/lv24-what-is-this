@@ -10,6 +10,13 @@ not in the package — the manifest carries no payload.
 `Assets/*.png` are 1x1 placeholders (branding is a later owner task;
 `make-assets.ps1` regenerates them).
 
+The Explorer-menu icon is not an asset of its own: the fallback verb's
+`Icon` value points at the GUI executable (`Icon="<GuiPath>",0`), so the
+menu icon is whatever is embedded in `WhatIsThis.exe`. That icon comes from
+`apps/desktop/src-tauri/icons/icon.ico` — also a placeholder today. Replacing
+that one file (plus the PNGs) and rebuilding re-brands the Explorer menu,
+the taskbar and the installer automatically; no packaging change is needed.
+
 ## Layout contract
 
 The external location must contain:

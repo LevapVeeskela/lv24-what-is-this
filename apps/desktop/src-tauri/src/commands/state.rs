@@ -5,7 +5,8 @@ use tauri::{AppHandle, Manager, State};
 
 use crate::state::{AppState, AppStateDto, mutate_user_config, snapshot, window_title_for};
 
-/// Settings form input. `default_provider = None` clears the default.
+/// Settings form input. `default_provider = None` clears the default;
+/// `max_context_tokens = None` removes the per-request token cap.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsInput {
@@ -15,6 +16,7 @@ pub struct SettingsInput {
     pub max_files: usize,
     pub max_file_bytes: usize,
     pub max_total_bytes: usize,
+    pub max_context_tokens: Option<u32>,
     pub use_gitignore: bool,
     pub skip_secret_files: bool,
     pub extra_ignore: Vec<String>,
@@ -61,6 +63,9 @@ pub async fn save_settings(
     {
         return Err(format!("invalid provider id {id:?}"));
     }
+    if input.max_context_tokens == Some(0) {
+        return Err("context.max_context_tokens must be positive when set".to_string());
+    }
     mutate_user_config(&state, |cfg| {
         if let Some(id) = &input.default_provider
             && !cfg.providers.contains_key(id)
@@ -75,6 +80,7 @@ pub async fn save_settings(
         cfg.context.max_files = input.max_files;
         cfg.context.max_file_bytes = input.max_file_bytes;
         cfg.context.max_total_bytes = input.max_total_bytes;
+        cfg.context.max_context_tokens = input.max_context_tokens;
         cfg.context.use_gitignore = input.use_gitignore;
         cfg.context.skip_secret_files = input.skip_secret_files;
         cfg.context.extra_ignore.clone_from(&input.extra_ignore);

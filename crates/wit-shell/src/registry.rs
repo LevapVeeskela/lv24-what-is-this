@@ -42,6 +42,14 @@ pub const GUI_FILE: &str = "WhatIsThis.exe";
 /// File name of the menu DLL inside the external location.
 pub const MENU_DLL_FILE: &str = "WhatIsThis.Menu.dll";
 
+/// Provider id embedded in the fallback verb command to mark a shell-menu
+/// invocation (`open --provider wit-menu "%1"`). The CLI intercepts it to
+/// coalesce the per-file Explorer burst into one GUI launch and never
+/// forwards the sentinel to the GUI. Any [a-z0-9_-] id could in principle
+/// also be a user-configured provider; this namespaced spelling makes that
+/// a deliberate, documented act rather than an accident.
+pub const MENU_PROVIDER: &str = "wit-menu";
+
 /// Fallback verb roots: files (`*`) and directories.
 const VERB_ROOTS: [&str; 2] = ["*", "Directory"];
 
@@ -50,13 +58,21 @@ fn verb_key_path(root: &str) -> String {
     format!(r"Software\Classes\{root}\shell\{VERB_KEY}")
 }
 
-/// Build the fallback `command` default value: `"<cli>" open "%1"`.
+/// Build the fallback `command` default value:
+/// `"<cli>" open --provider wit-menu "%1"`.
 ///
 /// The CLI path is always quoted (install locations contain spaces); `%1`
-/// is the Explorer single-selection placeholder (one process per item).
+/// is the Explorer single-selection placeholder. With
+/// `MultiSelectModel=Player` the verb runs once per selected file; the
+/// `--provider wit-menu` sentinel lets the CLI recognize a menu invocation
+/// and coalesce the per-file burst into one GUI launch (see the CLI `open`
+/// command).
 #[must_use]
 pub fn verb_command_line(cli_path: &Path) -> String {
-    format!("\"{}\" open \"%1\"", cli_path.display())
+    format!(
+        "\"{}\" open --provider {MENU_PROVIDER} \"%1\"",
+        cli_path.display()
+    )
 }
 
 /// Build the `Icon` value for a verb: `"<gui>",0` (first icon of the GUI).
@@ -339,12 +355,24 @@ mod tests {
     }
 
     #[test]
-    fn command_line_quotes_cli_and_appends_open_percent_1() {
+    fn command_line_quotes_cli_appends_sentinel_and_percent_1() {
         assert_eq!(
             verb_command_line(Path::new(
                 r"C:\Program Files\LV24\WhatIsThis\what-is-this.exe"
             )),
-            r#""C:\Program Files\LV24\WhatIsThis\what-is-this.exe" open "%1""#
+            r#""C:\Program Files\LV24\WhatIsThis\what-is-this.exe" open --provider wit-menu "%1""#
+        );
+    }
+
+    #[test]
+    fn sentinel_provider_is_a_valid_menu_request_id() {
+        // The sentinel never reaches a request file (the CLI strips it), but
+        // it must stay within the contract's provider-id charset so a stray
+        // occurrence cannot invalidate a request either.
+        assert!(
+            MENU_PROVIDER
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
         );
     }
 

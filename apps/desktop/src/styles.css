@@ -139,6 +139,36 @@ select {
   background: var(--bg);
 }
 
+/* Wrapper that hosts the scrolling transcript and the floating
+   jump-to-bottom button. */
+.chat-scroll-wrap {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  display: flex;
+}
+
+.scroll-bottom {
+  position: absolute;
+  bottom: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 2;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text);
+  font-size: 1rem;
+  box-shadow: 0 2px 8px rgb(0 0 0 / 25%);
+}
+
+.scroll-bottom:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
 /* ---------- sidebar ---------- */
 
 .sidebar {
@@ -242,6 +272,12 @@ select {
   overflow-y: auto;
   font-size: 0.8rem;
   color: var(--text-secondary);
+}
+
+.context-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
 }
 
 .provider-nav {
@@ -540,6 +576,46 @@ select {
   background: transparent;
   border-color: var(--border);
   border-radius: 8px;
+}
+
+/* ---------- code blocks ---------- */
+
+.code-block {
+  position: relative;
+}
+
+.code-copy {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  margin: 0;
+  background: var(--bg-elevated);
+}
+
+.code-copy:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+/* ---------- message actions (regenerate) ---------- */
+
+.message-actions {
+  display: flex;
+  justify-content: center;
+  margin-top: 10px;
+}
+
+.ghost-button {
+  font-size: 0.8rem;
+  padding: 4px 14px;
+  color: var(--text-secondary);
+  background: transparent;
+  border-color: var(--border);
+  border-radius: 999px;
+}
+
+.ghost-button:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text);
 }
 
 /* ---------- reasoning panel ---------- */

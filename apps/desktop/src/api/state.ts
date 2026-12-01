@@ -23,6 +23,13 @@ export interface ContextSummaryDto {
   estimatedTokens: number;
 }
 
+/** A listed model and the reasoning-effort levels it accepts. Empty
+ * `reasoningEfforts` means the provider reported no levels for it. */
+export interface ModelInfoDto {
+  id: string;
+  reasoningEfforts: string[];
+}
+
 export interface MenuStatusDto {
   installed: boolean;
   topLevel: boolean;
@@ -53,6 +60,8 @@ export interface AppStateDto {
   maxFiles: number;
   maxFileBytes: number;
   maxTotalBytes: number;
+  /** Per-request token cap on top of the provider window (null = unset). */
+  maxContextTokens: number | null;
   useGitignore: boolean;
   skipSecretFiles: boolean;
   extraIgnore: string[];

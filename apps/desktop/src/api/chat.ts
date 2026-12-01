@@ -5,6 +5,8 @@
 
 import { invoke } from "@tauri-apps/api/core";
 
+import type { ModelInfoDto } from "./state";
+
 /** Prepared-session summary. File contents never leave the backend. */
 export interface SessionInfo {
   provider: string;
@@ -13,6 +15,51 @@ export interface SessionInfo {
   totalBytes: number;
   estimatedTokens: number;
   truncated: boolean;
+}
+
+/** Reasoning-effort levels the OpenAI-compatible provider scale defines
+ * (mirrors `wit_core::REASONING_EFFORTS`; `chat_start` rejects anything else). */
+export type ReasoningLevel = "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+
+/** Reasoning effort requested for a turn (`null` = provider default). */
+export type ReasoningEffort = "auto" | ReasoningLevel;
+
+/** Canonical level spellings, cheapest to most expensive. Used to sanitize
+ * model-reported levels so the header select never offers a value
+ * `chat_start` would reject. */
+export const REASONING_LEVELS: readonly ReasoningLevel[] = [
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+];
+
+function isReasoningLevel(value: string): value is ReasoningLevel {
+  return (REASONING_LEVELS as readonly string[]).includes(value);
+}
+
+/** Effort options for the selected model: `auto` first, then exactly that
+ * model's reported levels in provider order (empty metadata → `auto` only).
+ * Unknown and duplicate levels are dropped. */
+export function effortOptionsFor(
+  model: string,
+  models: readonly ModelInfoDto[],
+): ReasoningEffort[] {
+  const levels =
+    models.find((m) => m.id === model)?.reasoningEfforts.filter(isReasoningLevel) ?? [];
+  return ["auto", ...new Set<ReasoningEffort>(levels)];
+}
+
+/** Keep a stored effort across a model/provider switch only when the new
+ * option list still offers it; anything else resets to `auto`. */
+export function keepEffort(
+  effort: ReasoningEffort,
+  options: readonly ReasoningEffort[],
+): ReasoningEffort {
+  return options.includes(effort) ? effort : "auto";
 }
 
 /** Clear the backend multi-turn history (new chat keeps the context). */
@@ -47,12 +94,14 @@ export function startChat(
   prompt: string,
   provider?: string | null,
   model?: string | null,
+  effort?: ReasoningEffort | null,
 ): Promise<void> {
   return invoke<void>("chat_start", {
     requestId,
     prompt,
     provider: provider ?? null,
     model: model ?? null,
+    reasoningEffort: effort && effort !== "auto" ? effort : null,
   });
 }
 
@@ -60,6 +109,13 @@ export function cancelChat(requestId: string): Promise<void> {
   return invoke<void>("chat_cancel", { requestId });
 }
 
-export function listModels(id: string, refresh: boolean): Promise<string[]> {
-  return invoke<string[]>("list_models", { id, refresh });
+/** Drop the stored conversation tail for Regenerate (`true`) or a Retry of a
+ * failed turn (`false`); see `chat_pop_turn`. */
+export function popTurn(includeReply: boolean): Promise<boolean> {
+  return invoke<boolean>("chat_pop_turn", { includeReply });
+}
+
+/** List models for a provider: ids with their reasoning-effort levels. */
+export function listModels(id: string, refresh: boolean): Promise<ModelInfoDto[]> {
+  return invoke<ModelInfoDto[]>("list_models", { id, refresh });
 }

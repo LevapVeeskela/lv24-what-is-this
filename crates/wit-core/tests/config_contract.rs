@@ -70,6 +70,7 @@ fn defaults_match_the_spec() {
     assert_eq!(cfg.context.max_file_bytes, 131_072);
     assert_eq!(cfg.context.max_total_bytes, 1_048_576);
     assert_eq!(cfg.context.max_files, 500);
+    assert_eq!(cfg.context.max_context_tokens, None);
     assert!(cfg.context.use_gitignore);
     assert!(!cfg.context.follow_symlinks);
     assert!(cfg.context.skip_secret_files);
@@ -290,6 +291,56 @@ fn validation_rejects_context_window_not_above_max_output() {
         matches!(cfg.validate(), Err(WitError::Config(_))),
         "context_window <= max_output_tokens must fail with WitError::Config"
     );
+}
+
+#[test]
+fn validation_rejects_zero_max_context_tokens() {
+    let mut cfg = single_provider_config("a");
+    cfg.context.max_context_tokens = Some(0);
+    assert!(
+        matches!(cfg.validate(), Err(WitError::Config(_))),
+        "max_context_tokens = 0 must fail with WitError::Config"
+    );
+    cfg.context.max_context_tokens = Some(1);
+    cfg.validate().unwrap();
+    cfg.context.max_context_tokens = None;
+    cfg.validate().unwrap();
+}
+
+#[test]
+fn max_context_tokens_is_optional_and_round_trips() {
+    // A config written before the field existed still parses (None).
+    let raw = r#"
+[context]
+max_file_bytes = 1024
+max_total_bytes = 2048
+max_files = 3
+use_gitignore = true
+follow_symlinks = false
+skip_secret_files = true
+extra_ignore = []
+"#;
+    let cfg: Config = toml::from_str(raw).expect("legacy context table must parse");
+    assert_eq!(cfg.context.max_context_tokens, None);
+    assert!(
+        !toml::to_string(&cfg)
+            .unwrap()
+            .contains("max_context_tokens"),
+        "None must stay omitted on serialization"
+    );
+
+    // A set cap survives a TOML round trip.
+    let mut cfg = single_provider_config("a");
+    cfg.context.max_context_tokens = Some(12_345);
+    let serialized = toml::to_string(&cfg).unwrap();
+    assert!(
+        serialized.contains("max_context_tokens = 12345"),
+        "cap must serialize, got:\n{serialized}"
+    );
+    let back: Config = toml::from_str(&serialized).unwrap();
+    assert_eq!(back.context.max_context_tokens, Some(12_345));
+    assert_eq!(back, cfg);
+    back.validate().unwrap();
 }
 
 #[test]

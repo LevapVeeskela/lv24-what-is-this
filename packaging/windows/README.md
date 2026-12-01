@@ -1,7 +1,8 @@
 # Windows packaging (Explorer menu + NSIS installer)
 
 Two layers, one layout contract. Both install into a directory that holds the
-same three files next to each other:
+same three files next to each other (plus the MCP server and the `msix\`
+payload the NSIS installer bundles):
 
 - `WhatIsThis.exe` (desktop GUI; the manifest `Application Executable`)
 - `what-is-this.exe` (CLI; the registry fallback `command` target)
@@ -27,11 +28,15 @@ in `apps/desktop/src-tauri/tauri.conf.json`:
 - `POSTINSTALL` runs `what-is-this.exe menu install --no-top-level` from the
   install dir, so every NSIS install gets the HKCU registry fallback with the
   localized title (menu cache when present, English otherwise). No elevation.
+  A non-zero exit shows a non-fatal warning (silent installs auto-answer).
 - Top-level sparse registration is NOT part of the installer: it needs
   Developer Mode (dev) or a signed package plus one UAC prompt, so it stays an
   explicit action — first-run wizard / Settings button / `menu install --dev`.
 - `PREUNINSTALL` runs `menu uninstall` (best effort, CLI still present);
   `POSTUNINSTALL` deletes the same HKCU keys natively as a backstop.
+- Per-user install dir: `%LOCALAPPDATA%\What is this\` (the `productName`;
+  see `nsis/README.md`). `nsis/verify-install.ps1` verifies an install
+  non-destructively (layout, verbs, app values, `menu status`).
 
 `tauri.conf.json` also bundles the payload as `bundle.resources` so the
 installer dir satisfies the layout contract: both CLIs, the DLL (renamed to

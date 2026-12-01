@@ -109,6 +109,67 @@ fn effective_budget_min_caps_at_max_total_bytes() {
 }
 
 #[test]
+fn user_token_cap_tightens_the_provider_budget() {
+    // A user cap smaller than the provider window wins.
+    let mut cfg = base_config();
+    cfg.max_context_tokens = Some(8_192);
+    assert_eq!(effective_byte_budget(&cfg, Some(128_000), 4_096), 8_192 * 3);
+    assert_eq!(
+        effective_byte_budget(&cfg, None, 4_096),
+        8_192 * 3,
+        "the cap also applies when the provider window is unknown"
+    );
+
+    // A cap larger than the provider window cannot raise the budget.
+    cfg.max_context_tokens = Some(1_000_000);
+    assert_eq!(
+        effective_byte_budget(&cfg, Some(32_768), 4_096),
+        (32_768 - 4_096 - 1_024) * 3
+    );
+
+    // None keeps the provider-derived behavior unchanged.
+    let cfg = base_config();
+    assert_eq!(cfg.max_context_tokens, None);
+    assert_eq!(
+        effective_byte_budget(&cfg, Some(32_768), 4_096),
+        (32_768 - 4_096 - 1_024) * 3
+    );
+    assert_eq!(
+        effective_byte_budget(&cfg, None, 4_096),
+        cfg.max_total_bytes
+    );
+}
+
+#[test]
+fn assembly_honors_the_user_token_cap() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    fs::write(root.join("a.txt"), "hello capped world\n").unwrap();
+
+    let cfg = base_config();
+    let walked = walk_one(&root, &cfg);
+    let uncapped = assemble(&walked, &cfg, None, 4_096).unwrap();
+    assert!(
+        uncapped.text.contains("hello capped world"),
+        "precondition: no cap inlines the file"
+    );
+
+    // One token = three bytes: nothing fits, so the file is budget-skipped
+    // while the tree still renders.
+    let capped = ContextConfig {
+        max_context_tokens: Some(1),
+        ..base_config()
+    };
+    let bundle = assemble(&walked, &capped, None, 4_096).unwrap();
+    assert!(!bundle.text.contains("hello capped world"));
+    assert!(bundle.text.contains("## Tree"));
+    assert_eq!(
+        find_file(&bundle, "a.txt").status,
+        ContextFileStatus::Skipped(SkipReason::Budget)
+    );
+}
+
+#[test]
 fn text_files_are_inlined_with_headers_and_tree() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().to_path_buf();

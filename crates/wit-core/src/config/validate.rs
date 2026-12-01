@@ -134,6 +134,11 @@ impl Config {
                     .to_string(),
             ));
         }
+        if self.context.max_context_tokens == Some(0) {
+            return Err(WitError::Config(
+                "context.max_context_tokens must be positive when set".to_string(),
+            ));
+        }
         if self.ui.locale != "system" && !SUPPORTED_LOCALES.contains(&self.ui.locale.as_str()) {
             return Err(WitError::Config(format!(
                 "ui.locale must be system, en, ru or zh-CN, got {:?}",
@@ -222,6 +227,10 @@ mod tests {
             (
                 "zero context limits",
                 config_with(|c| c.context.max_files = 0),
+            ),
+            (
+                "zero max_context_tokens",
+                config_with(|c| c.context.max_context_tokens = Some(0)),
             ),
             (
                 "reserved header",
@@ -397,6 +406,57 @@ mod tests {
             p.allow_insecure_http = true;
         });
         assert!(cfg.validate().is_err(), "ftp must stay rejected");
+    }
+
+    #[test]
+    fn max_context_tokens_round_trips_and_validates() {
+        // Absent means "no extra cap" and survives the round trip as None.
+        let plain = r#"
+[context]
+max_file_bytes = 131072
+max_total_bytes = 1048576
+max_files = 500
+use_gitignore = true
+follow_symlinks = false
+skip_secret_files = true
+extra_ignore = [".git"]
+"#;
+        let cfg: Config = toml::from_str(plain).expect("context table must parse");
+        assert_eq!(cfg.context.max_context_tokens, None);
+        cfg.validate().expect("default cap must validate");
+
+        // A positive cap loads, validates and serializes back unchanged.
+        let capped = r#"
+[context]
+max_file_bytes = 131072
+max_total_bytes = 1048576
+max_files = 500
+max_context_tokens = 8192
+use_gitignore = true
+follow_symlinks = false
+skip_secret_files = true
+extra_ignore = [".git"]
+"#;
+        let cfg: Config = toml::from_str(capped).expect("capped config must parse");
+        assert_eq!(cfg.context.max_context_tokens, Some(8192));
+        cfg.validate().expect("positive cap must validate");
+        let back = toml::to_string(&cfg).expect("config must serialize");
+        assert!(
+            back.contains("max_context_tokens = 8192"),
+            "cap must survive serialization, got:\n{back}"
+        );
+        let again: Config = toml::from_str(&back).expect("re-parse must work");
+        assert_eq!(again, cfg);
+
+        // The smallest positive cap is accepted; zero is rejected.
+        let mut cfg = config_with(|c| c.context.max_context_tokens = Some(1));
+        assert!(cfg.validate().is_ok());
+        cfg.context.max_context_tokens = Some(0);
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("max_context_tokens must be positive"),
+            "unexpected message: {err}"
+        );
     }
 
     #[test]

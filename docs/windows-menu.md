@@ -44,12 +44,28 @@ what-is-this menu uninstall   # package → HKCU verbs → managed cache, no lef
 
 `menu install --no-top-level` writes only the HKCU verbs (`MUIVerb` =
 localized root title from the cache, English fallback; `Icon=<GuiPath>,0`;
-`MultiSelectModel=Player`; `command="<cli>" open "%1"`) plus
+`MultiSelectModel=Player`;
+`command="<cli>" open --provider wit-menu "%1"`) plus
 `HKCU\Software\LV24\WhatIsThis\GuiPath`/`MenuDllPath`. The NSIS installer runs
 exactly this on every install, so top-level stays an explicit opt-in.
 
-Multi-select opens one window with all paths. Files, folders and mixed
-selections work; up to 1000 absolute paths per request.
+### Multi-select (registry fallback)
+
+`MultiSelectModel=Player` makes Explorer run the verb command once **per
+selected file**. The CLI coalesces that burst: every process writes a
+pending entry under `%TEMP%\what-is-this\pending\` (per-user temp), the
+first one to grab the pending lock waits ~200 ms for the rest — extended
+while entries keep arriving, hard-capped at 4 s — merges everything into
+one request and launches the GUI exactly once; the other processes exit 0.
+A process that arrives after the merge window becomes the leader of its own
+single-path burst, which the GUI's single-instance handoff forwards to the
+open window. Leftovers from a crashed process are dropped after 30 s.
+Selections stay capped at 1000 absolute paths per request, like the
+top-level menu, and files, folders and mixed selections all work.
+An install made before coalescing keeps the old `open "%1"` command until
+`menu install` runs again. Overlapping bursts from two Explorer windows
+merge into one request; non-menu invocations (any other provider id,
+`--settings`, `--request-stdin`) never enter the coalescing path.
 
 ## Explorer restart
 

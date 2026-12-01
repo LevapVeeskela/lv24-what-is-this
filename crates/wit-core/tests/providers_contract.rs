@@ -5,8 +5,8 @@
 //! implementation (package A owns `src/`). The exact interfaces under test
 //! are: `presets()`, `preset(id)`, `ProviderPreset { id, label, kind,
 //! base_url, local, key_env, context_window, max_output_tokens }`,
-//! `ModelInfo { id }`, `ProviderClient::build`, `ProviderClient::list_models`,
-//! and `WitError::Provider`.
+//! `ModelInfo { id, reasoning_efforts }`, `ProviderClient::build`,
+//! `ProviderClient::list_models`, and `WitError::Provider`.
 //!
 //! Streaming is NOT covered here: the Task-4 `stream_chat` stub test was
 //! removed after Task 5 implemented real streaming (controller ruling);
@@ -22,7 +22,8 @@
 //!   `max_output_tokens: u32`.
 //! - `ProviderClient::build(cfg: &ProviderConfig, key: Option<SecretString>)`
 //!   returns `Result<ProviderClient>`; `list_models(&self)` returns
-//!   `Result<Vec<ModelInfo>>` with `ModelInfo { id: String }`.
+//!   `Result<Vec<ModelInfo>>` with
+//!   `ModelInfo { id: String, reasoning_efforts: Vec<String> }`.
 //! - `list_models` issues `GET {base_url}/models` with no double slash when
 //!   `base_url` ends in `/`, sends `Authorization: Bearer <key>` only when a
 //!   key is given, and forwards configured `ProviderConfig::headers`.
@@ -293,4 +294,142 @@ async fn http_error_body_is_capped() {
         "error body must be capped at ~8 KiB, got {} chars",
         text.len()
     );
+}
+
+/// Effort levels of `models` as `(id, levels)` pairs, for compact assertions.
+fn efforts_of(models: &[wit_core::ModelInfo]) -> Vec<(&str, Vec<&str>)> {
+    models
+        .iter()
+        .map(|model| {
+            (
+                model.id.as_str(),
+                model
+                    .reasoning_efforts
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn openai_parses_capabilities_reasoning_effort_in_provider_order() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [
+                {
+                    "id": "go-a",
+                    "capabilities": {"reasoning": {"effort": ["low", "high", "max"]}}
+                },
+                {
+                    "id": "go-b",
+                    "capabilities": {"reasoning": {"effort": ["Max", "medium", "medium", "turbo", " max "]}}
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let client = ProviderClient::build(&v1_cfg(&server), None).expect("build works");
+    let models = client.list_models().await.expect("listing works");
+    assert_eq!(
+        efforts_of(&models),
+        [
+            ("go-a", vec!["low", "high", "max"]),
+            // Canonical casing and ladder order, duplicate/unknown dropped.
+            ("go-b", vec!["medium", "max"]),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn openai_without_metadata_falls_back_to_known_efforts() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [
+                {"id": "mystery-model"},
+                {"id": "glm-5.3-flash"},
+                {"id": "deepseek-v4.1-flash"}
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let client = ProviderClient::build(&v1_cfg(&server), None).expect("build works");
+    let models = client.list_models().await.expect("listing works");
+    let all_levels = vec!["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+    assert_eq!(
+        efforts_of(&models),
+        [
+            // Unknown model: no invented ladder.
+            ("deepseek-v4.1-flash", vec!["low", "high", "max"]),
+            ("glm-5.3-flash", all_levels),
+            ("mystery-model", Vec::new()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn openai_falls_back_to_top_level_reasoning_efforts() {
+    let server = MockServer::start().await;
+    // The response-level array applies to models without their own levels;
+    // the per-entry array wins over it.
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "reasoning_efforts": ["minimal", "high"],
+            "data": [
+                {"id": "a", "reasoning_efforts": ["low", "max"]},
+                {"id": "b"}
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let client = ProviderClient::build(&v1_cfg(&server), None).expect("build works");
+    let models = client.list_models().await.expect("listing works");
+    assert_eq!(
+        efforts_of(&models),
+        [("a", vec!["low", "max"]), ("b", vec!["minimal", "high"]),]
+    );
+}
+
+#[tokio::test]
+async fn anthropic_and_gemini_report_no_dynamic_efforts() {
+    let anthropic_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [{"id": "claude-x"}],
+            "has_more": false
+        })))
+        .mount(&anthropic_server)
+        .await;
+    let mut anthropic_cfg = v1_cfg(&anthropic_server);
+    anthropic_cfg.kind = ProviderKind::Anthropic;
+    let client = ProviderClient::build(&anthropic_cfg, None).expect("build works");
+    let models = client.list_models().await.expect("listing works");
+    assert_eq!(efforts_of(&models), [("claude-x", Vec::new())]);
+
+    let gemini_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1beta/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "models": [{
+                "name": "models/gemini-pro",
+                "supportedGenerationMethods": ["generateContent"]
+            }]
+        })))
+        .mount(&gemini_server)
+        .await;
+    let mut gemini_cfg = mock_cfg(&format!("{}/v1beta", gemini_server.uri()));
+    gemini_cfg.kind = ProviderKind::Gemini;
+    let client = ProviderClient::build(&gemini_cfg, None).expect("build works");
+    let models = client.list_models().await.expect("listing works");
+    assert_eq!(efforts_of(&models), [("gemini-pro", Vec::new())]);
 }

@@ -64,6 +64,25 @@ pub struct ProviderTestDto {
     pub model_count: usize,
 }
 
+/// A listed model: its id plus the reasoning-effort levels it accepts
+/// (provider metadata, or the static fallback for known model families).
+/// An empty list means the model reports no dynamic levels.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelInfoDto {
+    pub id: String,
+    pub reasoning_efforts: Vec<String>,
+}
+
+impl From<wit_core::ModelInfo> for ModelInfoDto {
+    fn from(model: wit_core::ModelInfo) -> Self {
+        ModelInfoDto {
+            id: model.id,
+            reasoning_efforts: model.reasoning_efforts,
+        }
+    }
+}
+
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id
@@ -236,14 +255,15 @@ fn plural(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }
 }
 
-/// List model ids, serving the on-disk cache when fresh. `refresh` forces a
-/// live fetch (failures then surface as command errors).
+/// List models (ids + reasoning-effort levels), serving the on-disk cache
+/// when fresh. `refresh` forces a live fetch (failures then surface as
+/// command errors).
 #[tauri::command(async)]
 pub async fn list_models(
     state: State<'_, AppState>,
     id: String,
     refresh: bool,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<ModelInfoDto>, String> {
     let (config, paths, _) = crate::state::chat_snapshot(&state)?;
     let cfg = config
         .providers
@@ -265,7 +285,7 @@ pub async fn list_models(
     )
     .await
     .map_err(|e| sanitize_error(&e))?;
-    Ok(models.into_iter().map(|m| m.id).collect())
+    Ok(models.into_iter().map(ModelInfoDto::from).collect())
 }
 
 /// List models for an unsaved provider form (first-run wizard, new
@@ -275,7 +295,7 @@ pub async fn list_models(
 ///
 /// The typed `secret`, when non-empty, is used for this preview call only.
 #[tauri::command(async)]
-pub async fn preview_models(input: ProviderInput) -> Result<Vec<String>, String> {
+pub async fn preview_models(input: ProviderInput) -> Result<Vec<ModelInfoDto>, String> {
     let cfg = build_provider_config(&input)?;
     // Same rules a save would enforce, minus persistence.
     let mut candidate = wit_core::Config::default();
@@ -297,10 +317,10 @@ pub async fn preview_models(input: ProviderInput) -> Result<Vec<String>, String>
     let models = with_timeout("model preview", client.list_models())
         .await
         .map_err(|e| sanitize_error(&e))?;
-    let mut ids: Vec<String> = models.into_iter().map(|m| m.id).collect();
-    ids.sort();
-    ids.dedup();
-    Ok(ids)
+    let mut dtos: Vec<ModelInfoDto> = models.into_iter().map(ModelInfoDto::from).collect();
+    dtos.sort_by(|a, b| a.id.cmp(&b.id));
+    dtos.dedup_by(|a, b| a.id == b.id);
+    Ok(dtos)
 }
 
 #[cfg(test)]
@@ -359,6 +379,25 @@ mod tests {
         let mut good_env = input(None);
         good_env.api_key = "env:OPENAI_API_KEY".to_string();
         assert!(build_provider_config(&good_env).is_ok());
+    }
+
+    #[test]
+    fn model_info_dto_serializes_camel_case_efforts() {
+        let dto = ModelInfoDto {
+            id: "glm-5.3-flash".to_string(),
+            reasoning_efforts: vec!["low".to_string(), "high".to_string()],
+        };
+        let json = serde_json::to_value(&dto).unwrap();
+        assert_eq!(json["id"], "glm-5.3-flash");
+        assert_eq!(json["reasoningEfforts"], serde_json::json!(["low", "high"]));
+        assert!(json.get("reasoning_efforts").is_none());
+        // An empty list survives as an empty JSON array (Auto-only in the UI).
+        let empty = serde_json::to_value(ModelInfoDto {
+            id: "m".to_string(),
+            reasoning_efforts: Vec::new(),
+        })
+        .unwrap();
+        assert_eq!(empty["reasoningEfforts"], serde_json::json!([]));
     }
 
     #[test]

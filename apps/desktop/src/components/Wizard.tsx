@@ -8,6 +8,7 @@ import type { Translate } from "./Header";
 import { listPresets, setupComplete } from "../api/settings";
 import type { PresetDto, ProviderInput } from "../api/settings";
 import { previewModels } from "../api/settings";
+import type { ModelInfoDto } from "../api/state";
 import {
   isValidBaseUrl,
   keyWarningFor,
@@ -33,7 +34,7 @@ export function Wizard({ t, systemLocale, onDone, onClose }: WizardProps) {
   const [label, setLabel] = useState("OpenAI");
   const [baseUrl, setBaseUrl] = useState("https://api.openai.com/v1");
   const [model, setModel] = useState("");
-  const [models, setModels] = useState<string[]>([]);
+  const [models, setModels] = useState<ModelInfoDto[]>([]);
   const [modelsLoading, setModelsLoading] = useState(false);
   const [apiKey, setApiKey] = useState("env:OPENAI_API_KEY");
   const [secret, setSecret] = useState("");
@@ -256,7 +257,7 @@ export function Wizard({ t, systemLocale, onDone, onClose }: WizardProps) {
             />
             <datalist id="wizard-models">
               {models.map((m) => (
-                <option key={m} value={m} />
+                <option key={m.id} value={m.id} />
               ))}
             </datalist>
           </label>

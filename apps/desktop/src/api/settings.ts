@@ -3,7 +3,7 @@
 // on the Rust side.
 
 import { invoke } from "@tauri-apps/api/core";
-import type { AppStateDto } from "./state";
+import type { AppStateDto, ModelInfoDto } from "./state";
 
 export interface SettingsInput {
   defaultProvider: string | null;
@@ -12,6 +12,8 @@ export interface SettingsInput {
   maxFiles: number;
   maxFileBytes: number;
   maxTotalBytes: number;
+  /** Per-request token cap (null = provider-derived budget only). */
+  maxContextTokens: number | null;
   useGitignore: boolean;
   skipSecretFiles: boolean;
   extraIgnore: string[];
@@ -112,8 +114,8 @@ export function uninstallMenu(): Promise<AppStateDto> {
 }
 
 /** List models for an unsaved provider form (wizard, new provider). */
-export function previewModels(input: ProviderInput): Promise<string[]> {
-  return invoke<string[]>("preview_models", { input });
+export function previewModels(input: ProviderInput): Promise<ModelInfoDto[]> {
+  return invoke<ModelInfoDto[]>("preview_models", { input });
 }
 
 /** Build a full `SettingsInput` from the current DTO with overrides. */
@@ -128,6 +130,7 @@ export function settingsFromDto(
     maxFiles: dto.maxFiles,
     maxFileBytes: dto.maxFileBytes,
     maxTotalBytes: dto.maxTotalBytes,
+    maxContextTokens: dto.maxContextTokens ?? null,
     useGitignore: dto.useGitignore,
     skipSecretFiles: dto.skipSecretFiles,
     extraIgnore: dto.extraIgnore,

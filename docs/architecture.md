@@ -9,14 +9,16 @@ The spec is the authority; this note summarizes what the headless build implemen
 Cargo.toml                    # workspace (resolver 3, Rust 1.95, MIT OR Apache-2.0)
 crates/
   wit-core/                   # config, secrets, context, providers, chat, menu cache
-  wit-cli/                    # bin: what-is-this (setup/config/providers/doctor/ask/mcp)
+  wit-cli/                    # bin: what-is-this (setup/config/providers/doctor/ask/mcp/update)
   wit-mcp/                    # lib + bin: what-is-this-mcp (same tools as `what-is-this mcp`)
+  wit-update/                 # signed release.json, channels, staging, apply/rollback, daily check
+  wit-release-tools/          # maintainer bin: keygen, manifest, sign, verify
 ```
 
-Only the headless crates exist in this build. The desktop app (Tauri 2), the Windows
-menu DLL (`wit-menu`), the updater (`wit-update`) and the macOS/Linux integrations are
-separate plans — the only integration surface the core publishes for them today is the
-secret-free `menu-cache.json` (schema version 1).
+The updater (`wit-update`) is shared by the CLI and (later) the desktop app and
+is independent of `wit-core`: it only needs the staged directory and the
+directory holding the running executable. The macOS/Linux integrations remain
+separate plans — the integration surface is the CLI itself.
 
 ## Layering
 

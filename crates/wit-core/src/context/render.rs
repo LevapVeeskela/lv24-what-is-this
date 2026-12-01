@@ -119,11 +119,14 @@ pub enum SkipReason {
 /// ` (skipped: <reason>)`), then `## Files` (one `### <relative>
 /// (<bytes> bytes)` header plus a fenced block per inlined file). The
 /// manifest and the tree count towards the [`effective_byte_budget`]; the
-/// tree itself is additionally capped at 4,000 bytes. Files are added in
-/// walk (path) order while the rendered byte count plus the file stays
-/// within the budget; a file that does not fit is truncated at the last
-/// newline with a `... [truncated]` marker, and a file that cannot fit even
-/// the marker is skipped with [`SkipReason::Budget`]. At most
+/// tree itself is additionally capped at 4,000 bytes. The byte budget is
+/// derived from `context_window` minus `max_output_tokens` and the 1,024-token
+/// reserve, tightened by [`ContextConfig::max_context_tokens`] when set, and
+/// capped by `max_total_bytes`. Files are added in walk (path) order while
+/// the rendered byte count plus the file stays within the budget; a file that
+/// does not fit is truncated at the last newline with a `... [truncated]`
+/// marker, and a file that cannot fit even the marker is skipped with
+/// [`SkipReason::Budget`]. At most
 /// `cfg.max_files` text files are inlined (walk order); further text files
 /// are skipped with [`SkipReason::TooManyFiles`], stay listed in the tree,
 /// and set `truncated`. A file that grew past `max_file_bytes` between the
@@ -667,6 +670,32 @@ mod tests {
             bundle.text[..marker].ends_with('\n'),
             "truncation must end at a line boundary"
         );
+    }
+
+    #[test]
+    fn user_token_cap_tightens_the_assembly_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(&dir, "a.txt", b"hello world\n");
+        let cfg = ContextConfig::default();
+        let walked = walk(&[dir.path().to_path_buf()], &cfg).unwrap();
+
+        // Without a user cap the small file is inlined (byte cap only).
+        let uncapped = assemble(&walked, &cfg, None, 4_096).unwrap();
+        let entry = uncapped.files.iter().find(|f| f.path == "a.txt").unwrap();
+        assert_eq!(entry.status, ContextFileStatus::Included);
+
+        // A one-token cap leaves three bytes: not even the framing fits, so
+        // the file is budget-skipped and no content reaches the prompt.
+        let capped_cfg = ContextConfig {
+            max_context_tokens: Some(1),
+            ..ContextConfig::default()
+        };
+        let capped = assemble(&walked, &capped_cfg, None, 4_096).unwrap();
+        let entry = capped.files.iter().find(|f| f.path == "a.txt").unwrap();
+        assert_eq!(entry.status, ContextFileStatus::Skipped(SkipReason::Budget));
+        assert!(!capped.text.contains("hello world"));
+        // The tree is still rendered.
+        assert!(capped.text.contains("## Tree"));
     }
 
     #[test]

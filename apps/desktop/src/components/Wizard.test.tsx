@@ -39,7 +39,7 @@ function mockBackend() {
     }
     if (cmd === "preview_models") {
       lastCall = { cmd, args };
-      return ["llama3"];
+      return [{ id: "llama3", reasoningEfforts: [] }];
     }
     throw new Error(`unexpected invoke: ${cmd}`);
   });

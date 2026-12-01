@@ -244,6 +244,7 @@ default_provider = "ollama"
 max_file_bytes = 131072      # 128 KiB
 max_total_bytes = 1048576    # 1 MiB
 max_files = 500
+max_context_tokens = 64000   # optional cap below the provider window
 use_gitignore = true
 follow_symlinks = false
 skip_secret_files = true     # .env, *.pem, id_rsa*, credentials, ...
@@ -316,7 +317,9 @@ Input: selected paths (files and/or folders), budgets from config, and the targe
   context budget is
   `context_window − max_output_tokens − 1024` (system/reserve) tokens, converted with a
   conservative estimator of **3 bytes per token** (covers code and Cyrillic), then capped by
-  `max_total_bytes`. A 1 MiB config limit therefore never wins over a small model's window.
+  `max_total_bytes`. An optional `context.max_context_tokens` caps the token budget below the
+  provider window (`.what-is-this.toml` may tighten it; empty means provider default). A 1 MiB
+  config limit therefore never wins over a small model's window.
   The estimate is shown in the UI and MCP summary ("~12k of 32k tokens"); it is an estimate, not
   a tokenizer. When `context_window` is absent (custom endpoint), only byte limits apply.
 - Expand folders recursively with the `ignore` crate (respects `.gitignore` unless disabled),
@@ -362,7 +365,12 @@ No tray in v1.
   ~100k estimated tokens show a subtle "large context — the answer may take longer" warning.
 - Streaming tokens via Tauri events; reasoning/thinking output (`chat://reasoning`) is shown in a
   collapsible, timer-labelled ("Thinking… N s") block and never mixed into the answer or history.
-  Stop button; markdown (no raw HTML); copy message.
+  A per-model effort selector uses the levels the selected model reports (`capabilities.reasoning.effort`
+  from an OpenAI-compatible `/models`, with a known-model fallback for metadata-free gateways such
+  as GLM 5.3 Flash and DeepSeek V4.1 Flash). `Auto` is the default and omits the `reasoning_effort`
+  hint so providers/models that do not support it are unaffected. Stop
+  button; markdown (no raw HTML); copy message; Retry after an error and Regenerate a completed
+  answer; per-code-block copy; autoscroll only while near the bottom.
 - "New chat" resets the session. A new menu invocation **replaces** the current session: an
   in-flight stream is cancelled, the transcript is cleared, and the new selection loads. One
   window, one session in v1; selections are never merged silently. The same request-file JSON is

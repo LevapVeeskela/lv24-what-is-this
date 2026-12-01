@@ -83,4 +83,46 @@ describe("chatReducer", () => {
     expect(state.messages).toEqual([]);
     expect(state.error).toBeNull();
   });
+
+  it("restart after an error re-arms the same prompt without a duplicate user bubble", () => {
+    let state = chatReducer(initialChatState, { type: "start", requestId: "r1", prompt: "retry me" });
+    state = chatReducer(state, { type: "delta", requestId: "r1", text: "partial" });
+    state = chatReducer(state, { type: "error", requestId: "r1", message: "boom" });
+    state = chatReducer(state, { type: "restart", requestId: "r2" });
+    expect(state.messages).toHaveLength(2);
+    expect(state.messages[0]).toMatchObject({ role: "user", text: "retry me" });
+    expect(state.messages[1]).toMatchObject({ id: "r2", role: "assistant", text: "", pending: true });
+    expect(state.activeRequestId).toBe("r2");
+    expect(state.error).toBeNull();
+    expect(state.lastUsage).toBeNull();
+
+    // The new turn streams into the re-armed bubble.
+    state = chatReducer(state, { type: "delta", requestId: "r2", text: "fresh" });
+    state = chatReducer(state, { type: "done", requestId: "r2" });
+    expect(state.messages[1]).toMatchObject({ text: "fresh", pending: false });
+    expect(state.messages).toHaveLength(2);
+  });
+
+  it("restart after a completed answer drops the old answer and keeps the prompt", () => {
+    let state = chatReducer(initialChatState, { type: "start", requestId: "r1", prompt: "ask" });
+    state = chatReducer(state, { type: "delta", requestId: "r1", text: "old answer" });
+    state = chatReducer(state, {
+      type: "done",
+      requestId: "r1",
+      usage: { inputTokens: 5, outputTokens: 7 },
+    });
+    state = chatReducer(state, { type: "restart", requestId: "r2" });
+    expect(state.messages).toHaveLength(2);
+    expect(state.messages[0]).toMatchObject({ role: "user", text: "ask" });
+    expect(state.messages[1]).toMatchObject({ id: "r2", role: "assistant", text: "", pending: true });
+    expect(state.lastUsage).toBeNull();
+    expect(state.cancelled).toBe(false);
+  });
+
+  it("restart with no trailing assistant turn still opens a new pending bubble", () => {
+    const state = chatReducer(initialChatState, { type: "restart", requestId: "r1" });
+    expect(state.messages).toHaveLength(1);
+    expect(state.messages[0]).toMatchObject({ id: "r1", role: "assistant", pending: true });
+    expect(state.activeRequestId).toBe("r1");
+  });
 });
