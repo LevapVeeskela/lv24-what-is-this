@@ -1,8 +1,15 @@
 //! Streaming chat commands: `chat_start` builds context from the session
 //! paths, reuses the stored multi-turn session (the context is sent exactly
-//! once per bundle), and spawns a task emitting `chat://delta|done|error`
-//! events tagged with `requestId`; `chat_cancel` aborts it. A new request
-//! replaces (aborts) the previous one. No secrets enter events.
+//! once per bundle), and spawns a task emitting
+//! `chat://delta|reasoning|done|error` events tagged with `requestId`;
+//! `chat_cancel` aborts it. A new request replaces (aborts) the previous one.
+//! Reasoning never enters the answer, the stored history or `chat://done`.
+//! A stream that goes silent for [`IDLE_TIMEOUT`] fails with
+//! [`IDLE_TIMEOUT_MESSAGE`], and a turn that ends without answer text fails
+//! with [`NO_ANSWER_MESSAGE`] (reasoning-only replies). No secrets enter
+//! events.
+
+use std::time::Duration;
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
@@ -14,6 +21,20 @@ use crate::state::{
     set_session_provider as set_session_provider_state, store_chat, take_chat,
 };
 
+/// Coalescing window for streamed text: at most one `chat://delta` and one
+/// `chat://reasoning` event per ~32 ms.
+const COALESCE_INTERVAL: Duration = Duration::from_millis(32);
+
+/// A stream that sends no event for this long is treated as dead.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Failure message for a silent provider (see [`IDLE_TIMEOUT`]).
+const IDLE_TIMEOUT_MESSAGE: &str = "provider sent no data for 120 s";
+
+/// Failure message for a turn that produced reasoning but no answer.
+const NO_ANSWER_MESSAGE: &str =
+    "model returned no answer (reasoning only); increase max_output_tokens or choose another model";
+
 /// Usage totals attached to `chat://done`. Mirrors the core `Usage` shape
 /// (`inputTokens`/`outputTokens`, null when the provider reported none).
 #[derive(Debug, Clone, Serialize)]
@@ -23,9 +44,11 @@ struct UsageDto {
     output_tokens: Option<u32>,
 }
 
+/// Coalesced text payload shared by `chat://delta` and `chat://reasoning`:
+/// `{ requestId, text }`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct DeltaPayload {
+struct TextPayload {
     request_id: String,
     text: String,
 }
@@ -139,21 +162,34 @@ async fn run_stream(
 ) {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<wit_core::Result<wit_core::ChatEvent>>(64);
     let stream_task = tauri::async_runtime::spawn(async move { client.stream_chat(req, tx).await });
-    // Coalesce deltas: flush at most every ~32 ms.
+    // Coalesce deltas and reasoning: flush at most every ~32 ms. Reasoning
+    // has its own buffer and event, so it can never leak into the answer.
     let mut pending = String::new();
+    let mut pending_reasoning = String::new();
     let mut full = String::new();
     let mut last_flush = tokio::time::Instant::now();
+    // Idle watchdog: reset on every provider event, never by our own ticks.
+    let mut last_activity = tokio::time::Instant::now();
     let mut usage: Option<UsageDto> = None;
     let mut failed: Option<String> = None;
+    let mut timed_out = false;
     loop {
         tokio::select! {
             event = rx.recv() => {
+                last_activity = tokio::time::Instant::now();
                 match event {
                     Some(Ok(wit_core::ChatEvent::Delta(piece))) => {
                         full.push_str(&piece);
                         pending.push_str(&piece);
-                        if last_flush.elapsed() >= std::time::Duration::from_millis(32) {
-                            emit_delta(&app, &request_id, &mut pending);
+                        if last_flush.elapsed() >= COALESCE_INTERVAL {
+                            flush_text(&app, &request_id, &mut pending, &mut pending_reasoning);
+                            last_flush = tokio::time::Instant::now();
+                        }
+                    }
+                    Some(Ok(wit_core::ChatEvent::Reasoning(piece))) => {
+                        pending_reasoning.push_str(&piece);
+                        if last_flush.elapsed() >= COALESCE_INTERVAL {
+                            flush_text(&app, &request_id, &mut pending, &mut pending_reasoning);
                             last_flush = tokio::time::Instant::now();
                         }
                     }
@@ -171,18 +207,29 @@ async fn run_stream(
                     None => break,
                 }
             }
-            () = tokio::time::sleep(std::time::Duration::from_millis(32)) => {
-                if !pending.is_empty() {
-                    emit_delta(&app, &request_id, &mut pending);
-                    last_flush = tokio::time::Instant::now();
+            () = tokio::time::sleep(COALESCE_INTERVAL) => {
+                flush_text(&app, &request_id, &mut pending, &mut pending_reasoning);
+                last_flush = tokio::time::Instant::now();
+                if last_activity.elapsed() >= IDLE_TIMEOUT {
+                    timed_out = true;
+                    failed = Some(IDLE_TIMEOUT_MESSAGE.to_string());
+                    break;
                 }
             }
         }
     }
-    if !pending.is_empty() {
-        emit_delta(&app, &request_id, &mut pending);
+    flush_text(&app, &request_id, &mut pending, &mut pending_reasoning);
+    if timed_out {
+        // A silent provider never returns: stop the task instead of waiting
+        // on it (and on its socket) forever.
+        stream_task.abort();
     }
     let _ = stream_task.await;
+    if failed.is_none() && full.trim().is_empty() {
+        // Reasoning-only turns are not an answer: fail so the UI shows why
+        // the bubble is empty instead of completing with nothing.
+        failed = Some(NO_ANSWER_MESSAGE.to_string());
+    }
     if let Some(message) = failed {
         fail_turn(&state, &request_id);
         let _ = app.emit(
@@ -205,14 +252,22 @@ async fn run_stream(
     }
 }
 
-fn emit_delta(app: &AppHandle, request_id: &str, pending: &mut String) {
+/// Flush both coalescing buffers: reasoning and answer travel on separate
+/// events and are never mixed.
+fn flush_text(app: &AppHandle, request_id: &str, answer: &mut String, reasoning: &mut String) {
+    emit_text(app, "chat://delta", request_id, answer);
+    emit_text(app, "chat://reasoning", request_id, reasoning);
+}
+
+/// Emit the buffered text for `event_name` (if any) and clear the buffer.
+fn emit_text(app: &AppHandle, event_name: &str, request_id: &str, pending: &mut String) {
     if pending.is_empty() {
         return;
     }
     let text = std::mem::take(pending);
     let _ = app.emit(
-        "chat://delta",
-        DeltaPayload {
+        event_name,
+        TextPayload {
             request_id: request_id.to_string(),
             text,
         },
@@ -240,4 +295,49 @@ pub async fn chat_cancel(
         },
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_payloads_serialize_as_request_id_and_text() {
+        let payload = TextPayload {
+            request_id: "r1".to_string(),
+            text: "chunk".to_string(),
+        };
+        assert_eq!(
+            serde_json::to_value(&payload).expect("serializes"),
+            serde_json::json!({"requestId": "r1", "text": "chunk"})
+        );
+    }
+
+    #[test]
+    fn done_payload_keeps_usage_out_of_reasoning_shape() {
+        // `chat://done` carries usage only; reasoning travels separately and
+        // must never appear in the terminal payload.
+        let payload = DonePayload {
+            request_id: "r1".to_string(),
+            usage: Some(UsageDto {
+                input_tokens: Some(3),
+                output_tokens: None,
+            }),
+            reason: "complete".to_string(),
+        };
+        let value = serde_json::to_value(&payload).expect("serializes");
+        assert_eq!(value["usage"]["inputTokens"], 3);
+        assert_eq!(value["usage"]["outputTokens"], serde_json::Value::Null);
+        assert!(value.get("text").is_none(), "{value}");
+    }
+
+    #[test]
+    fn watchdog_and_empty_answer_messages_are_stable() {
+        assert_eq!(IDLE_TIMEOUT, Duration::from_secs(120));
+        assert_eq!(IDLE_TIMEOUT_MESSAGE, "provider sent no data for 120 s");
+        assert_eq!(
+            NO_ANSWER_MESSAGE,
+            "model returned no answer (reasoning only); increase max_output_tokens or choose another model"
+        );
+    }
 }

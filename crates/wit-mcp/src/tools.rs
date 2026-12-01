@@ -346,6 +346,19 @@ fn context_summary(bundle: &ContextBundle) -> serde_json::Value {
     })
 }
 
+/// Fold one stream event into the collected answer.
+///
+/// Only [`ChatEvent::Delta`] text is collected and only [`ChatEvent::Done`]
+/// carries usage. Reasoning is the model's scratch output, never the answer:
+/// it is dropped so it can never end up in the MCP tool result.
+fn absorb(event: ChatEvent, text: &mut String, usage: &mut Option<Usage>) {
+    match event {
+        ChatEvent::Delta(piece) => text.push_str(&piece),
+        ChatEvent::Reasoning(_) => {}
+        ChatEvent::Done { usage: done_usage } => *usage = done_usage,
+    }
+}
+
 /// Stream a chat completion and concatenate the full text plus final usage.
 async fn collect_answer(
     client: ProviderClient,
@@ -356,12 +369,55 @@ async fn collect_answer(
     let mut text = String::new();
     let mut usage = None;
     while let Some(event) = rx.recv().await {
-        match event? {
-            ChatEvent::Delta(piece) => text.push_str(&piece),
-            ChatEvent::Done { usage: done_usage } => usage = done_usage,
-        }
+        absorb(event?, &mut text, &mut usage);
     }
     task.await
         .map_err(|err| WitError::Provider(format!("chat task failed: {err}")))??;
     Ok((text, usage))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absorb_drops_reasoning_and_keeps_answer_and_usage() {
+        let mut text = String::new();
+        let mut usage = None;
+        absorb(
+            ChatEvent::Reasoning("scratch".to_string()),
+            &mut text,
+            &mut usage,
+        );
+        assert!(text.is_empty(), "reasoning must never become the answer");
+        absorb(ChatEvent::Delta("Hi".to_string()), &mut text, &mut usage);
+        absorb(
+            ChatEvent::Reasoning("more scratch".to_string()),
+            &mut text,
+            &mut usage,
+        );
+        absorb(
+            ChatEvent::Delta(" there".to_string()),
+            &mut text,
+            &mut usage,
+        );
+        absorb(
+            ChatEvent::Done {
+                usage: Some(Usage {
+                    input_tokens: Some(3),
+                    output_tokens: Some(2),
+                }),
+            },
+            &mut text,
+            &mut usage,
+        );
+        assert_eq!(text, "Hi there");
+        assert_eq!(
+            usage,
+            Some(Usage {
+                input_tokens: Some(3),
+                output_tokens: Some(2),
+            })
+        );
+    }
 }

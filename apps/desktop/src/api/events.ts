@@ -1,6 +1,7 @@
 // Event names and payload shapes shared with the Rust backend.
 // `app://request` carries the prepared session summary (never file text);
 // `app://error` carries app-level failures (no `requestId` involved).
+// `chat://reasoning` streams the model's scratch output (never the answer).
 
 import type { SessionInfo } from "./chat";
 
@@ -11,8 +12,17 @@ export const APP_EVENTS = {
   appError: "app://error",
   secondInstance: "app://second-instance",
   chatDelta: "chat://delta",
+  chatReasoning: "chat://reasoning",
   chatDone: "chat://done",
   chatError: "chat://error",
+} as const;
+
+/** Chat stream event names, grouped for streaming consumers. */
+export const CHAT_EVENTS = {
+  delta: APP_EVENTS.chatDelta,
+  reasoning: APP_EVENTS.chatReasoning,
+  done: APP_EVENTS.chatDone,
+  error: APP_EVENTS.chatError,
 } as const;
 
 export interface RequestPayload {
@@ -27,6 +37,13 @@ export interface AppErrorPayload {
 }
 
 export interface ChatDeltaPayload {
+  requestId: string;
+  text: string;
+}
+
+/** Payload of `chat://reasoning`: scratch output, never appended to the
+ * answer, history or `chat://done`. */
+export interface ChatReasoningPayload {
   requestId: string;
   text: string;
 }

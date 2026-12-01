@@ -79,7 +79,10 @@ impl OpenAiProvider {
     /// Sends `stream: true` with the model, messages and `max_tokens`;
     /// `Authorization: Bearer <key>` only when a non-empty key was resolved.
     /// Each `choices[0].delta.content` string becomes a [`ChatEvent::Delta`];
-    /// one [`ChatEvent::Done`] (with the last usage seen, when any) ends the
+    /// `choices[0].delta.reasoning_content` (and `reasoning`, when a provider
+    /// uses that spelling) becomes [`ChatEvent::Reasoning`] — emitted before
+    /// any content of the same delta, never as part of the answer. One
+    /// [`ChatEvent::Done`] (with the last usage seen, when any) ends the
     /// stream. A dropped receiver cancels the stream and is `Ok(())`.
     pub async fn stream_chat(
         &self,
@@ -198,9 +201,10 @@ fn stream_error_message(payload: &serde_json::Value) -> Option<String> {
 
 /// Process one SSE event: `data: [DONE]` ends the stream with a single
 /// `Done`; an in-band `error` payload aborts with `WitError::Provider`;
-/// otherwise each `choices[0].delta.content` string becomes a `Delta` and
-/// any `usage` is remembered for the final `Done`. Empty data blocks (stray
-/// keepalives) are skipped.
+/// otherwise each `choices[0].delta.reasoning_content`/`reasoning` string
+/// becomes a `Reasoning` (emitted before any content of the same delta),
+/// each `content` string becomes a `Delta`, and any `usage` is remembered
+/// for the final `Done`. Empty data blocks (stray keepalives) are skipped.
 ///
 /// Returns `Ok(true)` when streaming must stop: `[DONE]` was consumed or
 /// the receiver was dropped (cancellation, not an error).
@@ -243,14 +247,30 @@ async fn handle_stream_event(
     if let Some(reported) = parse_usage(&payload) {
         *usage = Some(reported);
     }
-    let delta = payload
+    let Some(delta) = payload
         .get("choices")
         .and_then(serde_json::Value::as_array)
         .and_then(|choices| choices.first())
         .and_then(|choice| choice.get("delta"))
-        .and_then(|delta| delta.get("content"))
-        .and_then(serde_json::Value::as_str);
-    if let Some(text) = delta
+    else {
+        return Ok(false);
+    };
+    // Reasoning chunks (`reasoning_content`, or `reasoning` on some
+    // providers) precede the answer in every delta that carries both:
+    // emit them first, never as `Delta` (reasoning is not the answer).
+    // Empty strings are skipped.
+    for field in ["reasoning_content", "reasoning"] {
+        if let Some(text) = delta.get(field).and_then(serde_json::Value::as_str)
+            && !text.is_empty()
+            && tx
+                .send(Ok(ChatEvent::Reasoning(text.to_string())))
+                .await
+                .is_err()
+        {
+            return Ok(true);
+        }
+    }
+    if let Some(text) = delta.get("content").and_then(serde_json::Value::as_str)
         && !text.is_empty()
         && tx
             .send(Ok(ChatEvent::Delta(text.to_string())))
@@ -478,6 +498,55 @@ mod tests {
                         output_tokens: Some(2),
                     }),
                 },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn openai_stream_emits_reasoning_before_content_and_one_done() {
+        use tokio::sync::mpsc;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        use crate::providers::ChatEvent;
+
+        let server = MockServer::start().await;
+        // Reasoning arrives first, sometimes under either spelling, and a
+        // delta can carry reasoning and content together: reasoning must be
+        // emitted first and never as answer text.
+        let sse_body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Think\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"ing\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning\":\" ahead\",\"content\":\"An\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"swer\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"\"}}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse_body),
+            )
+            .mount(&server)
+            .await;
+        let client = ProviderClient::build(&cfg(&server.uri()), None).unwrap();
+        let (tx, mut rx) = mpsc::channel(8);
+        client.stream_chat(stream_req(), tx).await.unwrap();
+        let mut events = Vec::new();
+        while let Some(event) = rx.recv().await {
+            events.push(event.unwrap());
+        }
+        assert_eq!(
+            events,
+            vec![
+                ChatEvent::Reasoning("Think".to_string()),
+                ChatEvent::Reasoning("ing".to_string()),
+                ChatEvent::Reasoning(" ahead".to_string()),
+                ChatEvent::Delta("An".to_string()),
+                ChatEvent::Delta("swer".to_string()),
+                ChatEvent::Done { usage: None },
             ]
         );
     }

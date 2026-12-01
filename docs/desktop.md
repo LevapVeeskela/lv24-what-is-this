@@ -4,15 +4,23 @@ Tauri 2 + React 19 chat window over files and folders selected in Explorer
 (or passed via `what-is-this open`). Windows-only in this build. The backend
 (`apps/desktop/src-tauri`) reuses `wit-core` in-process; the UI talks to it
 only through Tauri commands and events. Exactly one capability
-(`core:event:default`); no fs/shell/http/dialog/opener plugins.
+(`core:event:default`); no fs/shell/http/dialog/opener plugins. The window is
+1100×760 by default (minimum 900×600) with a ChatGPT-like sidebar (New chat,
+context, providers, Settings) and a centered conversation column.
 
 ## Chat
 
-- Header: provider/model dropdowns, file context summary (count/bytes/tokens).
-- Composer: Enter sends, Shift+Enter newline; stop, new chat, copy per message.
+- Top bar: provider/model dropdowns, model refresh, compact context chips
+  (files, formatted bytes, ~tokens), locale.
+- Sidebar: brand, New chat, context summary + file list, provider switcher,
+  Settings. No chat history (no persistence).
+- Composer: Enter sends, Shift+Enter newline; circular send/stop; IME-safe.
 - Markdown answers (`react-markdown` + GFM); raw HTML is not rendered.
-- Streaming via `chat://delta` (coalesced), `chat://done`, `chat://error`.
-  A new request replaces the current session and cancels the in-flight stream.
+- Streaming via `chat://delta` (coalesced), `chat://reasoning` (thinking text,
+  shown in a collapsible timer block and never mixed into the answer),
+  `chat://done`, `chat://error`. A new request replaces the current session and
+  cancels the in-flight stream. A 120 s idle watchdog and a reasoning-only
+  empty-answer guard surface an error instead of hanging.
 - Model switching is per-session: `list_models` (cached, refreshable) feeds
   the dropdown; switching does not rewrite the stored provider config.
 - Provider with no key: inline error with a Settings shortcut, message kept.

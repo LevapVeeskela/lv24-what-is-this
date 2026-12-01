@@ -1,7 +1,10 @@
-// Chat window: header (provider/model/locale), context bar, messages,
-// composer. Listeners are registered once at mount (before any `chat_start`
-// invoke) and cleaned up on unmount; the reducer ignores stale request ids
-// so a replaced session never receives another session's text.
+// Chat window: sidebar (brand, new chat, context, providers, settings) and
+// a main chat column (top bar with provider/model, messages, composer).
+// Listeners are registered once at mount (before any `chat_start` invoke)
+// and cleaned up on unmount; the reducer ignores stale request ids so a
+// replaced session never receives another session's text. Reasoning
+// (`chat://reasoning`) accumulates per request and shows as a collapsible
+// panel with a live elapsed timer while the turn streams.
 //
 // Settings and the first-run wizard render as views over the same state;
 // every write goes through the backend user layer (never localStorage).
@@ -12,24 +15,38 @@ import { listen } from "@tauri-apps/api/event";
 import { cancelChat, newChat as backendNewChat, prepareSession, setSessionProvider, startChat } from "./api/chat";
 import type { SessionInfo } from "./api/chat";
 import { chatReducer, initialChatState } from "./api/chatReducer";
-import type { AppErrorPayload, ChatDeltaPayload, ChatDonePayload, ChatErrorPayload, RequestPayload } from "./api/events";
+import type {
+  AppErrorPayload,
+  ChatDeltaPayload,
+  ChatDonePayload,
+  ChatErrorPayload,
+  ChatReasoningPayload,
+  RequestPayload,
+} from "./api/events";
 import { APP_EVENTS } from "./api/events";
 import type { AppStateDto, PendingView } from "./api/state";
 import { saveSettings, settingsFromDto } from "./api/settings";
 import { Composer } from "./components/Composer";
-import { ContextBar } from "./components/ContextBar";
 import type { ContextSummary } from "./components/ContextBar";
 import { ErrorBanner } from "./components/ErrorBanner";
 import { Header } from "./components/Header";
 import type { LocaleChoice } from "./components/Header";
 import { MessageList } from "./components/MessageList";
+import type { ReasoningView } from "./components/MessageList";
 import { Settings } from "./components/Settings";
+import { Sidebar } from "./components/Sidebar";
 import { Wizard } from "./components/Wizard";
 import { resolveLocale, translate } from "./i18n";
 import { resolveTheme } from "./api/validation";
 import type { Locale, MessageKey } from "./i18n";
 
 const FALLBACK_TITLE = "What is this?";
+
+/** Accumulated reasoning text for one request (`chat://reasoning` events). */
+interface ReasoningTurn {
+  requestId: string;
+  text: string;
+}
 
 function summaryFromSession(info: SessionInfo): ContextSummary {
   return {
@@ -56,6 +73,8 @@ export function App() {
   const [modelsLoading, setModelsLoading] = useState(false);
   const [modelsError, setModelsError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [reasoning, setReasoning] = useState<ReasoningTurn | null>(null);
+  const [turnStartedAt, setTurnStartedAt] = useState<number | null>(null);
 
   const activeRequestId = useRef<string | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
@@ -91,6 +110,28 @@ export function App() {
     query.addEventListener("change", apply);
     return () => query.removeEventListener("change", apply);
   }, [state?.theme]);
+
+  // Live timer for the streaming placeholder ("Думаю… N с"): re-render once
+  // a second while a turn is in flight; the elapsed value is derived at
+  // render time from `turnStartedAt`.
+  const [, setTick] = useState(0);
+  const streaming = chat.activeRequestId !== null;
+  useEffect(() => {
+    if (!streaming || turnStartedAt === null) {
+      return;
+    }
+    const timer = window.setInterval(() => setTick((v) => v + 1), 1000);
+    return () => window.clearInterval(timer);
+  }, [streaming, turnStartedAt]);
+  const elapsedSeconds =
+    streaming && turnStartedAt !== null
+      ? Math.max(0, Math.floor((Date.now() - turnStartedAt) / 1000))
+      : null;
+  const reasoningLive = streaming && reasoning !== null && reasoning.requestId === chat.activeRequestId;
+  const reasoningView: ReasoningView | null =
+    reasoning !== null
+      ? { requestId: reasoning.requestId, text: reasoning.text, live: reasoningLive }
+      : null;
 
   // Initial state load. The raw `localeSetting` (system/en/ru/zh-CN) seeds
   // the locale choice; the user override persists to the config, never to
@@ -194,6 +235,8 @@ export function App() {
     }
     dispatch({ type: "request_replacement" });
     setNotice(null);
+    setReasoning(null);
+    setTurnStartedAt(null);
     setView("chat");
     setSessionPaths(payload.paths);
     if (payload.summary !== undefined && payload.summary !== null) {
@@ -230,6 +273,15 @@ export function App() {
               requestId: event.payload.requestId,
               text: event.payload.text,
             });
+          }
+        }),
+        listen<ChatReasoningPayload>(APP_EVENTS.chatReasoning, (event) => {
+          if (activeRequestId.current === event.payload.requestId) {
+            setReasoning((prev) =>
+              prev !== null && prev.requestId === event.payload.requestId
+                ? { ...prev, text: prev.text + event.payload.text }
+                : { requestId: event.payload.requestId, text: event.payload.text },
+            );
           }
         }),
         listen<ChatDonePayload>(APP_EVENTS.chatDone, (event) => {
@@ -318,6 +370,8 @@ export function App() {
       activeRequestId.current = id;
       dispatch({ type: "start", requestId: id, prompt });
       setNotice(null);
+      setReasoning({ requestId: id, text: "" });
+      setTurnStartedAt(Date.now());
       void startChat(id, prompt, providerId, model !== "" ? model : null)
         .catch((err: unknown) => {
           if (activeRequestId.current === id) {
@@ -337,6 +391,8 @@ export function App() {
     stopTurn();
     dispatch({ type: "reset" });
     setNotice(null);
+    setReasoning(null);
+    setTurnStartedAt(null);
     void backendNewChat().catch(() => undefined);
     setView("chat");
     composerRef.current?.focus();
@@ -420,7 +476,7 @@ export function App() {
 
   if (loadError !== null) {
     return (
-      <main className="shell">
+      <main className="page">
         <h1>{FALLBACK_TITLE}</h1>
         <p role="alert">{t("app.loadError", { message: loadError })}</p>
       </main>
@@ -429,7 +485,7 @@ export function App() {
 
   if (state === null) {
     return (
-      <main className="shell">
+      <main className="page">
         <h1>{FALLBACK_TITLE}</h1>
         <p>{t("app.loading")}</p>
       </main>
@@ -438,7 +494,7 @@ export function App() {
 
   if (view === "settings") {
     return (
-      <main className="shell">
+      <main className="page">
         <Settings t={t} dto={state} onState={applyState} onClose={() => setView("chat")} />
       </main>
     );
@@ -446,7 +502,7 @@ export function App() {
 
   if (view === "wizard") {
     return (
-      <main className="shell">
+      <main className="page">
         <Wizard
           t={t}
           systemLocale={state.systemLocale}
@@ -465,91 +521,96 @@ export function App() {
     );
   }
 
-  const contextLabel =
-    summary === null || summary.files === 0
-      ? t("context.empty")
-      : t("context.summary", {
-          files: summary.files,
-          bytes: summary.totalBytes,
-          tokens: summary.estimatedTokens,
-        });
+  const contextSummary =
+    summary ?? { files: 0, totalBytes: 0, estimatedTokens: 0, truncated: false };
 
   return (
-    <main className="shell">
-      <Header
+    <div className="app">
+      <Sidebar
         t={t}
-        title={state.windowTitle ?? t("app.title")}
         providers={providers}
         providerId={providerId}
-        model={model}
-        models={models}
-        modelsLoading={modelsLoading}
-        modelsError={modelsError}
-        contextLabel={contextLabel}
-        streaming={chat.activeRequestId !== null}
-        localeChoice={localeChoice}
-        systemLocale={systemLocale}
-        onProviderChange={changeProvider}
-        onModelChange={changeModel}
-        onRefreshModels={refreshModels}
-        onLocaleChange={changeLocale}
+        streaming={streaming}
+        summary={contextSummary}
+        paths={sessionPaths}
         onNewChat={newChat}
+        onProviderChange={changeProvider}
         onOpenSettings={openSettings}
       />
-      {state.loadError !== null && (
-        <p className="inline-error" role="alert">
-          {t("app.degraded", { message: state.loadError })}
-        </p>
-      )}
-      {state.projectOverlay !== null && (
-        <p className="overlay-note">{t("overlay.active", { path: state.projectOverlay })}</p>
-      )}
-      {state.pendingView !== null && (
-        <section className="pending-view" aria-label="pending">
-          <p>{t(pendingViewBanner(state.pendingView))}</p>
-          <button type="button" onClick={() => setView("chat")}>
-            {t("common.close")}
-          </button>
-        </section>
-      )}
-      <ContextBar
-        t={t}
-        summary={summary ?? { files: 0, totalBytes: 0, estimatedTokens: 0, truncated: false }}
-        paths={sessionPaths}
-      />
-      {(chat.error !== null || notice !== null) && (
-        <ErrorBanner
+      <div className="chat-main">
+        <Header
           t={t}
-          message={chat.error ?? notice ?? ""}
-          onOpenSettings={openSettings}
-          onOpenSetup={openSetup}
-          onRetry={null}
-          onDismiss={chat.error !== null ? dismissChatError : dismissNotice}
+          providers={providers}
+          providerId={providerId}
+          model={model}
+          models={models}
+          modelsLoading={modelsLoading}
+          modelsError={modelsError}
+          summary={contextSummary}
+          streaming={streaming}
+          localeChoice={localeChoice}
+          systemLocale={systemLocale}
+          onProviderChange={changeProvider}
+          onModelChange={changeModel}
+          onRefreshModels={refreshModels}
+          onLocaleChange={changeLocale}
         />
-      )}
-      <MessageList
-        t={t}
-        messages={chat.messages}
-        thinking={chat.activeRequestId !== null}
-      />
-      {chat.lastUsage !== null &&
-        chat.lastUsage.inputTokens !== null &&
-        chat.lastUsage.outputTokens !== null && (
-          <p className="usage-line">
-            {t("chat.usage", {
-              input: chat.lastUsage.inputTokens,
-              output: chat.lastUsage.outputTokens,
-            })}
+        {state.loadError !== null && (
+          <p className="inline-error degraded-note" role="alert">
+            {t("app.degraded", { message: state.loadError })}
           </p>
         )}
-      <Composer
-        ref={composerRef}
-        t={t}
-        streaming={chat.activeRequestId !== null}
-        disabled={sessionPaths.length === 0}
-        onSend={send}
-        onStop={stopTurn}
-      />
-    </main>
+        {state.projectOverlay !== null && (
+          <p className="overlay-note">{t("overlay.active", { path: state.projectOverlay })}</p>
+        )}
+        {state.pendingView !== null && (
+          <section className="pending-view" aria-label="pending">
+            <p>{t(pendingViewBanner(state.pendingView))}</p>
+            <button type="button" onClick={() => setView("chat")}>
+              {t("common.close")}
+            </button>
+          </section>
+        )}
+        {(chat.error !== null || notice !== null) && (
+          <ErrorBanner
+            t={t}
+            message={chat.error ?? notice ?? ""}
+            onOpenSettings={openSettings}
+            onOpenSetup={openSetup}
+            onRetry={null}
+            onDismiss={chat.error !== null ? dismissChatError : dismissNotice}
+          />
+        )}
+        <div className="chat-scroll">
+          <div className="conversation">
+            <MessageList
+              t={t}
+              messages={chat.messages}
+              thinking={streaming}
+              elapsed={elapsedSeconds}
+              reasoning={reasoningView}
+            />
+            {chat.lastUsage !== null &&
+              chat.lastUsage.inputTokens !== null &&
+              chat.lastUsage.outputTokens !== null && (
+                <p className="usage-line">
+                  {t("chat.usage", {
+                    input: chat.lastUsage.inputTokens,
+                    output: chat.lastUsage.outputTokens,
+                  })}
+                </p>
+              )}
+          </div>
+        </div>
+        <Composer
+          ref={composerRef}
+          t={t}
+          streaming={streaming}
+          disabled={sessionPaths.length === 0}
+          onSend={send}
+          onStop={stopTurn}
+        />
+      </div>
+    </div>
   );
 }

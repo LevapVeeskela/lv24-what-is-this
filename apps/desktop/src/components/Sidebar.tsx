@@ -1,0 +1,118 @@
+// Left sidebar: brand, "New chat", context block (formatted summary +
+// expandable file list), provider switcher with active highlight, Settings
+// at the bottom. No chat history — the session is never persisted.
+
+import { useState } from "react";
+import type { ProviderDto } from "../api/state";
+import { formatBytes, formatTokens, LARGE_CONTEXT_TOKENS } from "./ContextBar";
+import type { ContextSummary } from "./ContextBar";
+import type { Translate } from "./Header";
+
+interface SidebarProps {
+  t: Translate;
+  providers: ProviderDto[];
+  providerId: string | null;
+  /** True while a turn streams: provider switching locks (existing behavior). */
+  streaming: boolean;
+  summary: ContextSummary;
+  paths: string[];
+  onNewChat: () => void;
+  onProviderChange: (id: string) => void;
+  onOpenSettings: () => void;
+}
+
+export function Sidebar({
+  t,
+  providers,
+  providerId,
+  streaming,
+  summary,
+  paths,
+  onNewChat,
+  onProviderChange,
+  onOpenSettings,
+}: SidebarProps) {
+  const [expanded, setExpanded] = useState(false);
+  const large = summary.estimatedTokens > LARGE_CONTEXT_TOKENS;
+  return (
+    <aside className="sidebar">
+      <div className="sidebar-brand">
+        <span className="brand-mark" aria-hidden="true">
+          ?
+        </span>
+        <span className="brand-name">{t("app.title")}</span>
+      </div>
+      <button type="button" className="new-chat" onClick={onNewChat}>
+        <span className="new-chat-icon" aria-hidden="true">
+          ＋
+        </span>
+        {t("header.newChat")}
+      </button>
+
+      <section className="sidebar-section" aria-label="context">
+        <h2 className="sidebar-heading">{t("sidebar.context")}</h2>
+        {summary.files === 0 ? (
+          <p className="sidebar-empty">{t("context.empty")}</p>
+        ) : (
+          <div className="context-block">
+            <p className="context-line">
+              {t("context.summary", {
+                files: summary.files,
+                bytes: formatBytes(summary.totalBytes),
+                tokens: formatTokens(summary.estimatedTokens),
+              })}
+              {summary.truncated ? ` · ${t("context.truncated")}` : ""}
+            </p>
+            {large && (
+              <p className="chip chip-warning context-warning">{t("context.largeWarning")}</p>
+            )}
+            <button
+              type="button"
+              className="link-button"
+              onClick={() => setExpanded((v) => !v)}
+              aria-expanded={expanded}
+            >
+              {expanded ? t("context.hideFiles") : t("context.showFiles")}
+            </button>
+            {expanded && (
+              <ul className="context-files">
+                {paths.map((p) => (
+                  <li key={p}>{p}</li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+      </section>
+
+      {providers.length > 0 && (
+        <section className="sidebar-section" aria-label="providers">
+          <h2 className="sidebar-heading">{t("sidebar.providers")}</h2>
+          <ul className="provider-nav">
+            {providers.map((p) => (
+              <li key={p.id}>
+                <button
+                  type="button"
+                  className={`provider-item${p.id === providerId ? " active" : ""}`}
+                  disabled={streaming}
+                  aria-current={p.id === providerId || undefined}
+                  onClick={() => onProviderChange(p.id)}
+                >
+                  <span className="provider-dot" aria-hidden="true" />
+                  <span className="provider-label">{p.label}</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      <div className="sidebar-footer">
+        <button type="button" className="sidebar-settings" onClick={onOpenSettings}>
+          <span aria-hidden="true">⚙</span>
+          {t("header.settings")}
+        </button>
+      </div>
+    </aside>
+  );
+}
