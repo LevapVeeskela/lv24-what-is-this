@@ -503,8 +503,9 @@ fn sync_menu_dll(dir: &Path, top_level: bool) -> Result<()> {
     }
 }
 
-/// Resolve the manifest: explicit, then next to the external dir, then the
-/// repo `packaging/windows/msix/AppxManifest.xml` above the CLI.
+/// Resolve the manifest: explicit, then next to the external dir, then its
+/// `msix\` subdirectory (the NSIS bundle layout), then the repo
+/// `packaging/windows/msix/AppxManifest.xml` above the CLI.
 #[cfg(windows)]
 fn resolve_manifest(manifest_path: Option<&Path>, external_dir: &Path) -> Result<PathBuf> {
     if let Some(path) = manifest_path {
@@ -519,6 +520,10 @@ fn resolve_manifest(manifest_path: Option<&Path>, external_dir: &Path) -> Result
     let sibling = external_dir.join("AppxManifest.xml");
     if sibling.is_file() {
         return Ok(sibling);
+    }
+    let msix_subdir = external_dir.join(r"msix\AppxManifest.xml");
+    if msix_subdir.is_file() {
+        return Ok(msix_subdir);
     }
     let mut cursor = std::env::current_exe().ok();
     for _ in 0..6 {
@@ -639,6 +644,21 @@ mod tests {
         assert_eq!(
             check_external_files(dir.path(), true).expect("legacy dll is enough"),
             DllState::FromLegacy
+        );
+    }
+
+    /// The NSIS bundle keeps the manifest in an `msix\` subdirectory of the
+    /// install dir; a later `menu install --dev` from there must find it.
+    #[cfg(windows)]
+    #[test]
+    fn manifest_resolution_finds_the_msix_subdir_of_the_install_dir() {
+        let dir = tempfile::tempdir().expect("temp external dir");
+        let manifest = dir.path().join("msix").join("AppxManifest.xml");
+        std::fs::create_dir_all(manifest.parent().expect("parent")).expect("create msix dir");
+        std::fs::write(&manifest, b"<manifest/>").expect("seed manifest");
+        assert_eq!(
+            resolve_manifest(None, dir.path()).expect("msix subdir is discovered"),
+            manifest
         );
     }
 

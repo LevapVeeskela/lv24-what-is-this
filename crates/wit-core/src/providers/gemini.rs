@@ -350,6 +350,7 @@ mod tests {
                 content: "hi".to_string(),
             }],
             max_output_tokens: 64,
+            reasoning_effort: None,
         }
     }
 
@@ -726,6 +727,7 @@ mod tests {
                 },
             ],
             max_output_tokens: 64,
+            reasoning_effort: None,
         };
         let (tx, mut rx) = mpsc::channel(8);
         provider.stream_chat(req, tx).await.unwrap();
@@ -735,6 +737,45 @@ mod tests {
         }
         // Empty `{}` payload: no text, no usage — exactly one `Done`.
         assert_eq!(events, vec![ChatEvent::Done { usage: None }]);
+    }
+
+    #[tokio::test]
+    async fn gemini_never_sends_reasoning_effort() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1beta/models/gemini-x:streamGenerateContent"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string("data: {}\n\n"),
+            )
+            .mount(&server)
+            .await;
+        let provider = GeminiProvider::new(&cfg(&server.uri()), None).unwrap();
+        let mut req = stream_req();
+        // Gemini controls reasoning through `generationConfig.thinkingConfig`;
+        // the OpenAI-style field must never be sent.
+        req.reasoning_effort = Some("high".to_string());
+        let (tx, mut rx) = mpsc::channel(8);
+        provider.stream_chat(req, tx).await.unwrap();
+        while rx.recv().await.is_some() {}
+        let requests = server
+            .received_requests()
+            .await
+            .expect("request recording is enabled");
+        assert_eq!(requests.len(), 1);
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).expect("JSON body");
+        assert!(
+            body.get("reasoning_effort").is_none(),
+            "gemini bodies must not carry reasoning_effort: {body}"
+        );
+        assert!(
+            body.get("generationConfig").is_some(),
+            "generationConfig stays intact: {body}"
+        );
     }
 
     #[tokio::test]

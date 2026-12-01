@@ -82,6 +82,7 @@ fn chat_req(messages: Vec<ChatMessage>) -> ChatRequest {
         model: "test-model".to_string(),
         messages,
         max_output_tokens: 64,
+        reasoning_effort: None,
     }
 }
 

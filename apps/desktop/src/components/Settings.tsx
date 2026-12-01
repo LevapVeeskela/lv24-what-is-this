@@ -541,6 +541,8 @@ export function Settings({ t, dto, onState, onClose }: SettingsProps) {
                 maxFiles: Number(form.maxFiles),
                 maxFileBytes: Number(form.maxFileBytes),
                 maxTotalBytes: Number(form.maxTotalBytes),
+                maxContextTokens:
+                  form.maxContextTokens.trim() === "" ? null : Number(form.maxContextTokens),
                 useGitignore: form.useGitignore,
                 skipSecretFiles: form.skipSecretFiles,
                 extraIgnore: parseExtraIgnore(form.extraIgnore),
@@ -579,6 +581,15 @@ export function Settings({ t, dto, onState, onClose }: SettingsProps) {
             inputMode="numeric"
             value={form.maxTotalBytes}
             onChange={(e) => setForm({ ...form, maxTotalBytes: e.target.value })}
+          />
+        </label>
+        <label>
+          {t("settings.maxContextTokens")}
+          <input
+            inputMode="numeric"
+            value={form.maxContextTokens}
+            placeholder={t("settings.maxContextPlaceholder")}
+            onChange={(e) => setForm({ ...form, maxContextTokens: e.target.value })}
           />
         </label>
         <label>
@@ -686,6 +697,7 @@ function settingsForm(dto: AppStateDto): {
   maxFiles: string;
   maxFileBytes: string;
   maxTotalBytes: string;
+  maxContextTokens: string;
   useGitignore: boolean;
   skipSecretFiles: boolean;
   extraIgnore: string;
@@ -698,6 +710,7 @@ function settingsForm(dto: AppStateDto): {
     maxFiles: String(dto.maxFiles),
     maxFileBytes: String(dto.maxFileBytes),
     maxTotalBytes: String(dto.maxTotalBytes),
+    maxContextTokens: dto.maxContextTokens !== null ? String(dto.maxContextTokens) : "",
     useGitignore: dto.useGitignore,
     skipSecretFiles: dto.skipSecretFiles,
     extraIgnore: dto.extraIgnore.join("\n"),

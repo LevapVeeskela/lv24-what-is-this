@@ -1,0 +1,783 @@
+//! The updater orchestration: check, stage, install and roll back.
+//!
+//! Release ordering is by semantic version, never by upload time. A release
+//! is only considered when it carries a signed manifest whose signature
+//! verifies against a key embedded in this build, whose tag matches the
+//! manifest version, whose channel matches the GitHub prerelease flag, and
+//! which carries an asset for the running platform with a valid SHA-256.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use crate::channel::Channel;
+use crate::error::{Result, UpdateError};
+use crate::github::{GitHubRelease, Http, MAX_DOWNLOAD_BYTES, ReleaseSource};
+use crate::manifest::{
+    AssetKind, MANIFEST_ASSET, MAX_MANIFEST_BYTES, MAX_SIGNATURE_BYTES, ReleaseAsset,
+    ReleaseManifest, SIGNATURE_ASSET, TrustedKeys, is_valid_sha256, normalize_sha256,
+    parse_version,
+};
+use crate::staging::{
+    ApplyReport, RollbackReport, apply_payload, prune_versions, rollback, unpack_zip, verify_file,
+    version_dir,
+};
+
+/// Public product repository publishing releases (confirm before first tag).
+pub const DEFAULT_REPO: &str = "LevapVeeskela/lv24-what-is-this";
+/// Environment override for the release repository (maintainer/test seam).
+pub const ENV_REPO: &str = "WIT_UPDATE_REPO";
+/// Environment override for the API root (maintainer/test seam, loopback only
+/// for plain HTTP).
+pub const ENV_API_BASE: &str = "WIT_UPDATE_API_BASE";
+
+/// Construction options for [`Updater`].
+#[derive(Debug, Clone)]
+pub struct UpdaterOptions {
+    /// `owner/name`; defaults to [`DEFAULT_REPO`].
+    pub repo: Option<String>,
+    /// API root; defaults to [`crate::github::DEFAULT_API_BASE`].
+    pub api_base: Option<String>,
+    /// Subscription channel.
+    pub channel: Channel,
+    /// Version of the running build.
+    pub current_version: String,
+    /// Target OS; defaults to `std::env::consts::OS`.
+    pub os: Option<String>,
+    /// Target architecture; defaults to `std::env::consts::ARCH`.
+    pub arch: Option<String>,
+    /// Trusted keys; defaults to the keys embedded in this build.
+    pub keys: Option<TrustedKeys>,
+    /// GitHub API token (never sent to asset downloads).
+    pub token: Option<String>,
+    /// Staging root (`.../updates`).
+    pub update_dir: PathBuf,
+    /// Directory holding the installed binaries.
+    pub install_dir: PathBuf,
+    /// HTTP timeout; defaults to 60 s.
+    pub timeout: Option<Duration>,
+}
+
+/// A verified release newer than the running build.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseInfo {
+    /// Verified manifest.
+    pub manifest: ReleaseManifest,
+    /// Parsed manifest version (equals the Git tag).
+    pub version: semver::Version,
+    /// Channel implied by the GitHub prerelease flag.
+    pub channel: Channel,
+    /// CLI archive for the running platform.
+    pub asset: ReleaseAsset,
+}
+
+impl ReleaseInfo {
+    /// True when the release expects a newer config schema than this build.
+    pub fn requires_newer_config(&self) -> bool {
+        self.manifest.requires_newer_config()
+    }
+}
+
+/// The updater for one build, platform and channel.
+#[derive(Debug, Clone)]
+pub struct Updater {
+    source: ReleaseSource,
+    channel: Channel,
+    current: semver::Version,
+    os: String,
+    arch: String,
+    http: Http,
+    keys: TrustedKeys,
+    token: Option<String>,
+    update_dir: PathBuf,
+    install_dir: PathBuf,
+}
+
+impl Updater {
+    /// Build an updater, applying the documented defaults.
+    pub fn new(options: UpdaterOptions) -> Result<Self> {
+        let repo = options
+            .repo
+            .or_else(|| std::env::var(ENV_REPO).ok())
+            .unwrap_or_else(|| DEFAULT_REPO.to_string());
+        let api_base = options
+            .api_base
+            .or_else(|| std::env::var(ENV_API_BASE).ok())
+            .unwrap_or_else(|| crate::github::DEFAULT_API_BASE.to_string());
+        let source = ReleaseSource::new(&repo, &api_base)?;
+        let current = parse_version(&options.current_version)?;
+        let os = options
+            .os
+            .unwrap_or_else(|| std::env::consts::OS.to_string());
+        let arch = options
+            .arch
+            .unwrap_or_else(|| std::env::consts::ARCH.to_string());
+        let keys = match options.keys {
+            Some(keys) => keys,
+            None => TrustedKeys::embedded()?,
+        };
+        let http = match options.timeout {
+            Some(timeout) => Http::with_timeout(timeout)?,
+            None => Http::new()?,
+        };
+        Ok(Self {
+            source,
+            channel: options.channel,
+            current,
+            os,
+            arch,
+            http,
+            keys,
+            token: options.token,
+            update_dir: options.update_dir,
+            install_dir: options.install_dir,
+        })
+    }
+
+    /// Subscription channel.
+    pub fn channel(&self) -> Channel {
+        self.channel
+    }
+
+    /// Running version.
+    pub fn current_version(&self) -> &semver::Version {
+        &self.current
+    }
+
+    /// Trusted keys in use.
+    pub fn keys(&self) -> &TrustedKeys {
+        &self.keys
+    }
+
+    /// Staging root.
+    pub fn update_dir(&self) -> &Path {
+        &self.update_dir
+    }
+
+    /// Directory whose binaries are replaced.
+    pub fn install_dir(&self) -> &Path {
+        &self.install_dir
+    }
+
+    /// Find the newest release newer than the running build.
+    ///
+    /// `Ok(None)` means "up to date". Releases that are unsigned, signed by an
+    /// unknown key, tampered with, or missing this platform's asset are
+    /// skipped; the newest *valid* release wins.
+    pub async fn check(&self) -> Result<Option<ReleaseInfo>> {
+        if self.keys.is_empty() {
+            return Err(UpdateError::NoTrustedKeys);
+        }
+        let releases = self
+            .source
+            .list_releases(&self.http, self.token.as_deref())
+            .await?;
+        let mut candidates: Vec<(semver::Version, Channel, GitHubRelease)> = Vec::new();
+        for release in releases {
+            if release.draft {
+                continue;
+            }
+            let Ok(version) = parse_version(&release.tag_name) else {
+                continue;
+            };
+            let release_channel = if release.prerelease {
+                Channel::Beta
+            } else {
+                Channel::Stable
+            };
+            if !self.channel.accepts(release_channel) {
+                continue;
+            }
+            if release.asset(MANIFEST_ASSET).is_none() {
+                // Unsigned releases are skipped, never fatal.
+                continue;
+            }
+            candidates.push((version, release_channel, release));
+        }
+        // Semantic-version ordering, never upload time.
+        candidates.sort_by(|left, right| right.0.cmp(&left.0));
+        if candidates.is_empty() {
+            return Err(UpdateError::Manifest(format!(
+                "no release on the {} channel carries a signed {MANIFEST_ASSET}",
+                self.channel
+            )));
+        }
+
+        let mut last_error: Option<UpdateError> = None;
+        for (version, release_channel, release) in candidates {
+            match self
+                .verify_release(&release, &version, release_channel)
+                .await
+            {
+                Ok(info) => {
+                    return Ok((info.version > self.current).then_some(info));
+                }
+                Err(err) => last_error = Some(err),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            UpdateError::Manifest("no verifiable release on the channel".to_string())
+        }))
+    }
+
+    /// Verify one candidate release and pick the platform asset.
+    async fn verify_release(
+        &self,
+        release: &GitHubRelease,
+        version: &semver::Version,
+        release_channel: Channel,
+    ) -> Result<ReleaseInfo> {
+        let manifest_asset = release
+            .asset(MANIFEST_ASSET)
+            .ok_or_else(|| UpdateError::Unsigned(MANIFEST_ASSET.to_string()))?;
+        let signature_asset = release
+            .asset(SIGNATURE_ASSET)
+            .ok_or_else(|| UpdateError::Unsigned(SIGNATURE_ASSET.to_string()))?;
+        let manifest_bytes = self
+            .http
+            .get_capped(
+                &manifest_asset.browser_download_url,
+                MAX_MANIFEST_BYTES,
+                self.token.as_deref(),
+            )
+            .await?;
+        let signature_bytes = self
+            .http
+            .get_capped(
+                &signature_asset.browser_download_url,
+                MAX_SIGNATURE_BYTES,
+                self.token.as_deref(),
+            )
+            .await?;
+        let signature =
+            std::str::from_utf8(&signature_bytes).map_err(|_| UpdateError::BadSignature)?;
+        let manifest = ReleaseManifest::verify_and_parse(&manifest_bytes, signature, &self.keys)?;
+
+        if &manifest.semver()? != version {
+            return Err(UpdateError::VersionMismatch {
+                tag: release.tag_name.clone(),
+                version: manifest.version.clone(),
+            });
+        }
+        if manifest.channel != release_channel {
+            return Err(UpdateError::ChannelMismatch {
+                manifest: manifest.channel.to_string(),
+                release: release_channel.to_string(),
+            });
+        }
+        let asset = match manifest.asset_for(AssetKind::Cli, &self.os, &self.arch) {
+            Some(asset) => asset.clone(),
+            None => {
+                return Err(UpdateError::NoAsset {
+                    version: manifest.version.clone(),
+                    kind: AssetKind::Cli.to_string(),
+                    os: self.os.clone(),
+                    arch: self.arch.clone(),
+                });
+            }
+        };
+        if !is_valid_sha256(&asset.sha256) {
+            return Err(UpdateError::Manifest(format!(
+                "release {} has no valid sha256 for {}/{}",
+                manifest.version, self.os, self.arch
+            )));
+        }
+        Ok(ReleaseInfo {
+            manifest,
+            version: version.clone(),
+            channel: release_channel,
+            asset,
+        })
+    }
+
+    /// Download and stage the CLI archive, verifying the signed SHA-256.
+    ///
+    /// A previously staged, still valid artifact is reused.
+    pub async fn stage(&self, info: &ReleaseInfo) -> Result<PathBuf> {
+        let dir = version_dir(&self.update_dir, &info.version);
+        std::fs::create_dir_all(&dir)?;
+        let destination = dir.join(&info.asset.name);
+        if destination.is_file() && verify_file(&destination, &info.asset.sha256).is_ok() {
+            return Ok(destination);
+        }
+        let part = dir.join(format!(".{}.part", info.asset.name));
+        let _ = std::fs::remove_file(&part);
+        self.http
+            .download_to(&info.asset.url, MAX_DOWNLOAD_BYTES, &part)
+            .await?;
+        if let Err(err) = verify_file(&part, &info.asset.sha256) {
+            let _ = std::fs::remove_file(&part);
+            return Err(err);
+        }
+        std::fs::rename(&part, &destination)?;
+        Ok(destination)
+    }
+
+    /// Stage, unpack and atomically replace the installed binaries.
+    ///
+    /// The staged archive is kept for the applied version; other staged
+    /// versions are pruned.
+    pub async fn install(&self, info: &ReleaseInfo) -> Result<ApplyReport> {
+        let archive = self.stage(info).await?;
+        let payload = version_dir(&self.update_dir, &info.version).join("payload");
+        if payload.exists() {
+            std::fs::remove_dir_all(&payload)?;
+        }
+        let unpacked = unpack_zip(&archive, &payload)?;
+        if unpacked.is_empty() {
+            return Err(UpdateError::Archive(
+                "release archive contains no files".to_string(),
+            ));
+        }
+        let report = apply_payload(&payload, &self.install_dir)?;
+        let _ = std::fs::remove_dir_all(&payload);
+        prune_versions(&self.update_dir, &info.version);
+        Ok(report)
+    }
+
+    /// Restore the `.previous` files saved by the last applied update.
+    pub fn rollback(&self) -> Result<RollbackReport> {
+        rollback(&self.install_dir)
+    }
+
+    /// Record a successful background check.
+    pub fn record_success(&self, info: Option<&ReleaseInfo>) -> Result<crate::state::CheckState> {
+        let state = crate::state::read_state(&self.update_dir);
+        let (version, channel) = match info {
+            Some(info) => (info.version.to_string(), info.channel.to_string()),
+            None => (self.current.to_string(), self.channel.to_string()),
+        };
+        crate::state::record_success(
+            &self.update_dir,
+            &state,
+            crate::state::now_unix(),
+            &version,
+            &channel,
+        )
+    }
+
+    /// Record a failed background check.
+    pub fn record_failure(&self) -> Result<crate::state::CheckState> {
+        let state = crate::state::read_state(&self.update_dir);
+        crate::state::record_failure(&self.update_dir, &state, crate::state::now_unix())
+    }
+}
+
+/// Normalise a digest from a manifest (public helper for the CLI).
+pub fn verified_digest(value: &str) -> Option<String> {
+    let digest = normalize_sha256(value);
+    is_valid_sha256(&digest).then_some(digest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::{TrustedKeys, sha256_hex, sign_manifest};
+    use base64::Engine as _;
+    use ed25519_dalek::SigningKey;
+    use serde_json::json;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const CURRENT: &str = "0.1.0";
+
+    fn signing_key() -> SigningKey {
+        SigningKey::from_bytes(&[42u8; 32])
+    }
+
+    fn trusted(key: &SigningKey) -> TrustedKeys {
+        let public =
+            base64::engine::general_purpose::STANDARD.encode(key.verifying_key().to_bytes());
+        TrustedKeys::from_base64([public]).unwrap()
+    }
+
+    fn archive_sha(contents: &[u8]) -> String {
+        sha256_hex(contents)
+    }
+
+    fn manifest_bytes(
+        version: &str,
+        channel: &str,
+        archive_url: &str,
+        archive_name: &str,
+        sha: &str,
+    ) -> Vec<u8> {
+        serde_json::to_vec_pretty(&json!({
+            "version": version,
+            "channel": channel,
+            "min_config_version": 1,
+            "published_at": "2026-12-01T10:00:00Z",
+            "assets": [{
+                "kind": "cli",
+                "os": "windows",
+                "arch": "x86_64",
+                "name": archive_name,
+                "url": archive_url,
+                "sha256": sha,
+            }],
+        }))
+        .unwrap()
+    }
+
+    struct Fixture<'a> {
+        server: MockServer,
+        key: SigningKey,
+        archive: &'a [u8],
+    }
+
+    impl Fixture<'_> {
+        async fn new(archive: &[u8]) -> Fixture<'_> {
+            Fixture {
+                server: MockServer::start().await,
+                key: signing_key(),
+                archive,
+            }
+        }
+
+        fn server(&self) -> &MockServer {
+            &self.server
+        }
+
+        async fn serve_release(&self, tag: &str, _prerelease: bool, manifest: &[u8], sign: bool) {
+            let tag = tag.to_string();
+            let sig = sign_manifest(manifest, &self.key);
+            self.serve(format!("/releases/{tag}/release.json"), manifest)
+                .await;
+            if sign {
+                self.serve(format!("/releases/{tag}/release.json.sig"), sig.as_bytes())
+                    .await;
+            }
+            self.serve_archive().await;
+        }
+
+        async fn serve_archive(&self) {
+            self.serve("/download/release.zip", self.archive).await;
+        }
+
+        async fn serve(&self, at: impl Into<String>, body: &[u8]) {
+            Mock::given(method("GET"))
+                .and(path(at))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(body.to_vec()))
+                .mount(&self.server)
+                .await;
+        }
+
+        async fn serve_releases(&self, releases: serde_json::Value) {
+            Mock::given(method("GET"))
+                .and(path("/repos/owner/repo/releases"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(releases))
+                .mount(&self.server)
+                .await;
+        }
+
+        fn release_json(&self, tag: &str, prerelease: bool) -> serde_json::Value {
+            let base = self.server.uri();
+            json!({
+                "tag_name": tag,
+                "draft": false,
+                "prerelease": prerelease,
+                "assets": [
+                    {"name": "release.json", "browser_download_url": format!("{base}/releases/{tag}/release.json")},
+                    {"name": "release.json.sig", "browser_download_url": format!("{base}/releases/{tag}/release.json.sig")},
+                ],
+            })
+        }
+    }
+
+    fn updater(fixture: &Fixture<'_>, channel: Channel, current: &str) -> Updater {
+        Updater::new(UpdaterOptions {
+            repo: Some("owner/repo".to_string()),
+            api_base: Some(fixture.server().uri()),
+            channel,
+            current_version: current.to_string(),
+            os: Some("windows".to_string()),
+            arch: Some("x86_64".to_string()),
+            keys: Some(trusted(&fixture.key)),
+            token: None,
+            update_dir: tempfile::tempdir().unwrap().keep(),
+            install_dir: tempfile::tempdir().unwrap().keep(),
+            timeout: Some(Duration::from_secs(5)),
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn stable_channel_picks_the_highest_stable_version() {
+        let archive = b"zip-bytes";
+        let fixture = Fixture::new(archive).await;
+        let sha = archive_sha(archive);
+        let url = format!("{}/download/release.zip", fixture.server().uri());
+        let stable = manifest_bytes("0.2.0", "stable", &url, "release.zip", &sha);
+        let beta = manifest_bytes("0.3.0", "beta", &url, "release.zip", &sha);
+        fixture.serve_release("v0.2.0", false, &stable, true).await;
+        fixture
+            .serve_release("v0.3.0-beta.1", true, &beta, true)
+            .await;
+        fixture
+            .serve_releases(json!([
+                fixture.release_json("v0.3.0-beta.1", true),
+                fixture.release_json("v0.2.0", false),
+            ]))
+            .await;
+
+        let info = updater(&fixture, Channel::Stable, CURRENT)
+            .check()
+            .await
+            .unwrap()
+            .expect("update available");
+        assert_eq!(info.version.to_string(), "0.2.0");
+        assert_eq!(info.channel, Channel::Stable);
+    }
+
+    #[tokio::test]
+    async fn beta_channel_includes_prereleases() {
+        let archive = b"zip-bytes";
+        let fixture = Fixture::new(archive).await;
+        let sha = archive_sha(archive);
+        let url = format!("{}/download/release.zip", fixture.server().uri());
+        let stable = manifest_bytes("0.2.0", "stable", &url, "release.zip", &sha);
+        let beta = manifest_bytes("0.3.0-beta.1", "beta", &url, "release.zip", &sha);
+        fixture.serve_release("v0.2.0", false, &stable, true).await;
+        fixture
+            .serve_release("v0.3.0-beta.1", true, &beta, true)
+            .await;
+        fixture
+            .serve_releases(json!([
+                fixture.release_json("v0.3.0-beta.1", true),
+                fixture.release_json("v0.2.0", false),
+            ]))
+            .await;
+
+        let info = updater(&fixture, Channel::Beta, CURRENT)
+            .check()
+            .await
+            .unwrap()
+            .expect("beta update available");
+        assert_eq!(info.version.to_string(), "0.3.0-beta.1");
+        assert_eq!(info.channel, Channel::Beta);
+    }
+
+    #[tokio::test]
+    async fn up_to_date_returns_none() {
+        let archive = b"zip-bytes";
+        let fixture = Fixture::new(archive).await;
+        let sha = archive_sha(archive);
+        let url = format!("{}/download/release.zip", fixture.server().uri());
+        let manifest = manifest_bytes("0.1.0", "stable", &url, "release.zip", &sha);
+        fixture
+            .serve_release("v0.1.0", false, &manifest, true)
+            .await;
+        fixture
+            .serve_releases(json!([fixture.release_json("v0.1.0", false)]))
+            .await;
+        assert!(
+            updater(&fixture, Channel::Stable, CURRENT)
+                .check()
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn unsigned_newer_release_is_skipped_in_favour_of_the_next_valid_one() {
+        let archive = b"zip-bytes";
+        let fixture = Fixture::new(archive).await;
+        let sha = archive_sha(archive);
+        let url = format!("{}/download/release.zip", fixture.server().uri());
+        let unsigned = manifest_bytes("0.4.0", "stable", &url, "release.zip", &sha);
+        let valid = manifest_bytes("0.2.0", "stable", &url, "release.zip", &sha);
+        fixture
+            .serve_release("v0.4.0", false, &unsigned, false)
+            .await;
+        fixture.serve_release("v0.2.0", false, &valid, true).await;
+        fixture
+            .serve_releases(json!([
+                fixture.release_json("v0.4.0", false),
+                fixture.release_json("v0.2.0", false),
+            ]))
+            .await;
+
+        let info = updater(&fixture, Channel::Stable, CURRENT)
+            .check()
+            .await
+            .unwrap()
+            .expect("a valid older release is still an update");
+        assert_eq!(info.version.to_string(), "0.2.0");
+    }
+
+    #[tokio::test]
+    async fn tampered_manifest_is_skipped() {
+        let archive = b"zip-bytes";
+        let fixture = Fixture::new(archive).await;
+        let sha = archive_sha(archive);
+        let url = format!("{}/download/release.zip", fixture.server().uri());
+        let manifest = manifest_bytes("0.2.0", "stable", &url, "release.zip", &sha);
+        let signature = sign_manifest(&manifest, &fixture.key);
+        // Serve a body that was altered after signing, with the original
+        // signature next to it.
+        let tampered = String::from_utf8(manifest)
+            .unwrap()
+            .replace("0.2.0", "0.9.9")
+            .into_bytes();
+        fixture
+            .serve("/releases/v0.2.0/release.json", &tampered)
+            .await;
+        fixture
+            .serve("/releases/v0.2.0/release.json.sig", signature.as_bytes())
+            .await;
+        fixture.serve_archive().await;
+        fixture
+            .serve_releases(json!([fixture.release_json("v0.2.0", false)]))
+            .await;
+        let err = updater(&fixture, Channel::Stable, CURRENT)
+            .check()
+            .await
+            .unwrap_err();
+        assert!(matches!(err, UpdateError::BadSignature), "{err}");
+    }
+
+    #[tokio::test]
+    async fn manifest_channel_must_match_the_prerelease_flag() {
+        let archive = b"zip-bytes";
+        let fixture = Fixture::new(archive).await;
+        let sha = archive_sha(archive);
+        let url = format!("{}/download/release.zip", fixture.server().uri());
+        let manifest = manifest_bytes("0.2.0", "stable", &url, "release.zip", &sha);
+        fixture.serve_release("v0.2.0", true, &manifest, true).await;
+        fixture
+            .serve_releases(json!([fixture.release_json("v0.2.0", true)]))
+            .await;
+        let err = updater(&fixture, Channel::Beta, CURRENT)
+            .check()
+            .await
+            .unwrap_err();
+        assert!(matches!(err, UpdateError::ChannelMismatch { .. }), "{err}");
+    }
+
+    #[tokio::test]
+    async fn no_trusted_keys_refuses_before_any_network_call() {
+        let fixture = Fixture::new(b"zip-bytes").await;
+        let mut builder = updater(&fixture, Channel::Stable, CURRENT);
+        builder.keys = TrustedKeys::default();
+        let err = builder.check().await.unwrap_err();
+        assert!(matches!(err, UpdateError::NoTrustedKeys), "{err}");
+    }
+
+    #[tokio::test]
+    async fn checksum_mismatch_fails_staging() {
+        let archive = b"zip-bytes";
+        let fixture = Fixture::new(archive).await;
+        let url = format!("{}/download/release.zip", fixture.server().uri());
+        let manifest = manifest_bytes("0.2.0", "stable", &url, "release.zip", &"b".repeat(64));
+        fixture
+            .serve_release("v0.2.0", false, &manifest, true)
+            .await;
+        fixture
+            .serve_releases(json!([fixture.release_json("v0.2.0", false)]))
+            .await;
+        let updater = updater(&fixture, Channel::Stable, CURRENT);
+        let info = updater.check().await.unwrap().unwrap();
+        let err = updater.stage(&info).await.unwrap_err();
+        assert!(matches!(err, UpdateError::Checksum { .. }), "{err}");
+        // No partial artifact is left behind.
+        let staged = version_dir(updater.update_dir(), &info.version);
+        assert!(std::fs::read_dir(staged).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".part")
+        }));
+    }
+
+    fn zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut buffer = std::io::Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut buffer);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            for (name, contents) in entries {
+                use std::io::Write as _;
+                writer.start_file(*name, options).unwrap();
+                writer.write_all(contents).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        buffer.into_inner()
+    }
+
+    #[tokio::test]
+    async fn install_replaces_binaries_and_rollback_restores_them() {
+        let archive = zip_bytes(&[
+            ("what-is-this.exe", b"new-cli"),
+            ("what-is-this-mcp.exe", b"new-mcp"),
+            ("checksums.txt", b"ignored"),
+        ]);
+        let fixture = Fixture::new(&archive).await;
+        let sha = archive_sha(&archive);
+        let url = format!("{}/download/release.zip", fixture.server().uri());
+        let manifest = manifest_bytes("0.2.0", "stable", &url, "release.zip", &sha);
+        fixture
+            .serve_release("v0.2.0", false, &manifest, true)
+            .await;
+        fixture
+            .serve_releases(json!([fixture.release_json("v0.2.0", false)]))
+            .await;
+
+        let updater = updater(&fixture, Channel::Stable, CURRENT);
+        let install_dir = tempfile::tempdir().unwrap();
+        std::fs::write(install_dir.path().join("what-is-this.exe"), b"old-cli").unwrap();
+        let updater = Updater::new(UpdaterOptions {
+            install_dir: install_dir.path().to_path_buf(),
+            ..updater_options(&updater)
+        })
+        .unwrap();
+
+        let info = updater.check().await.unwrap().unwrap();
+        let report = updater.install(&info).await.unwrap();
+        assert_eq!(
+            report.applied,
+            vec!["what-is-this-mcp.exe", "what-is-this.exe"]
+        );
+        assert_eq!(
+            std::fs::read(install_dir.path().join("what-is-this.exe")).unwrap(),
+            b"new-cli"
+        );
+        assert_eq!(
+            std::fs::read(install_dir.path().join("what-is-this.exe.previous")).unwrap(),
+            b"old-cli"
+        );
+        assert!(!install_dir.path().join("checksums.txt").exists());
+        // Only the applied version stays staged.
+        assert!(version_dir(updater.update_dir(), &info.version).exists());
+
+        let rollback = updater.rollback().unwrap();
+        assert_eq!(rollback.restored, vec!["what-is-this.exe"]);
+        assert_eq!(
+            std::fs::read(install_dir.path().join("what-is-this.exe")).unwrap(),
+            b"old-cli"
+        );
+    }
+
+    fn updater_options(updater: &Updater) -> UpdaterOptions {
+        UpdaterOptions {
+            repo: Some(updater.source.repo.clone()),
+            api_base: Some(updater.source.api_base.clone()),
+            channel: updater.channel,
+            current_version: updater.current.to_string(),
+            os: Some(updater.os.clone()),
+            arch: Some(updater.arch.clone()),
+            keys: Some(updater.keys.clone()),
+            token: None,
+            update_dir: updater.update_dir.clone(),
+            install_dir: updater.install_dir.clone(),
+            timeout: Some(Duration::from_secs(5)),
+        }
+    }
+
+    #[test]
+    fn digest_helper_rejects_invalid_values() {
+        assert!(verified_digest(&"a".repeat(64)).is_some());
+        assert!(verified_digest("nope").is_none());
+    }
+}

@@ -78,6 +78,9 @@ impl OpenAiProvider {
     ///
     /// Sends `stream: true` with the model, messages and `max_tokens`;
     /// `Authorization: Bearer <key>` only when a non-empty key was resolved.
+    /// [`ChatRequest::reasoning_effort`] is included as `reasoning_effort`
+    /// only when it is `Some` and non-empty — the field is absent otherwise,
+    /// so providers that reject unknown fields keep working.
     /// Each `choices[0].delta.content` string becomes a [`ChatEvent::Delta`];
     /// `choices[0].delta.reasoning_content` (and `reasoning`, when a provider
     /// uses that spelling) becomes [`ChatEvent::Reasoning`] — emitted before
@@ -100,12 +103,23 @@ impl OpenAiProvider {
                 })
             })
             .collect();
-        let mut request = self.client.post(url).json(&serde_json::json!({
+        let mut body = serde_json::json!({
             "model": req.model,
             "messages": messages,
             "max_tokens": req.max_output_tokens,
             "stream": true,
-        }));
+        });
+        // Optional field: absent when unset/blank, so a strict provider never
+        // sees a key it did not ask for.
+        if let Some(effort) = req
+            .reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|effort| !effort.is_empty())
+        {
+            body["reasoning_effort"] = serde_json::Value::String(effort.to_string());
+        }
+        let mut request = self.client.post(url).json(&body);
         if let Some(key) = &self.key
             && !key.expose().is_empty()
         {
@@ -480,6 +494,7 @@ mod tests {
                 },
             ],
             max_output_tokens: 64,
+            reasoning_effort: None,
         };
         let (tx, mut rx) = mpsc::channel(8);
         client.stream_chat(req, tx).await.unwrap();
@@ -561,6 +576,55 @@ mod tests {
                 content: "hi".to_string(),
             }],
             max_output_tokens: 64,
+            reasoning_effort: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn reasoning_effort_is_sent_only_when_set_and_non_blank() {
+        use tokio::sync::mpsc;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string("data: [DONE]\n\n"),
+            )
+            .mount(&server)
+            .await;
+        let client = ProviderClient::build(&cfg(&server.uri()), None).unwrap();
+
+        let mut efforts = Vec::new();
+        for effort in [Some("high"), Some(" high "), None, Some(""), Some("   ")] {
+            let mut req = stream_req();
+            req.reasoning_effort = effort.map(str::to_string);
+            efforts.push(effort.map(str::trim).filter(|e| !e.is_empty()));
+            let (tx, _rx) = mpsc::channel(8);
+            client.stream_chat(req, tx).await.unwrap();
+        }
+
+        let requests = server
+            .received_requests()
+            .await
+            .expect("request recording is enabled");
+        assert_eq!(requests.len(), efforts.len());
+        for (request, effort) in requests.iter().zip(efforts) {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).expect("JSON body");
+            match effort {
+                Some(effort) => assert_eq!(
+                    body.get("reasoning_effort"),
+                    Some(&serde_json::json!(effort)),
+                    "effort must be sent verbatim: {body}"
+                ),
+                None => assert!(
+                    body.get("reasoning_effort").is_none(),
+                    "unset/blank effort must omit the field: {body}"
+                ),
+            }
         }
     }
 

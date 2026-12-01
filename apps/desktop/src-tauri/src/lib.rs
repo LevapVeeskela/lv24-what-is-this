@@ -180,6 +180,7 @@ pub fn run() {
             commands::chat::new_chat,
             commands::chat::prepare_session,
             commands::chat::set_session_provider,
+            commands::turn::chat_pop_turn,
             commands::providers::preview_models,
         ])
         .run(tauri::generate_context!())

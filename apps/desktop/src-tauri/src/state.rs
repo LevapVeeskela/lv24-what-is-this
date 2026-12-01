@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
-use wit_core::{AppPaths, ChatMessage, ChatSession, Config, ContextBundle, WitError};
+use wit_core::{AppPaths, ChatMessage, ChatRole, ChatSession, Config, ContextBundle, WitError};
 
 /// Env var disabling OS-keychain access: a test/CI seam shared with the CLI
 /// (`wit-cli` `common::KEYRING_DISABLED_ENV`).
@@ -125,6 +125,9 @@ pub struct AppStateDto {
     pub max_files: usize,
     pub max_file_bytes: usize,
     pub max_total_bytes: usize,
+    /// Per-request token cap on top of the provider window (`None` =
+    /// provider-derived budget only).
+    pub max_context_tokens: Option<u32>,
     pub use_gitignore: bool,
     pub skip_secret_files: bool,
     pub extra_ignore: Vec<String>,
@@ -474,6 +477,7 @@ pub fn snapshot(state: &AppState) -> Result<AppStateDto, String> {
         max_files: data.config.context.max_files,
         max_file_bytes: data.config.context.max_file_bytes,
         max_total_bytes: data.config.context.max_total_bytes,
+        max_context_tokens: data.config.context.max_context_tokens,
         use_gitignore: data.config.context.use_gitignore,
         skip_secret_files: data.config.context.skip_secret_files,
         extra_ignore: data.config.context.extra_ignore.clone(),
@@ -591,6 +595,38 @@ pub fn clear_conversation(state: &AppState) -> Result<(), String> {
     abort_chat_locked(&mut inner);
     inner.session = None;
     Ok(())
+}
+
+/// Drop the tail of the stored multi-turn session so the same prompt can be
+/// re-asked (Retry/Regenerate). With `include_reply` the completed assistant
+/// reply and its user prompt are removed; without it only a trailing user
+/// prompt that never received a reply (failed/abandoned turn) is removed, so
+/// a completed exchange is never touched. Returns `true` when anything was
+/// dropped; a no-op when no session is stored or nothing matches.
+pub fn pop_last_turn(state: &AppState, include_reply: bool) -> Result<bool, String> {
+    let mut inner = state.lock()?;
+    let Some(session) = inner.session.as_mut() else {
+        return Ok(false);
+    };
+    let mut dropped = false;
+    if include_reply
+        && session
+            .messages
+            .last()
+            .is_some_and(|m| m.role == ChatRole::Assistant)
+    {
+        session.messages.pop();
+        dropped = true;
+    }
+    if session
+        .messages
+        .last()
+        .is_some_and(|m| m.role == ChatRole::User)
+    {
+        session.messages.pop();
+        dropped = true;
+    }
+    Ok(dropped)
 }
 
 fn abort_chat_locked(inner: &mut Inner) {
@@ -1495,5 +1531,52 @@ mod tests {
         let raw = serde_json::to_string(&dto).unwrap();
         assert!(raw.contains("allowInsecureHttp"));
         assert!(!raw.contains("secret"));
+    }
+
+    #[test]
+    fn snapshot_exposes_the_context_token_cap() {
+        let mut cfg = two_provider_config();
+        cfg.context.max_context_tokens = Some(8192);
+        let (state, _dir) = test_state(cfg);
+        assert_eq!(snapshot(&state).unwrap().max_context_tokens, Some(8192));
+    }
+
+    #[test]
+    fn pop_last_turn_supports_retry_and_regenerate() {
+        let (state, dir) = test_state(two_provider_config());
+        let file = write_sample(dir.path());
+        prepare_session(&state, vec![file], None, None).unwrap();
+        // No session yet: a pop is a no-op.
+        assert!(!pop_last_turn(&state, false).unwrap());
+        assert!(!pop_last_turn(&state, true).unwrap());
+        let (_, bundle, provider_id, model_id) = ensure_session_bundle(&state, None, None).unwrap();
+        // Completed turn 1: [sys, ctx, user, assistant].
+        set_active_request(&state, "r1".to_string()).unwrap();
+        begin_turn(&state, &bundle, "q1", &provider_id, &model_id).unwrap();
+        complete_turn(&state, "r1", "a1".to_string());
+        // Retry never touches a completed exchange (tail is the assistant).
+        assert!(!pop_last_turn(&state, false).unwrap());
+        let stored = state.lock().unwrap().session.clone().unwrap();
+        assert_eq!(stored.messages().len(), 4);
+        // A failed turn leaves the orphan user prompt behind (no assistant).
+        set_active_request(&state, "r2".to_string()).unwrap();
+        begin_turn(&state, &bundle, "q2", &provider_id, &model_id).unwrap();
+        // Regenerate on the orphan drops only the user prompt.
+        assert!(pop_last_turn(&state, true).unwrap());
+        let stored = state.lock().unwrap().session.clone().unwrap();
+        assert_eq!(stored.messages().len(), 4);
+        assert_eq!(stored.messages().last().unwrap().content, "a1");
+        // Retry drops exactly that orphan user prompt.
+        set_active_request(&state, "r3".to_string()).unwrap();
+        begin_turn(&state, &bundle, "q2 again", &provider_id, &model_id).unwrap();
+        assert!(pop_last_turn(&state, false).unwrap());
+        // Regenerate removes the completed reply plus its prompt.
+        set_active_request(&state, "r4".to_string()).unwrap();
+        begin_turn(&state, &bundle, "q2 final", &provider_id, &model_id).unwrap();
+        complete_turn(&state, "r4", "a2".to_string());
+        assert!(pop_last_turn(&state, true).unwrap());
+        let stored = state.lock().unwrap().session.clone().unwrap();
+        assert_eq!(stored.messages().len(), 4);
+        assert_eq!(stored.messages().last().unwrap().content, "a1");
     }
 }

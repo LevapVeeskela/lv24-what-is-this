@@ -3,8 +3,9 @@
 // Assistant turns carry an optional collapsible reasoning panel (`chat://reasoning`)
 // above the answer; the pending placeholder shows a live elapsed timer.
 
-import { useState } from "react";
-import ReactMarkdown from "react-markdown";
+import { useMemo, useState } from "react";
+import type { ComponentProps } from "react";
+import ReactMarkdown, { type ExtraProps } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { ChatMessage } from "../api/chatReducer";
 import type { Translate } from "./Header";
@@ -62,12 +63,20 @@ function ReasoningBlock({
   );
 }
 
-function CopyButton({ t, text }: { t: Translate; text: string }) {
+function CopyButton({
+  t,
+  text,
+  className = "copy-button",
+}: {
+  t: Translate;
+  text: string;
+  className?: string;
+}) {
   const [copied, setCopied] = useState(false);
   return (
     <button
       type="button"
-      className="copy-button"
+      className={className}
       onClick={() => {
         void navigator.clipboard
           .writeText(text)
@@ -83,7 +92,47 @@ function CopyButton({ t, text }: { t: Translate; text: string }) {
   );
 }
 
+/** Structural subset of a hast node (react-markdown passes the AST in
+ * `node`); used to recover the raw code text of a fenced block. */
+interface HastNodeLike {
+  value?: string;
+  children?: HastNodeLike[];
+}
+
+/** Concatenate the text values of a hast subtree. */
+function textFromNode(node: HastNodeLike | undefined): string {
+  if (node === undefined) {
+    return "";
+  }
+  if (typeof node.value === "string") {
+    return node.value;
+  }
+  if (Array.isArray(node.children)) {
+    return node.children.map(textFromNode).join("");
+  }
+  return "";
+}
+
+type PreProps = ComponentProps<"pre"> & ExtraProps;
+
+/** Fenced code block with a per-block Copy button (localized "Copied"). */
+function CodeBlock({ t, children, node }: PreProps & { t: Translate }) {
+  const code = textFromNode(node as HastNodeLike | undefined);
+  return (
+    <div className="code-block">
+      <CopyButton t={t} text={code} className="copy-button code-copy" />
+      <pre>{children}</pre>
+    </div>
+  );
+}
+
 export function MessageList({ t, messages, thinking, elapsed, reasoning }: MessageListProps) {
+  const markdownComponents = useMemo(
+    () => ({
+      pre: (props: PreProps) => <CodeBlock t={t} {...props} />,
+    }),
+    [t],
+  );
   if (messages.length === 0) {
     return (
       <section className="messages" aria-label="messages">
@@ -118,7 +167,9 @@ export function MessageList({ t, messages, thinking, elapsed, reasoning }: Messa
             )}
             <div className="message-body">
               {m.role === "assistant" ? (
-                <ReactMarkdown remarkPlugins={[remarkGfm]}>{m.text}</ReactMarkdown>
+                <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
+                  {m.text}
+                </ReactMarkdown>
               ) : (
                 <p>{m.text}</p>
               )}

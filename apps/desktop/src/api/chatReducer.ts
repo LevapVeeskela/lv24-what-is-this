@@ -28,6 +28,7 @@ export const initialChatState: ChatState = {
 
 export type ChatAction =
   | { type: "start"; requestId: string; prompt: string }
+  | { type: "restart"; requestId: string }
   | { type: "delta"; requestId: string; text: string }
   | {
       type: "done";
@@ -65,6 +66,27 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         activeRequestId: action.requestId,
         error: null,
         cancelled: false,
+      };
+    }
+    case "restart": {
+      // Retry/Regenerate: the trailing assistant turn (a failed partial or a
+      // completed answer) is dropped and re-armed for the same prompt; the
+      // user bubble stays so no duplicate ever appears.
+      const last = state.messages[state.messages.length - 1];
+      const kept =
+        last !== undefined && last.role === "assistant"
+          ? state.messages.slice(0, -1)
+          : state.messages;
+      return {
+        ...state,
+        messages: [
+          ...kept,
+          { id: action.requestId, role: "assistant", text: "", pending: true },
+        ],
+        activeRequestId: action.requestId,
+        error: null,
+        cancelled: false,
+        lastUsage: null,
       };
     }
     case "delta": {

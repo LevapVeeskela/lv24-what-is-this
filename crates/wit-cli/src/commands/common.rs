@@ -475,6 +475,7 @@ mod tests {
                 content: "hi".to_string(),
             }],
             max_output_tokens: 64,
+            reasoning_effort: None,
         };
         let (text, usage) = collect_stream(client, req, false).await.unwrap();
         // Reasoning never reaches stdout/`--json`: only the answer is kept.

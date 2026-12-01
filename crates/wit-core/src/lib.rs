@@ -21,7 +21,7 @@ pub use config::{
 };
 pub use context::{
     ContextBundle, ContextFile, ContextFileStatus, SkipReason, WalkResult, WalkStatus, WalkedFile,
-    assemble, effective_byte_budget, estimate_tokens, walk,
+    assemble, effective_byte_budget, effective_token_budget, estimate_tokens, walk,
 };
 pub use error::{Result, WitError};
 pub use locale::{SUPPORTED_LOCALES, resolve_locale, system_locale};
@@ -33,8 +33,8 @@ pub use paths::AppPaths;
 pub use providers::{
     AnthropicProvider, CachedModels, ChatEvent, ChatMessage, ChatRequest, ChatRole, GeminiProvider,
     MAX_FUTURE_SKEW_SECS, MODELS_CACHE_VERSION, MODELS_TTL_SECS, ModelInfo, ModelsCacheFile,
-    OpenAiProvider, ProviderClient, ProviderPreset, SseDecoder, SseEvent, Usage, is_local_provider,
-    list_models_cached, preset, presets,
+    OpenAiProvider, ProviderClient, ProviderPreset, REASONING_EFFORTS, SseDecoder, SseEvent, Usage,
+    is_local_provider, is_valid_reasoning_effort, list_models_cached, preset, presets,
 };
 pub use secrets::{
     KEYRING_SERVICE, KeyringStore, MemoryStore, SecretStore, SecretString, resolve_api_key,

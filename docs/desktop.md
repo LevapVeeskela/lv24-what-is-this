@@ -10,17 +10,21 @@ context, providers, Settings) and a centered conversation column.
 
 ## Chat
 
-- Top bar: provider/model dropdowns, model refresh, compact context chips
-  (files, formatted bytes, ~tokens), locale.
-- Sidebar: brand, New chat, context summary + file list, provider switcher,
-  Settings. No chat history (no persistence).
+- Top bar: provider/model dropdowns, model refresh, Fast/Balanced/Deep reasoning effort
+  (Auto omits the hint), compact context chips (files, formatted bytes, ~tokens), locale.
+- Sidebar: brand, New chat, context summary + file list, provider switcher, Settings.
+  No chat history (no persistence). "Reduce context" halves the cap and restarts the session.
 - Composer: Enter sends, Shift+Enter newline; circular send/stop; IME-safe.
-- Markdown answers (`react-markdown` + GFM); raw HTML is not rendered.
+- Markdown answers (`react-markdown` + GFM); raw HTML is not rendered; each code block has Copy.
+- Retry after an error, Regenerate after a completed answer; autoscroll follows only near the
+  bottom; usage and duration are shown under the answer.
 - Streaming via `chat://delta` (coalesced), `chat://reasoning` (thinking text,
   shown in a collapsible timer block and never mixed into the answer),
   `chat://done`, `chat://error`. A new request replaces the current session and
   cancels the in-flight stream. A 120 s idle watchdog and a reasoning-only
   empty-answer guard surface an error instead of hanging.
+- `[context].max_context_tokens` caps the context below the provider window; Settings exposes
+  it and the project overlay may tighten it.
 - Model switching is per-session: `list_models` (cached, refreshable) feeds
   the dropdown; switching does not rewrite the stored provider config.
 - Provider with no key: inline error with a Settings shortcut, message kept.
@@ -35,7 +39,7 @@ context, providers, Settings) and a centered conversation column.
   (unsaved) providers refresh models via `preview_models` against the typed
   form, so it works on first run.
 - Context budgets (`max_files`, `max_file_bytes`, `max_total_bytes`,
-  `use_gitignore`, `skip_secret_files`, `extra_ignore`).
+  `max_context_tokens` optional cap, `use_gitignore`, `skip_secret_files`, `extra_ignore`).
 - Locale: `System`, English, Русский, 中文 — writes `[ui].locale`
   (`system | en | ru | zh-CN`), switches the UI immediately and refreshes the
   menu cache so the Explorer menu follows without an Explorer restart.
@@ -73,6 +77,9 @@ writes it. Second launch while running: the single-instance plugin forwards
 request dir are rejected and never open a wrong selection. A cold start
 stores the requested provider synchronously (no file IO); the frontend
 prepares the bundle on mount, so the menu selection survives a launch.
+Registry-fallback multi-select never reaches this per-file state: the CLI
+coalesces the Explorer burst into one merged request before the GUI is
+launched (see `docs/windows-menu.md`).
 
 ## Build
 

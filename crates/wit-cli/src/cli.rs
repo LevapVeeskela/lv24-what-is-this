@@ -3,7 +3,8 @@
 //! Command-line surface for `what-is-this`.
 //!
 //! The binary takes a global `--config <FILE>` override plus one subcommand:
-//! `setup`, `config`, `providers`, `doctor`, `ask`, `open`, `menu` or `mcp`.
+//! `setup`, `config`, `providers`, `doctor`, `ask`, `open`, `menu`, `mcp` or
+//! `update`.
 
 use std::path::PathBuf;
 
@@ -99,6 +100,29 @@ pub enum Command {
         #[arg(value_name = "PATH", num_args(1..), required = true)]
         paths: Vec<PathBuf>,
     },
+    /// Check for, apply or roll back a release update.
+    Update(UpdateArgs),
+}
+
+/// `update` subcommand options.
+///
+/// Plain `update` and `update --check` report only; `--yes` downloads,
+/// verifies and applies; `--rollback` restores the files saved as
+/// `*.previous` by the last applied update.
+#[derive(Debug, Args)]
+pub struct UpdateArgs {
+    /// Report the newest release without downloading (the default).
+    #[arg(long, conflicts_with_all = ["yes", "rollback"])]
+    pub check: bool,
+    /// Download, verify and apply the newest release.
+    #[arg(long, conflicts_with_all = ["check", "rollback"])]
+    pub yes: bool,
+    /// Restore the `.previous` files saved by the last applied update.
+    #[arg(long, conflicts_with_all = ["check", "yes"])]
+    pub rollback: bool,
+    /// Release channel (`stable` or `beta`); defaults to `[update] channel`.
+    #[arg(long, value_name = "CHANNEL")]
+    pub channel: Option<String>,
 }
 
 /// `setup` subcommand options.

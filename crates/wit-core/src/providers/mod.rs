@@ -51,6 +51,29 @@ pub struct ChatMessage {
     pub content: String,
 }
 
+/// Reasoning-effort scale understood by OpenAI-compatible providers.
+///
+/// Ordered from cheapest to most expensive; [`ChatRequest::reasoning_effort`]
+/// carries one of these spellings. Adapters send the value verbatim and
+/// leave it out entirely when it is `None` or empty, so a provider that
+/// does not know the field keeps working.
+pub const REASONING_EFFORTS: [&str; 7] =
+    ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// True when `value` is one of [`REASONING_EFFORTS`], ignoring case and
+/// surrounding whitespace.
+///
+/// Callers that accept the value from a user or a UI validate with this
+/// before building a [`ChatRequest`]: an unknown effort is a caller error,
+/// not something to send to the provider.
+#[must_use]
+pub fn is_valid_reasoning_effort(value: &str) -> bool {
+    let value = value.trim();
+    REASONING_EFFORTS
+        .iter()
+        .any(|effort| value.eq_ignore_ascii_case(effort))
+}
+
 /// Input to [`ProviderClient::stream_chat`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatRequest {
@@ -60,6 +83,13 @@ pub struct ChatRequest {
     pub messages: Vec<ChatMessage>,
     /// Cap on generated tokens.
     pub max_output_tokens: u32,
+    /// Provider hint for how much reasoning work to spend on the turn
+    /// (e.g. `none`, `low`, `high`); one of [`REASONING_EFFORTS`].
+    ///
+    /// `None` (or an empty string) omits the field from the request, which
+    /// keeps the provider/model default. Only the OpenAI-compatible adapter
+    /// sends it; Anthropic and Gemini ignore it.
+    pub reasoning_effort: Option<String>,
 }
 
 /// Token usage reported when a stream finishes.
@@ -171,6 +201,24 @@ mod tests {
             max_output_tokens: 8,
             allow_insecure_http: false,
             headers: std::collections::BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn reasoning_efforts_are_validated_case_insensitively() {
+        for effort in REASONING_EFFORTS {
+            assert!(is_valid_reasoning_effort(effort), "{effort}");
+            assert!(
+                is_valid_reasoning_effort(&effort.to_uppercase()),
+                "{effort}"
+            );
+            assert!(
+                is_valid_reasoning_effort(&format!("  {effort}  ")),
+                "{effort}"
+            );
+        }
+        for effort in ["", "turbo", "highest", "xh"] {
+            assert!(!is_valid_reasoning_effort(effort), "{effort}");
         }
     }
 

@@ -376,6 +376,7 @@ mod tests {
                 content: "hi".to_string(),
             }],
             max_output_tokens: 64,
+            reasoning_effort: None,
         }
     }
 
@@ -477,6 +478,7 @@ mod tests {
                 },
             ],
             max_output_tokens: 64,
+            reasoning_effort: None,
         };
         let (outcome, events) = collect_events(&provider, req).await;
         outcome.unwrap();
@@ -491,6 +493,46 @@ mod tests {
                     }),
                 },
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn anthropic_never_sends_reasoning_effort() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let sse_body = concat!(
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse_body),
+            )
+            .mount(&server)
+            .await;
+        let provider =
+            AnthropicProvider::new(&cfg(&server.uri()), Some(SecretString::new("test-key")))
+                .unwrap();
+        let mut req = stream_req();
+        // The hint is OpenAI-compatible only: Anthropic controls thinking via
+        // its own `thinking` field, so the key must never appear here.
+        req.reasoning_effort = Some("high".to_string());
+        let (outcome, _events) = collect_events(&provider, req).await;
+        outcome.unwrap();
+        let requests = server
+            .received_requests()
+            .await
+            .expect("request recording is enabled");
+        assert_eq!(requests.len(), 1);
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).expect("JSON body");
+        assert!(
+            body.get("reasoning_effort").is_none(),
+            "anthropic bodies must not carry reasoning_effort: {body}"
         );
     }
 

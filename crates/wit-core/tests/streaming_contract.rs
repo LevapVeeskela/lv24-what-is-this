@@ -85,6 +85,7 @@ fn chat_req() -> ChatRequest {
             content: "hi".to_string(),
         }],
         max_output_tokens: 77,
+        reasoning_effort: None,
     }
 }
 

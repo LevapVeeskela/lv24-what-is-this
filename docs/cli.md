@@ -266,6 +266,44 @@ diagnostics go to stderr. No update check or other stdout output runs in this mo
 The standalone `what-is-this-mcp [--config <FILE>]` binary serves the same tools
 (usage on `--help`, printed to stderr, exit `0`).
 
+## `update` — check, apply or roll back a release
+
+```
+what-is-this update [--check | --yes | --rollback] [--channel stable|beta]
+```
+
+- Plain `update` and `update --check` report only and never download:
+  `current:`, `channel:`, then `update available: X (channel)` plus a hint to run
+  `what-is-this update --yes`, or `up to date: X (channel)`. Exit `0` in both
+  cases.
+- `--yes` downloads the platform CLI archive, verifies the SHA-256 from the
+  signed manifest, unpacks it and atomically replaces the binaries next to the
+  running executable. stdout adds `downloaded:`, one `applied:` line per file
+  and `update applied: X (restart running instances to use it)`. The replaced
+  files stay as `<name>.previous`.
+- `--rollback` restores every `<name>.previous` file next to the running
+  executable and keeps the backups for retries. Works even in a build with no
+  embedded release key.
+- `--channel` overrides `[update] channel`. `--check`, `--yes` and
+  `--rollback` are mutually exclusive (clap usage error, exit `2`).
+- Exit codes: `3` for a missing/untrusted key, an invalid or tampered
+  manifest, a checksum mismatch, a missing platform asset, an unknown channel
+  or no `.previous` files to roll back to; `4` for GitHub transport failures
+  (offline, rate limit, HTTP error); `1` for local I/O. A successful check that
+  finds an update (without `--yes`) still exits `0`.
+- This build embeds the placeholder `TRUSTED_RELEASE_KEYS = &[]`: until a
+  release key is embedded, every check refuses with
+  `update: this build has no trusted release keys; reinstall from a signed release`.
+  See `docs/release-signing.md`.
+- The background check runs before ordinary commands (`setup`, `config`,
+  `providers`, `doctor`, `ask`) at most once per 24 h, with a 3 s timeout, a
+  30 min backoff after a failure, a single-flight lock shared with the GUI, and
+  state in `<updates>/last-check.json`. It only prints one stderr line per new
+  version (`note: update X available; ...`), never changes stdout or the exit
+  code, and never runs for `mcp`, `update`, `menu` or `open`. Disable it with
+  truthy `WIT_NO_UPDATE` or `[update] check = false`; an explicit `update` still
+  runs.
+
 ## Environment variables
 
 Besides the global `--config <FILE>` flag (not an environment variable), the process
@@ -276,3 +314,7 @@ reads:
 | `WIT_CONFIG_DIR` | Config root: `<dir>/config.toml`, cache in `<dir>/cache`. Empty/unset → platform discovery. |
 | `WIT_KEYRING_DISABLED` | Truthy (`1`/`true`/`yes`/`on`, any case) disables OS-keychain access: reads resolve to "no key" / `keyring (unavailable)`, and `setup --api-key-stdin` refuses to store a key. **Test/CI seam, not a user feature** — never set in production. |
 | `WIT_GUI_PATH` | GUI executable for `open`: overrides registry discovery (`HKCU\Software\LV24\WhatIsThis\GuiPath`) and the `WhatIsThis.exe`-next-to-the-CLI fallback. **Test/portable seam** — points at the installed desktop app in production. |
+| `WIT_NO_UPDATE` | Truthy (`1`/`true`/`yes`/`on`) suppresses the daily notify-only update check; an explicit `update` still runs. |
+| `WIT_UPDATE_DIR` | Staging directory for updates (default: `%LOCALAPPDATA%\LV24\WhatIsThis\updates` on Windows, `~/Library/Caches/by.lv24.what-is-this/updates` on macOS, `$XDG_CACHE_HOME/what-is-this/updates` elsewhere). Holds `last-check.json`, the check lock and only the applied artifact. |
+| `WIT_GITHUB_TOKEN` / `GITHUB_TOKEN` / `GH_TOKEN` | GitHub API token for update checks, in that order of precedence, then the `github/token` keychain entry. Never sent to asset downloads and never printed. |
+| `WIT_UPDATE_REPO` / `WIT_UPDATE_API_BASE` | Override the release repository / API root. **Test and maintainer seams**; plain HTTP is accepted only for loopback hosts. |

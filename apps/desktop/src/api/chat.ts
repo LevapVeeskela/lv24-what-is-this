@@ -15,6 +15,12 @@ export interface SessionInfo {
   truncated: boolean;
 }
 
+/** Reasoning effort requested for a turn (`null` = provider default). */
+export type ReasoningEffort = "auto" | "none" | "low" | "high";
+
+/** Effort choices exposed in the header; `auto` omits the hint (provider default). */
+export const REASONING_EFFORTS: readonly ReasoningEffort[] = ["auto", "none", "low", "high"];
+
 /** Clear the backend multi-turn history (new chat keeps the context). */
 export function newChat(): Promise<void> {
   return invoke<void>("new_chat");
@@ -47,17 +53,25 @@ export function startChat(
   prompt: string,
   provider?: string | null,
   model?: string | null,
+  effort?: ReasoningEffort | null,
 ): Promise<void> {
   return invoke<void>("chat_start", {
     requestId,
     prompt,
     provider: provider ?? null,
     model: model ?? null,
+    reasoningEffort: effort && effort !== "auto" ? effort : null,
   });
 }
 
 export function cancelChat(requestId: string): Promise<void> {
   return invoke<void>("chat_cancel", { requestId });
+}
+
+/** Drop the stored conversation tail for Regenerate (`true`) or a Retry of a
+ * failed turn (`false`); see `chat_pop_turn`. */
+export function popTurn(includeReply: boolean): Promise<boolean> {
+  return invoke<boolean>("chat_pop_turn", { includeReply });
 }
 
 export function listModels(id: string, refresh: boolean): Promise<string[]> {

@@ -40,6 +40,8 @@ pub struct ContextOverride {
     #[serde(default)]
     pub max_files: Option<usize>,
     #[serde(default)]
+    pub max_context_tokens: Option<u32>,
+    #[serde(default)]
     pub use_gitignore: Option<bool>,
     #[serde(default)]
     pub follow_symlinks: Option<bool>,
@@ -112,6 +114,9 @@ fn apply_context_override(target: &mut crate::config::ContextConfig, patch: Cont
     }
     if let Some(v) = patch.max_files {
         target.max_files = v;
+    }
+    if let Some(v) = patch.max_context_tokens {
+        target.max_context_tokens = Some(v);
     }
     if let Some(v) = patch.use_gitignore {
         target.use_gitignore = v;
@@ -309,6 +314,39 @@ model = "model-b"
         assert_eq!(loaded.config.providers["b"].label, "b");
         assert_eq!(loaded.user_path, paths.config_file());
         assert!(loaded.project_path.is_some());
+    }
+
+    #[test]
+    fn project_config_can_set_the_context_token_cap() {
+        let home = TempDir::new().unwrap();
+        let config_dir = home.path().join("cfg");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let paths = AppPaths::with_roots(config_dir, home.path().join("cache"));
+        user_config_with_provider_a(&paths.config_file());
+
+        let work = TempDir::new().unwrap();
+        let project_toml = r#"
+[context]
+max_context_tokens = 8192
+"#;
+        std::fs::write(work.path().join(".what-is-this.toml"), project_toml).unwrap();
+
+        let loaded = Config::load(&paths, work.path()).unwrap();
+        assert_eq!(loaded.config.context.max_context_tokens, Some(8192));
+        // The overlay is partial: other user values survive.
+        assert_eq!(loaded.config.context.max_file_bytes, 111);
+        assert_eq!(loaded.config.context.max_files, 500);
+        loaded.config.validate().unwrap();
+
+        // Without the key the user value (here: none) is kept.
+        let other = TempDir::new().unwrap();
+        let plain = r#"
+[context]
+max_files = 9
+"#;
+        std::fs::write(other.path().join(".what-is-this.toml"), plain).unwrap();
+        let loaded = Config::load(&paths, other.path()).unwrap();
+        assert_eq!(loaded.config.context.max_context_tokens, None);
     }
 
     #[test]

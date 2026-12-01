@@ -9,6 +9,12 @@
 //! `--request-stdin` takes a complete `LaunchRequest` JSON document from
 //! stdin instead of building one.
 //!
+//! Menu mode: the registry fallback verb invokes the CLI once per selected
+//! file with the sentinel provider ([`wit_shell::registry::MENU_PROVIDER`]);
+//! [`crate::commands::open_menu`] coalesces that Explorer burst into one
+//! merged request and a single GUI launch. Any other invocation —
+//! including a real provider id — takes the plain path below.
+//!
 //! [`gui_path`] resolves the GUI executable: `WIT_GUI_PATH` wins (a
 //! documented test/portable seam), then the Windows registry value
 //! `HKCU\Software\LV24\WhatIsThis\GuiPath`, then `WhatIsThis.exe` next to
@@ -34,30 +40,48 @@ const INSTALL_HINT: &str = "install the desktop app (`what-is-this menu install`
 ///
 /// The request file is written *before* the GUI is resolved so a failure
 /// proves the contract stage was reached; any launch failure removes the
-/// file again, so a failed launch never leaves leftovers behind.
+/// file again, so a failed launch never leaves leftovers behind. Menu-mode
+/// invocations (sentinel provider, see [`super::open_menu`]) are coalesced
+/// instead of launched one process at a time.
 pub async fn run(
     provider: Option<&str>,
     settings: bool,
     request_stdin: bool,
     paths: &[PathBuf],
 ) -> wit_core::Result<()> {
-    let request_path = if request_stdin {
+    if request_stdin {
         let request = read_stdin_request()?;
-        write_request_file(&request)?
-    } else {
-        let mut absolute = Vec::with_capacity(paths.len());
-        for path in paths {
-            absolute.push(absolutize_existing(path)?);
-        }
+        return write_and_launch(&request);
+    }
+    let mut absolute = Vec::with_capacity(paths.len());
+    for path in paths {
+        absolute.push(absolutize_existing(path)?);
+    }
+    if super::open_menu::is_menu_invocation(provider, settings, &absolute) {
+        // Registry fallback verb: one process per selected file. Coalesce.
         let request = LaunchRequest {
             version: REQUEST_VERSION,
-            provider: provider.map(str::to_string),
+            provider: None,
             paths: absolute,
-            settings,
+            settings: false,
             setup: false,
         };
-        write_request_file(&request)?
+        return super::open_menu::run(request);
+    }
+    let request = LaunchRequest {
+        version: REQUEST_VERSION,
+        provider: provider.map(str::to_string),
+        paths: absolute,
+        settings,
+        setup: false,
     };
+    write_and_launch(&request)
+}
+
+/// Validate, serialize (size-capped) and write one request file, then spawn
+/// the GUI with it; a failed launch removes the file again.
+pub(crate) fn write_and_launch(request: &LaunchRequest) -> wit_core::Result<()> {
+    let request_path = write_request_file(request)?;
     if let Err(err) = launch_gui(&request_path) {
         let _ = std::fs::remove_file(&request_path);
         return Err(err);

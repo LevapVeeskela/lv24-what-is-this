@@ -2,6 +2,7 @@
 // locale switch on the left, compact context chips on the right. No app
 // title here — the native window title is the single source (no duplicate).
 
+import type { ReasoningEffort } from "../api/chat";
 import type { ProviderDto } from "../api/state";
 import { ContextBar } from "./ContextBar";
 import type { ContextSummary } from "./ContextBar";
@@ -22,10 +23,13 @@ interface HeaderProps {
   summary: ContextSummary;
   /** True while a turn streams: selectors lock so a switch cannot orphan it. */
   streaming: boolean;
+  /** Reasoning effort for the next turns (Fast=none … Deep=high). */
+  effort: ReasoningEffort;
   localeChoice: LocaleChoice;
   systemLocale: string;
   onProviderChange: (id: string) => void;
   onModelChange: (model: string) => void;
+  onEffortChange: (effort: ReasoningEffort) => void;
   onRefreshModels: () => void;
   onLocaleChange: (locale: LocaleChoice) => void;
 }
@@ -41,10 +45,12 @@ export function Header(props: HeaderProps) {
     modelsError,
     summary,
     streaming,
+    effort,
     localeChoice,
     systemLocale,
     onProviderChange,
     onModelChange,
+    onEffortChange,
     onRefreshModels,
     onLocaleChange,
   } = props;
@@ -93,6 +99,20 @@ export function Header(props: HeaderProps) {
           >
             ⟳
           </button>
+          <label className="topbar-field">
+            <span className="visually-hidden">{t("header.reasoning")}</span>
+            <select
+              aria-label={t("header.reasoning")}
+              value={effort}
+              disabled={streaming}
+              onChange={(e) => onEffortChange(e.target.value as ReasoningEffort)}
+            >
+              <option value="auto">{t("header.effortAuto")}</option>
+              <option value="none">{t("header.effortFast")}</option>
+              <option value="low">{t("header.effortBalanced")}</option>
+              <option value="high">{t("header.effortDeep")}</option>
+            </select>
+          </label>
         </div>
         <div className="topbar-side">
           <ContextBar t={t} summary={summary} />

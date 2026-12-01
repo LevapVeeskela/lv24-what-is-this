@@ -139,6 +139,7 @@ pub async fn ask_tool(app: &AppContext, params: AskParams) -> Result<String, Str
         model: model.clone(),
         messages,
         max_output_tokens: pcfg.max_output_tokens,
+        reasoning_effort: None,
     };
     let (answer, usage) = collect_answer(client, req)
         .await

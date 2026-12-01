@@ -75,8 +75,11 @@ describe("Sidebar context block", () => {
         streaming={false}
         summary={{ files: 3, totalBytes: 501_337, estimatedTokens: 167_000, truncated: false }}
         paths={["src/main.rs"]}
+        maxContextTokens={null}
+        canReduceContext={false}
         onNewChat={() => undefined}
         onProviderChange={() => undefined}
+        onReduceContext={() => undefined}
         onOpenSettings={() => undefined}
       />,
     );
@@ -94,8 +97,11 @@ describe("Sidebar context block", () => {
         streaming={false}
         summary={{ files: 0, totalBytes: 0, estimatedTokens: 0, truncated: false }}
         paths={[]}
+        maxContextTokens={null}
+        canReduceContext={false}
         onNewChat={() => undefined}
         onProviderChange={() => undefined}
+        onReduceContext={() => undefined}
         onOpenSettings={() => undefined}
       />,
     );

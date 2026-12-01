@@ -53,6 +53,8 @@ export interface AppStateDto {
   maxFiles: number;
   maxFileBytes: number;
   maxTotalBytes: number;
+  /** Per-request token cap on top of the provider window (null = unset). */
+  maxContextTokens: number | null;
   useGitignore: boolean;
   skipSecretFiles: boolean;
   extraIgnore: string[];

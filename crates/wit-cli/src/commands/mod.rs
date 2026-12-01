@@ -9,8 +9,10 @@ pub mod doctor;
 pub mod mcp;
 pub mod menu;
 pub mod open;
+mod open_menu;
 pub mod providers;
 pub mod setup;
+pub mod update;
 
 use crate::cli::{Cli, Command};
 
@@ -23,6 +25,7 @@ pub async fn dispatch(cli: &Cli) -> wit_core::Result<()> {
         Command::Doctor { network } => doctor::run(cli, *network).await,
         Command::Mcp => mcp::run(cli).await,
         Command::Menu { action } => menu::run(action, cli.config.as_deref()).await,
+        Command::Update(args) => update::run(args, cli).await,
         Command::Open {
             provider,
             settings,

@@ -77,6 +77,11 @@ struct ErrorPayload {
 /// (no network for the prepare step itself). The multi-turn history is kept
 /// in the backend: the first turn sends system + context + prompt, later
 /// turns append to the same session without repeating the context.
+///
+/// `reasoning_effort` is the per-request Fast/Deep hint from the UI
+/// (`reasoningEffort`): `None`/blank keeps the provider default, any other
+/// value must be one of [`wit_core::REASONING_EFFORTS`] and is passed to the
+/// OpenAI-compatible adapter as `reasoning_effort`.
 #[tauri::command(async)]
 pub async fn chat_start(
     app: AppHandle,
@@ -85,7 +90,11 @@ pub async fn chat_start(
     prompt: String,
     provider: Option<String>,
     model: Option<String>,
+    reasoning_effort: Option<String>,
 ) -> Result<(), String> {
+    // Validate before touching session state: a bad effort must not abort a
+    // running stream or consume a turn.
+    let reasoning_effort = normalize_reasoning_effort(reasoning_effort)?;
     let (config, bundle, provider_id, model_id) =
         ensure_session_bundle(&state, provider.as_deref(), model.as_deref())?;
     let provider_cfg = config
@@ -102,6 +111,7 @@ pub async fn chat_start(
         model: model_id,
         messages,
         max_output_tokens,
+        reasoning_effort,
     };
     let state_owned = state.clone_handle();
     let request_id_task = request_id.clone();
@@ -151,6 +161,29 @@ pub async fn set_session_provider(
 #[tauri::command(async)]
 pub async fn new_chat(state: State<'_, AppState>) -> Result<(), String> {
     crate::state::clear_conversation(&state)
+}
+
+/// Validate and canonicalize the `reasoningEffort` argument.
+///
+/// `None` and blank mean "keep the provider default" (the field is not sent).
+/// Any other value must be in [`wit_core::REASONING_EFFORTS`], matched
+/// case-insensitively and trimmed; unknown values are rejected here so a
+/// typo never reaches a provider.
+fn normalize_reasoning_effort(value: Option<String>) -> Result<Option<String>, String> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if !wit_core::is_valid_reasoning_effort(trimmed) {
+        return Err(format!(
+            "unknown reasoning effort {trimmed:?}; expected one of: {}",
+            wit_core::REASONING_EFFORTS.join(", ")
+        ));
+    }
+    Ok(Some(trimmed.to_ascii_lowercase()))
 }
 
 async fn run_stream(
@@ -339,5 +372,33 @@ mod tests {
             NO_ANSWER_MESSAGE,
             "model returned no answer (reasoning only); increase max_output_tokens or choose another model"
         );
+    }
+
+    #[test]
+    fn reasoning_effort_is_optional_and_validated() {
+        // Unset and blank keep the provider default: no field is sent.
+        assert_eq!(normalize_reasoning_effort(None), Ok(None));
+        assert_eq!(normalize_reasoning_effort(Some(String::new())), Ok(None));
+        assert_eq!(
+            normalize_reasoning_effort(Some("   ".to_string())),
+            Ok(None)
+        );
+        // Every advertised effort is accepted, trimmed and lowercased.
+        for effort in wit_core::REASONING_EFFORTS {
+            assert_eq!(
+                normalize_reasoning_effort(Some(effort.to_string())),
+                Ok(Some(effort.to_string())),
+                "{effort}"
+            );
+        }
+        assert_eq!(
+            normalize_reasoning_effort(Some(" HIGH ".to_string())),
+            Ok(Some("high".to_string()))
+        );
+        // Unknown values are rejected with the accepted set named.
+        let err = normalize_reasoning_effort(Some("turbo".to_string())).unwrap_err();
+        assert!(err.contains("turbo"), "{err}");
+        assert!(err.contains("none"), "{err}");
+        assert!(err.contains("max"), "{err}");
     }
 }

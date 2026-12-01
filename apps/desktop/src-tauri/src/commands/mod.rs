@@ -9,6 +9,7 @@ pub mod providers;
 pub mod settings;
 pub mod setup;
 pub mod state;
+pub mod turn;
 
 use wit_core::{KEYRING_SERVICE, KeyringStore, ProviderConfig, SecretString};
 

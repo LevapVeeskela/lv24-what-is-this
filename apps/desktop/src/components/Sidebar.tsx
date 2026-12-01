@@ -16,8 +16,13 @@ interface SidebarProps {
   streaming: boolean;
   summary: ContextSummary;
   paths: string[];
+  /** Per-request context token cap (null = provider default). */
+  maxContextTokens: number | null;
+  /** True when the "Reduce context" quick action may run. */
+  canReduceContext: boolean;
   onNewChat: () => void;
   onProviderChange: (id: string) => void;
+  onReduceContext: () => void;
   onOpenSettings: () => void;
 }
 
@@ -28,8 +33,11 @@ export function Sidebar({
   streaming,
   summary,
   paths,
+  maxContextTokens,
+  canReduceContext,
   onNewChat,
   onProviderChange,
+  onReduceContext,
   onOpenSettings,
 }: SidebarProps) {
   const [expanded, setExpanded] = useState(false);
@@ -66,14 +74,29 @@ export function Sidebar({
             {large && (
               <p className="chip chip-warning context-warning">{t("context.largeWarning")}</p>
             )}
-            <button
-              type="button"
-              className="link-button"
-              onClick={() => setExpanded((v) => !v)}
-              aria-expanded={expanded}
-            >
-              {expanded ? t("context.hideFiles") : t("context.showFiles")}
-            </button>
+            {maxContextTokens !== null && (
+              <p className="context-line">
+                {t("context.cap", { tokens: formatTokens(maxContextTokens) })}
+              </p>
+            )}
+            <div className="context-actions">
+              <button
+                type="button"
+                className="link-button"
+                onClick={() => setExpanded((v) => !v)}
+                aria-expanded={expanded}
+              >
+                {expanded ? t("context.hideFiles") : t("context.showFiles")}
+              </button>
+              <button
+                type="button"
+                className="link-button"
+                disabled={!canReduceContext}
+                onClick={onReduceContext}
+              >
+                {t("context.reduce")}
+              </button>
+            </div>
             {expanded && (
               <ul className="context-files">
                 {paths.map((p) => (

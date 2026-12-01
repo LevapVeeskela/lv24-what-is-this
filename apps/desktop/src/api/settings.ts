@@ -12,6 +12,8 @@ export interface SettingsInput {
   maxFiles: number;
   maxFileBytes: number;
   maxTotalBytes: number;
+  /** Per-request token cap (null = provider-derived budget only). */
+  maxContextTokens: number | null;
   useGitignore: boolean;
   skipSecretFiles: boolean;
   extraIgnore: string[];
@@ -128,6 +130,7 @@ export function settingsFromDto(
     maxFiles: dto.maxFiles,
     maxFileBytes: dto.maxFileBytes,
     maxTotalBytes: dto.maxTotalBytes,
+    maxContextTokens: dto.maxContextTokens ?? null,
     useGitignore: dto.useGitignore,
     skipSecretFiles: dto.skipSecretFiles,
     extraIgnore: dto.extraIgnore,

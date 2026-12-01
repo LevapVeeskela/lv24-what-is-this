@@ -91,6 +91,10 @@ pub struct ContextConfig {
     pub max_total_bytes: usize,
     /// 500
     pub max_files: usize,
+    /// Per-request token cap in addition to the provider window; `None`
+    /// (default) leaves the provider-derived budget unchanged.
+    #[serde(default)]
+    pub max_context_tokens: Option<u32>,
     /// true
     pub use_gitignore: bool,
     /// false
@@ -107,6 +111,7 @@ impl Default for ContextConfig {
             max_file_bytes: default_max_file_bytes(),
             max_total_bytes: default_max_total_bytes(),
             max_files: default_max_files(),
+            max_context_tokens: None,
             use_gitignore: true,
             follow_symlinks: false,
             skip_secret_files: true,
@@ -262,6 +267,7 @@ mod tests {
         assert_eq!(cfg.context.max_file_bytes, 131_072);
         assert_eq!(cfg.context.max_total_bytes, 1_048_576);
         assert_eq!(cfg.context.max_files, 500);
+        assert_eq!(cfg.context.max_context_tokens, None);
         assert!(cfg.context.use_gitignore);
         assert!(!cfg.context.follow_symlinks);
         assert!(cfg.context.skip_secret_files);
