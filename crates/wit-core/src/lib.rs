@@ -34,7 +34,8 @@ pub use providers::{
     AnthropicProvider, CachedModels, ChatEvent, ChatMessage, ChatRequest, ChatRole, GeminiProvider,
     MAX_FUTURE_SKEW_SECS, MODELS_CACHE_VERSION, MODELS_TTL_SECS, ModelInfo, ModelsCacheFile,
     OpenAiProvider, ProviderClient, ProviderPreset, REASONING_EFFORTS, SseDecoder, SseEvent, Usage,
-    is_local_provider, is_valid_reasoning_effort, list_models_cached, preset, presets,
+    is_local_provider, is_valid_reasoning_effort, known_reasoning_efforts, list_models_cached,
+    preset, presets,
 };
 pub use secrets::{
     KEYRING_SERVICE, KeyringStore, MemoryStore, SecretStore, SecretString, resolve_api_key,

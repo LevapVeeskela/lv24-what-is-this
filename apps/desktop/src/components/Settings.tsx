@@ -4,7 +4,7 @@
 
 import { useEffect, useState } from "react";
 import type { Translate } from "./Header";
-import type { AppStateDto, ProviderDto } from "../api/state";
+import type { AppStateDto, ModelInfoDto, ProviderDto } from "../api/state";
 import { listModels } from "../api/chat";
 import {
   installMenu,
@@ -100,7 +100,7 @@ export function Settings({ t, dto, onState, onClose }: SettingsProps) {
   const [busy, setBusy] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [testState, setTestState] = useState<Record<string, string>>({});
-  const [models, setModels] = useState<string[]>([]);
+  const [models, setModels] = useState<ModelInfoDto[]>([]);
   const [form, setForm] = useState(() => settingsForm(dto));
   const [savedNote, setSavedNote] = useState<string | null>(null);
 
@@ -437,7 +437,7 @@ export function Settings({ t, dto, onState, onClose }: SettingsProps) {
             />
             <datalist id="settings-models">
               {models.map((m) => (
-                <option key={m} value={m} />
+                <option key={m.id} value={m.id} />
               ))}
             </datalist>
           </label>

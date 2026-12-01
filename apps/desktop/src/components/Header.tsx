@@ -3,7 +3,8 @@
 // title here — the native window title is the single source (no duplicate).
 
 import type { ReasoningEffort } from "../api/chat";
-import type { ProviderDto } from "../api/state";
+import { effortOptionsFor } from "../api/chat";
+import type { ModelInfoDto, ProviderDto } from "../api/state";
 import { ContextBar } from "./ContextBar";
 import type { ContextSummary } from "./ContextBar";
 import type { Locale, MessageKey } from "../i18n";
@@ -12,18 +13,30 @@ export type Translate = (key: MessageKey, vars?: Record<string, string | number>
 
 export type LocaleChoice = Locale | "system";
 
+/** Localized label key per effort value (`auto` plus every provider level). */
+const EFFORT_LABEL_KEYS: Record<ReasoningEffort, MessageKey> = {
+  auto: "header.effortAuto",
+  none: "header.effortNone",
+  minimal: "header.effortMinimal",
+  low: "header.effortLow",
+  medium: "header.effortMedium",
+  high: "header.effortHigh",
+  xhigh: "header.effortXhigh",
+  max: "header.effortMax",
+};
+
 interface HeaderProps {
   t: Translate;
   providers: ProviderDto[];
   providerId: string | null;
   model: string;
-  models: string[];
+  models: ModelInfoDto[];
   modelsLoading: boolean;
   modelsError: string | null;
   summary: ContextSummary;
   /** True while a turn streams: selectors lock so a switch cannot orphan it. */
   streaming: boolean;
-  /** Reasoning effort for the next turns (Fast=none … Deep=high). */
+  /** Reasoning effort for the next turns (`auto` = provider default). */
   effort: ReasoningEffort;
   localeChoice: LocaleChoice;
   systemLocale: string;
@@ -54,7 +67,11 @@ export function Header(props: HeaderProps) {
     onRefreshModels,
     onLocaleChange,
   } = props;
-  const modelOptions = models.includes(model) ? models : [model, ...models];
+  const modelIds = models.map((m) => m.id);
+  const modelOptions = modelIds.includes(model) ? modelIds : [model, ...modelIds];
+  // The effort select follows the selected model: Auto first, then exactly
+  // the levels that model reports (empty metadata → Auto only).
+  const effortOptions = effortOptionsFor(model, models);
   return (
     <header className="topbar">
       <div className="topbar-row">
@@ -107,10 +124,11 @@ export function Header(props: HeaderProps) {
               disabled={streaming}
               onChange={(e) => onEffortChange(e.target.value as ReasoningEffort)}
             >
-              <option value="auto">{t("header.effortAuto")}</option>
-              <option value="none">{t("header.effortFast")}</option>
-              <option value="low">{t("header.effortBalanced")}</option>
-              <option value="high">{t("header.effortDeep")}</option>
+              {effortOptions.map((level) => (
+                <option key={level} value={level}>
+                  {t(EFFORT_LABEL_KEYS[level])}
+                </option>
+              ))}
             </select>
           </label>
         </div>

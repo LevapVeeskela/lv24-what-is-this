@@ -4,7 +4,17 @@
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { mockIPC } from "@tauri-apps/api/mocks";
-import { cancelChat, popTurn, prepareSession, REASONING_EFFORTS, setSessionProvider, startChat } from "./chat";
+import {
+  cancelChat,
+  effortOptionsFor,
+  keepEffort,
+  popTurn,
+  prepareSession,
+  REASONING_LEVELS,
+  setSessionProvider,
+  startChat,
+} from "./chat";
+import type { ModelInfoDto } from "./state";
 
 let lastCall: { cmd: string; args: unknown } | null = null;
 
@@ -73,7 +83,39 @@ describe("chat invoke keys", () => {
     expect(lastCall?.args).toEqual({ provider: "openai", model: null });
   });
 
-  it("exposes the Fast→Deep effort ladder", () => {
-    expect(REASONING_EFFORTS).toEqual(["auto", "none", "low", "high"]);
+  it("exposes the provider effort scale for option sanitization", () => {
+    expect(REASONING_LEVELS).toEqual(["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
+  });
+});
+
+describe("effort options from model metadata", () => {
+  const models: ModelInfoDto[] = [
+    { id: "glm-5.3-flash", reasoningEfforts: ["low", "high", "max"] },
+    { id: "bare", reasoningEfforts: [] },
+    { id: "odd", reasoningEfforts: ["low", "bogus", "low"] },
+  ];
+
+  it("lists Auto first, then exactly the model's levels", () => {
+    expect(effortOptionsFor("glm-5.3-flash", models)).toEqual(["auto", "low", "high", "max"]);
+  });
+
+  it("falls back to Auto only when no levels are reported", () => {
+    expect(effortOptionsFor("bare", models)).toEqual(["auto"]);
+    expect(effortOptionsFor("unknown-model", models)).toEqual(["auto"]);
+  });
+
+  it("drops unknown and duplicate levels", () => {
+    expect(effortOptionsFor("odd", models)).toEqual(["auto", "low"]);
+  });
+});
+
+describe("effort reset on model switch", () => {
+  it("keeps the effort when the new model offers it", () => {
+    expect(keepEffort("high", ["auto", "low", "high"])).toBe("high");
+    expect(keepEffort("auto", ["auto"])).toBe("auto");
+  });
+
+  it("resets to Auto when the new model does not offer it", () => {
+    expect(keepEffort("max", ["auto", "low", "high"])).toBe("auto");
   });
 });

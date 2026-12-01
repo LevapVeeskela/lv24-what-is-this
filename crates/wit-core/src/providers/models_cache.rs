@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::ProviderConfig;
 use crate::error::Result;
-use crate::providers::{ModelInfo, ProviderClient};
+use crate::providers::{
+    ModelInfo, ProviderClient, canonical_reasoning_efforts, known_reasoning_efforts,
+};
 use crate::secrets::SecretString;
 
 /// Schema version of [`ModelsCacheFile`].
@@ -46,6 +48,16 @@ pub struct CachedModels {
     pub fetched_at_unix: u64,
     /// Sorted, deduplicated model ids.
     pub models: Vec<String>,
+    /// Reasoning-effort levels reported per model id, in provider order.
+    ///
+    /// Only models with at least one reported level are stored: a missing
+    /// entry means "the provider reported none", so a cache written before
+    /// this field existed (or by a gateway without metadata) still yields
+    /// the [`known_reasoning_efforts`] fallback on read. Defaulted on
+    /// deserialization and omitted when empty, so the schema version is
+    /// unchanged and old files load as-is.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reasoning_efforts: BTreeMap<String, Vec<String>>,
 }
 
 /// List models, serving from the on-disk cache when it is fresh.
@@ -88,16 +100,28 @@ pub async fn list_models_cached(
     let client = ProviderClient::build(cfg, key)?;
     match client.list_models().await {
         Ok(models) => {
-            let mut ids: Vec<String> = models.iter().map(|model| model.id.clone()).collect();
-            ids.sort();
-            ids.dedup();
+            // Sorted + deduplicated by id (first entry wins), each carrying
+            // the levels the provider reported for it.
+            let mut by_id: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for model in models {
+                by_id.entry(model.id).or_insert_with(|| {
+                    canonical_reasoning_efforts(model.reasoning_efforts.iter().map(String::as_str))
+                });
+            }
+            let ids: Vec<String> = by_id.keys().cloned().collect();
+            let reasoning_efforts: BTreeMap<String, Vec<String>> = by_id
+                .iter()
+                .filter(|(_, efforts)| !efforts.is_empty())
+                .map(|(id, efforts)| (id.clone(), efforts.clone()))
+                .collect();
             let mut file = cached;
             file.version = MODELS_CACHE_VERSION;
             file.providers.insert(
                 provider_id.to_string(),
                 CachedModels {
                     fetched_at_unix: now_unix,
-                    models: ids.clone(),
+                    models: ids,
+                    reasoning_efforts,
                 },
             );
             if let Err(error) = store_cache(cache_path, &file) {
@@ -107,7 +131,16 @@ pub async fn list_models_cached(
                     "model-list cache write failed; returning fresh models anyway"
                 );
             }
-            Ok((ids.into_iter().map(|id| ModelInfo { id }).collect(), false))
+            Ok((
+                by_id
+                    .into_iter()
+                    .map(|(id, reasoning_efforts)| ModelInfo {
+                        id,
+                        reasoning_efforts,
+                    })
+                    .collect(),
+                false,
+            ))
         }
         Err(error) => {
             if force {
@@ -134,12 +167,25 @@ fn is_fresh(fetched_at_unix: u64, now_unix: u64) -> bool {
         && now_unix.saturating_sub(fetched_at_unix) <= MODELS_TTL_SECS
 }
 
-/// Cached ids as [`ModelInfo`] values.
+/// Cached ids as [`ModelInfo`] values, each with its cached reasoning-effort
+/// levels or — for a model without cached levels — the
+/// [`known_reasoning_efforts`] fallback.
 fn to_model_infos(entry: &CachedModels) -> Vec<ModelInfo> {
     entry
         .models
         .iter()
-        .map(|id| ModelInfo { id: id.clone() })
+        .map(|id| {
+            let reasoning_efforts = entry
+                .reasoning_efforts
+                .get(id)
+                .map(|efforts| canonical_reasoning_efforts(efforts.iter().map(String::as_str)))
+                .filter(|efforts| !efforts.is_empty())
+                .unwrap_or_else(|| known_reasoning_efforts(id));
+            ModelInfo {
+                id: id.clone(),
+                reasoning_efforts,
+            }
+        })
         .collect()
 }
 
@@ -226,6 +272,7 @@ mod tests {
                 CachedModels {
                     fetched_at_unix: now_unix - 100,
                     models: models.iter().map(|m| (*m).to_string()).collect(),
+                    reasoning_efforts: BTreeMap::new(),
                 },
             )]),
         }
@@ -532,6 +579,7 @@ mod tests {
             CachedModels {
                 fetched_at_unix: 999_000,
                 models: vec!["z1".to_string()],
+                reasoning_efforts: BTreeMap::new(),
             },
         );
         file.providers.get_mut("main").unwrap().fetched_at_unix = 1_000_000 - 90_000;
@@ -554,6 +602,7 @@ mod tests {
             Some(&CachedModels {
                 fetched_at_unix: 999_000,
                 models: vec!["z1".to_string()],
+                reasoning_efforts: BTreeMap::new(),
             }),
             "other providers must be preserved byte-for-byte"
         );

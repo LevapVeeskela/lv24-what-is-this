@@ -107,7 +107,15 @@ impl GeminiProvider {
         }
         ids.sort();
         ids.dedup();
-        Ok(ids.into_iter().map(|id| ModelInfo { id }).collect())
+        // Gemini's model listing carries no reasoning-effort metadata:
+        // report no dynamic levels rather than an invented ladder.
+        Ok(ids
+            .into_iter()
+            .map(|id| ModelInfo {
+                id,
+                reasoning_efforts: Vec::new(),
+            })
+            .collect())
     }
 
     /// Stream a chat completion via

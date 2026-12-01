@@ -10,8 +10,9 @@ context, providers, Settings) and a centered conversation column.
 
 ## Chat
 
-- Top bar: provider/model dropdowns, model refresh, Fast/Balanced/Deep reasoning effort
-  (Auto omits the hint), compact context chips (files, formatted bytes, ~tokens), locale.
+- Top bar: provider/model dropdowns, model refresh, per-model reasoning level selector
+  (levels reported by the selected model; Auto omits the hint), compact context chips
+  (files, formatted bytes, ~tokens), locale.
 - Sidebar: brand, New chat, context summary + file list, provider switcher, Settings.
   No chat history (no persistence). "Reduce context" halves the cap and restarts the session.
 - Composer: Enter sends, Shift+Enter newline; circular send/stop; IME-safe.

@@ -6,10 +6,12 @@ use tokio::sync::mpsc;
 
 use crate::config::ProviderConfig;
 use crate::error::{Result, WitError};
-use crate::providers::ModelInfo;
 use crate::providers::http;
 use crate::providers::sse::{SseDecoder, SseEvent};
-use crate::providers::{ChatEvent, ChatRequest, ChatRole, Usage};
+use crate::providers::{
+    ChatEvent, ChatRequest, ChatRole, ModelInfo, Usage, canonical_reasoning_efforts,
+    known_reasoning_efforts,
+};
 use crate::secrets::SecretString;
 
 /// OpenAI-compatible (`openai_compat`) provider client.
@@ -36,6 +38,14 @@ impl OpenAiProvider {
     ///
     /// Sends `Authorization: Bearer <key>` only when a non-empty key was
     /// resolved. Model ids are sorted and deduplicated.
+    ///
+    /// Each model also carries the reasoning-effort levels it accepts, read
+    /// (in this order of precedence) from `capabilities.reasoning.effort`, a
+    /// top-level `reasoning_efforts` on the model entry, or a top-level
+    /// `reasoning_efforts` on the response. Values are filtered to
+    /// [`REASONING_EFFORTS`], deduplicated and kept in provider order. When
+    /// the response reports no levels at all, [`known_reasoning_efforts`]
+    /// supplies the static fallback; an unknown model keeps an empty list.
     pub async fn list_models(&self) -> Result<Vec<ModelInfo>> {
         let url = format!("{}/models", self.base_url);
         let mut request = self.client.get(url);
@@ -57,21 +67,27 @@ impl OpenAiProvider {
         let body = http::read_body_capped(response, http::MAX_MODELS_BODY_BYTES).await?;
         let parsed: serde_json::Value = serde_json::from_slice(&body)
             .map_err(|error| WitError::Provider(format!("invalid models response: {error}")))?;
-        let mut ids: Vec<String> = parsed
-            .get("data")
-            .and_then(serde_json::Value::as_array)
-            .map(|entries| {
-                entries
-                    .iter()
-                    .filter_map(|entry| entry.get("id"))
-                    .filter_map(serde_json::Value::as_str)
-                    .map(str::to_string)
-                    .collect()
+        // Sorted + deduplicated by id (first entry wins), like the id-only
+        // listing this replaces; the efforts travel with their model.
+        let mut models: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        if let Some(entries) = parsed.get("data").and_then(serde_json::Value::as_array) {
+            for entry in entries {
+                let Some(id) = entry.get("id").and_then(serde_json::Value::as_str) else {
+                    continue;
+                };
+                if models.contains_key(id) {
+                    continue;
+                }
+                models.insert(id.to_string(), model_reasoning_efforts(id, entry, &parsed));
+            }
+        }
+        Ok(models
+            .into_iter()
+            .map(|(id, reasoning_efforts)| ModelInfo {
+                id,
+                reasoning_efforts,
             })
-            .unwrap_or_default();
-        ids.sort();
-        ids.dedup();
-        Ok(ids.into_iter().map(|id| ModelInfo { id }).collect())
+            .collect())
     }
 
     /// Stream a chat completion via `POST {base}/chat/completions`.
@@ -164,6 +180,45 @@ impl OpenAiProvider {
         }
         Ok(())
     }
+}
+
+/// Reasoning-effort levels for one `/models` entry.
+///
+/// Precedence: `capabilities.reasoning.effort` (OpenCode Go), then the
+/// entry's own top-level `reasoning_efforts`, then a response-level
+/// `reasoning_efforts` (applies to every model). The first source that
+/// yields at least one valid level wins. A gateway that reports nothing
+/// falls back to [`known_reasoning_efforts`] for the model family; an
+/// unknown model gets an empty list rather than an invented ladder.
+fn model_reasoning_efforts(
+    id: &str,
+    entry: &serde_json::Value,
+    response: &serde_json::Value,
+) -> Vec<String> {
+    let nested = entry
+        .get("capabilities")
+        .and_then(|capabilities| capabilities.get("reasoning"))
+        .and_then(|reasoning| reasoning.get("effort"));
+    for reported in [
+        nested,
+        entry.get("reasoning_efforts"),
+        response.get("reasoning_efforts"),
+    ] {
+        let names: Vec<&str> = reported
+            .and_then(serde_json::Value::as_array)
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let efforts = canonical_reasoning_efforts(names);
+        if !efforts.is_empty() {
+            return efforts;
+        }
+    }
+    known_reasoning_efforts(id)
 }
 
 /// OpenAI chat role name for a [`ChatRole`].

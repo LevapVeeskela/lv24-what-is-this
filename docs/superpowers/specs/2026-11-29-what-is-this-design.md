@@ -365,8 +365,10 @@ No tray in v1.
   ~100k estimated tokens show a subtle "large context — the answer may take longer" warning.
 - Streaming tokens via Tauri events; reasoning/thinking output (`chat://reasoning`) is shown in a
   collapsible, timer-labelled ("Thinking… N s") block and never mixed into the answer or history.
-  A Fast/Balanced/Deep selector maps to the provider hint `reasoning_effort` (`none`/`low`/`high`);
-  the default `Auto` omits the hint so providers that do not support it are unaffected. Stop
+  A per-model effort selector uses the levels the selected model reports (`capabilities.reasoning.effort`
+  from an OpenAI-compatible `/models`, with a known-model fallback for metadata-free gateways such
+  as GLM 5.3 Flash and DeepSeek V4.1 Flash). `Auto` is the default and omits the `reasoning_effort`
+  hint so providers/models that do not support it are unaffected. Stop
   button; markdown (no raw HTML); copy message; Retry after an error and Regenerate a completed
   answer; per-code-block copy; autoscroll only while near the bottom.
 - "New chat" resets the session. A new menu invocation **replaces** the current session: an

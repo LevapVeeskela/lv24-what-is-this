@@ -6,8 +6,10 @@
 // (`chat://reasoning`) accumulates per request and shows as a collapsible
 // panel with a live elapsed timer while the turn streams.
 //
-// Session UX: the reasoning-effort choice (Fast/Balanced/Deep) is UI state
-// per session; Retry (after an error) and Regenerate (after an answer) drop
+// Session UX: the reasoning-effort choice is UI state per session and its
+// options derive from the selected model's reported levels (`auto` first;
+// an unsupported choice resets to `auto` on a model/provider switch);
+// Retry (after an error) and Regenerate (after an answer) drop
 // the backend transcript tail (`chat_pop_turn`) and re-ask the same prompt;
 // the transcript auto-follows new content only while the user is near the
 // bottom.
@@ -27,6 +29,7 @@ import {
   startChat,
 } from "./api/chat";
 import type { ReasoningEffort, SessionInfo } from "./api/chat";
+import { effortOptionsFor, keepEffort } from "./api/chat";
 import { chatReducer, initialChatState } from "./api/chatReducer";
 import type {
   AppErrorPayload,
@@ -37,7 +40,7 @@ import type {
   RequestPayload,
 } from "./api/events";
 import { APP_EVENTS } from "./api/events";
-import type { AppStateDto, PendingView } from "./api/state";
+import type { AppStateDto, ModelInfoDto, PendingView } from "./api/state";
 import { saveSettings, settingsFromDto } from "./api/settings";
 import { Composer } from "./components/Composer";
 import type { ContextSummary } from "./components/ContextBar";
@@ -94,7 +97,7 @@ export function App() {
   const [summary, setSummary] = useState<ContextSummary | null>(null);
   const [sessionProvider, setSessionProviderId] = useState<string | null>(null);
   const [sessionModel, setSessionModel] = useState<string>("");
-  const [models, setModels] = useState<string[]>([]);
+  const [models, setModels] = useState<ModelInfoDto[]>([]);
   const [modelsLoading, setModelsLoading] = useState(false);
   const [modelsError, setModelsError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -382,7 +385,7 @@ export function App() {
     let cancelled = false;
     setModelsLoading(true);
     setModelsError(null);
-    invoke<string[]>("list_models", { id: providerId, refresh: false })
+    invoke<ModelInfoDto[]>("list_models", { id: providerId, refresh: false })
       .then((list) => {
         if (!cancelled) {
           setModels(list);
@@ -403,6 +406,14 @@ export function App() {
       cancelled = true;
     };
   }, [providerId]);
+
+  // The effort select is derived from the selected model: when the selection
+  // (or its loaded metadata) changes and the current effort is not among the
+  // new model's levels, fall back to Auto so the select never shows a value
+  // the model would reject.
+  useEffect(() => {
+    setEffort((prev) => keepEffort(prev, effortOptionsFor(model, models)));
+  }, [model, models]);
 
   // Follow new transcript content only while the user is near the bottom:
   // scrolling up detaches (and reveals the jump-to-bottom button), jumping
@@ -582,7 +593,7 @@ export function App() {
     }
     setModelsLoading(true);
     setModelsError(null);
-    invoke<string[]>("list_models", { id: providerId, refresh: true })
+    invoke<ModelInfoDto[]>("list_models", { id: providerId, refresh: true })
       .then((list) => setModels(list))
       .catch((err: unknown) => {
         setModels([]);

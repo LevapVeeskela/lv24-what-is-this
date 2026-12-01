@@ -5,7 +5,10 @@
 //! implementation (package A owns `src/`). The exact interface under test
 //! is: `MODELS_TTL_SECS: u64 = 86_400`,
 //! `ModelsCacheFile { version: u32, providers: BTreeMap<String, CachedModels> }`,
-//! `CachedModels { fetched_at_unix: u64, models: Vec<String> }`, and
+//! `CachedModels { fetched_at_unix: u64, models: Vec<String>,
+//! reasoning_efforts: BTreeMap<String, Vec<String>> }` (the map is
+//! `#[serde(default)]`, so a cache file written before it existed still
+//! loads and yields the known-effort fallback), and
 //! `async fn list_models_cached(cfg: &ProviderConfig, provider_id: &str,
 //! key: Option<SecretString>, cache_path: &Path, now_unix: u64, force: bool)
 //! -> Result<(Vec<ModelInfo>, bool)>` where the bool is `from_cache`.
@@ -110,6 +113,7 @@ fn seed_cache_at(
         CachedModels {
             fetched_at_unix,
             models: ids.iter().map(ToString::to_string).collect(),
+            reasoning_efforts: BTreeMap::new(),
         },
     );
     write_cache(
@@ -272,6 +276,7 @@ async fn other_providers_are_preserved_on_refresh() {
         CachedModels {
             fetched_at_unix: NOW - 90_000,
             models: vec!["old-a".to_string()],
+            reasoning_efforts: BTreeMap::new(),
         },
     );
     providers.insert(
@@ -279,6 +284,7 @@ async fn other_providers_are_preserved_on_refresh() {
         CachedModels {
             fetched_at_unix: NOW - 100,
             models: vec!["keep-b".to_string()],
+            reasoning_efforts: BTreeMap::new(),
         },
     );
     write_cache(
@@ -455,4 +461,119 @@ async fn cache_write_failure_still_returns_fresh_models() {
             .expect("unwritable cache must still return fresh models");
     assert!(!from_cache);
     assert_eq!(ids_of(&models), ["live"]);
+}
+
+/// `(id, levels)` pairs for compact assertions on a model list.
+fn levels_of(models: &[ModelInfo]) -> Vec<(&str, Vec<&str>)> {
+    models
+        .iter()
+        .map(|model| {
+            (
+                model.id.as_str(),
+                model
+                    .reasoning_efforts
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn cache_roundtrip_preserves_reasoning_efforts() {
+    let server = MockServer::start().await;
+    // `glm-5.3-flash` reports no metadata: the known fallback applies, and
+    // the resulting levels must survive the cache roundtrip too.
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [
+                {"id": "go-a", "capabilities": {"reasoning": {"effort": ["low", "high", "max"]}}},
+                {"id": "glm-5.3-flash"},
+                {"id": "mystery"}
+            ]
+        })))
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().expect("temp dir works");
+    let path = dir.path().join("models.json");
+
+    let (fresh, from_cache) =
+        list_models_cached(&mock_cfg(&server), PROVIDER_ID, None, &path, NOW, false)
+            .await
+            .expect("first fetch works");
+    assert!(!from_cache);
+    let all_levels = vec!["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+    let expected = [
+        ("glm-5.3-flash", all_levels.clone()),
+        ("go-a", vec!["low", "high", "max"]),
+        ("mystery", Vec::new()),
+    ];
+    assert_eq!(levels_of(&fresh), expected);
+
+    // Stored per model; models without levels are omitted so the fallback
+    // keeps applying after a cache hit.
+    let stored = read_cache(&path);
+    let efforts = &stored.providers[PROVIDER_ID].reasoning_efforts;
+    assert_eq!(
+        efforts.get("go-a").map(Vec::as_slice),
+        Some(["low".to_string(), "high".to_string(), "max".to_string()].as_slice())
+    );
+    let all_levels_owned: Vec<String> = all_levels
+        .iter()
+        .map(|level| (*level).to_string())
+        .collect();
+    assert_eq!(
+        efforts.get("glm-5.3-flash"),
+        Some(&all_levels_owned),
+        "fallback levels are cached for a gateway without metadata"
+    );
+    assert!(
+        !efforts.contains_key("mystery"),
+        "empty levels are not stored"
+    );
+
+    // A fresh cache hit yields the same levels without touching the network.
+    let (cached, from_cache) =
+        list_models_cached(&mock_cfg(&server), PROVIDER_ID, None, &path, NOW, false)
+            .await
+            .expect("cache hit works");
+    assert!(from_cache);
+    assert_eq!(levels_of(&cached), expected);
+    let received = server
+        .received_requests()
+        .await
+        .expect("request recording enabled");
+    assert_eq!(
+        received.len(),
+        1,
+        "the second call must be served from cache"
+    );
+}
+
+#[tokio::test]
+async fn old_cache_without_reasoning_efforts_map_still_loads() {
+    let server = MockServer::start().await;
+    // No mock: any HTTP request would 404, so the load below proves the old
+    // file is served from cache.
+    let dir = tempfile::tempdir().expect("temp dir works");
+    let path = dir.path().join("models.json");
+    let legacy = format!(
+        r#"{{"version":1,"providers":{{"{PROVIDER_ID}":{{"fetched_at_unix":{},"models":["glm-5.3-flash","mystery"]}}}}}}"#,
+        NOW - 100
+    );
+    std::fs::write(&path, legacy).expect("legacy cache seed writes");
+
+    let (models, from_cache) =
+        list_models_cached(&mock_cfg(&server), PROVIDER_ID, None, &path, NOW, false)
+            .await
+            .expect("legacy cache loads");
+    assert!(from_cache, "legacy entry is fresh and must be served");
+    let all_levels = vec!["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+    assert_eq!(
+        levels_of(&models),
+        [("glm-5.3-flash", all_levels), ("mystery", Vec::new()),],
+        "missing levels fall back to known_reasoning_efforts"
+    );
 }

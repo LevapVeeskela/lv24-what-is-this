@@ -29,6 +29,17 @@ pub use sse::{SseDecoder, SseEvent};
 pub struct ModelInfo {
     /// Provider-reported model id.
     pub id: String,
+    /// Reasoning-effort levels this model accepts, in provider order.
+    ///
+    /// Values are canonical [`REASONING_EFFORTS`] spellings (lowercase), so
+    /// a consumer can map them straight onto a selector. The list comes from
+    /// the provider's model metadata when it reports any
+    /// (`capabilities.reasoning.effort`, or a `reasoning_efforts` array);
+    /// otherwise [`known_reasoning_efforts`] supplies a static fallback for
+    /// models known to support levels through a gateway that reports none.
+    /// Empty means "no dynamic levels reported": callers keep their own
+    /// default ladder and must not invent one.
+    pub reasoning_efforts: Vec<String>,
 }
 
 /// Role of a single chat message.
@@ -72,6 +83,70 @@ pub fn is_valid_reasoning_effort(value: &str) -> bool {
     REASONING_EFFORTS
         .iter()
         .any(|effort| value.eq_ignore_ascii_case(effort))
+}
+
+/// Static reasoning-effort ladder for models whose gateway reports no
+/// metadata in `/models`.
+///
+/// Some OpenAI-compatible gateways (Transitcard) return model ids only, so
+/// the levels the model actually accepts are not discoverable from the
+/// listing. For models we know, this returns the levels in
+/// [`REASONING_EFFORTS`] order; an unknown model yields an empty list, which
+/// means "unknown" — never a guess.
+///
+/// Matching is prefix-based on the model name after any `vendor/` segment,
+/// ignoring case and surrounding whitespace: `glm-5.3` covers
+/// `glm-5.3-flash`, `GLM-5.3`, `zai/glm-5.3-flash`.
+///
+/// | Model family     | Levels |
+/// |------------------|--------|
+/// | `glm-5.3*`       | all of [`REASONING_EFFORTS`] (`none` … `max`) |
+/// | `deepseek-v4.1*` | `low`, `high`, `max` |
+#[must_use]
+pub fn known_reasoning_efforts(model_id: &str) -> Vec<String> {
+    let model_id = model_id.trim().to_ascii_lowercase();
+    let name = model_id.rsplit('/').next().unwrap_or(&model_id);
+    if name.starts_with("glm-5.3") {
+        canonical_reasoning_efforts(REASONING_EFFORTS)
+    } else if name.starts_with("deepseek-v4.1") {
+        canonical_reasoning_efforts(["low", "high", "max"])
+    } else {
+        Vec::new()
+    }
+}
+
+/// Canonical, deduplicated effort list for provider-reported values.
+///
+/// Keeps only entries that name a [`REASONING_EFFORTS`] level (case and
+/// surrounding whitespace ignored), rewrites them to the canonical lowercase
+/// spelling and orders them as the ladder does (cheapest → most expensive),
+/// so a UI selector never renders a descending or provider-scrambled order.
+/// Invalid and duplicate entries are dropped rather than failing the
+/// listing: a model with a typo in one level still reports the others.
+pub(crate) fn canonical_reasoning_efforts<'a, I>(values: I) -> Vec<String>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut efforts: Vec<String> = Vec::new();
+    for value in values {
+        let value = value.trim();
+        let Some(canonical) = REASONING_EFFORTS
+            .iter()
+            .find(|effort| value.eq_ignore_ascii_case(effort))
+        else {
+            continue;
+        };
+        if !efforts.iter().any(|seen| seen == canonical) {
+            efforts.push((*canonical).to_string());
+        }
+    }
+    efforts.sort_by_key(|effort| {
+        REASONING_EFFORTS
+            .iter()
+            .position(|known| known == effort)
+            .unwrap_or(REASONING_EFFORTS.len())
+    });
+    efforts
 }
 
 /// Input to [`ProviderClient::stream_chat`].
@@ -220,6 +295,45 @@ mod tests {
         for effort in ["", "turbo", "highest", "xh"] {
             assert!(!is_valid_reasoning_effort(effort), "{effort}");
         }
+    }
+
+    #[test]
+    fn known_reasoning_efforts_follow_the_model_family() {
+        let all: Vec<String> = REASONING_EFFORTS
+            .iter()
+            .map(|effort| (*effort).to_string())
+            .collect();
+        for id in [
+            "glm-5.3-flash",
+            "GLM-5.3",
+            "zai/glm-5.3-flash",
+            "  glm-5.3-flash  ",
+        ] {
+            assert_eq!(known_reasoning_efforts(id), all, "{id}");
+        }
+        for id in ["deepseek-v4.1-flash", "opencode-go/deepseek-v4.1-flash"] {
+            assert_eq!(known_reasoning_efforts(id), ["low", "high", "max"], "{id}");
+        }
+        for id in ["gpt-5", "glm-4.6", "deepseek-v3", "", "  "] {
+            assert!(
+                known_reasoning_efforts(id).is_empty(),
+                "{id} must stay unknown"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_efforts_filter_dedupe_and_follow_the_ladder() {
+        assert_eq!(
+            canonical_reasoning_efforts(["High", "low", "high", "max", "turbo"]),
+            // Canonical casing, duplicates/unknowns dropped, ladder order.
+            ["low", "high", "max"]
+        );
+        assert_eq!(
+            canonical_reasoning_efforts(REASONING_EFFORTS),
+            REASONING_EFFORTS.map(str::to_string)
+        );
+        assert!(canonical_reasoning_efforts(["turbo"]).is_empty());
     }
 
     #[test]

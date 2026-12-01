@@ -23,6 +23,13 @@ export interface ContextSummaryDto {
   estimatedTokens: number;
 }
 
+/** A listed model and the reasoning-effort levels it accepts. Empty
+ * `reasoningEfforts` means the provider reported no levels for it. */
+export interface ModelInfoDto {
+  id: string;
+  reasoningEfforts: string[];
+}
+
 export interface MenuStatusDto {
   installed: boolean;
   topLevel: boolean;

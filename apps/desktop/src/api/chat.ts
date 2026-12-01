@@ -5,6 +5,8 @@
 
 import { invoke } from "@tauri-apps/api/core";
 
+import type { ModelInfoDto } from "./state";
+
 /** Prepared-session summary. File contents never leave the backend. */
 export interface SessionInfo {
   provider: string;
@@ -15,11 +17,50 @@ export interface SessionInfo {
   truncated: boolean;
 }
 
-/** Reasoning effort requested for a turn (`null` = provider default). */
-export type ReasoningEffort = "auto" | "none" | "low" | "high";
+/** Reasoning-effort levels the OpenAI-compatible provider scale defines
+ * (mirrors `wit_core::REASONING_EFFORTS`; `chat_start` rejects anything else). */
+export type ReasoningLevel = "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
-/** Effort choices exposed in the header; `auto` omits the hint (provider default). */
-export const REASONING_EFFORTS: readonly ReasoningEffort[] = ["auto", "none", "low", "high"];
+/** Reasoning effort requested for a turn (`null` = provider default). */
+export type ReasoningEffort = "auto" | ReasoningLevel;
+
+/** Canonical level spellings, cheapest to most expensive. Used to sanitize
+ * model-reported levels so the header select never offers a value
+ * `chat_start` would reject. */
+export const REASONING_LEVELS: readonly ReasoningLevel[] = [
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+];
+
+function isReasoningLevel(value: string): value is ReasoningLevel {
+  return (REASONING_LEVELS as readonly string[]).includes(value);
+}
+
+/** Effort options for the selected model: `auto` first, then exactly that
+ * model's reported levels in provider order (empty metadata → `auto` only).
+ * Unknown and duplicate levels are dropped. */
+export function effortOptionsFor(
+  model: string,
+  models: readonly ModelInfoDto[],
+): ReasoningEffort[] {
+  const levels =
+    models.find((m) => m.id === model)?.reasoningEfforts.filter(isReasoningLevel) ?? [];
+  return ["auto", ...new Set<ReasoningEffort>(levels)];
+}
+
+/** Keep a stored effort across a model/provider switch only when the new
+ * option list still offers it; anything else resets to `auto`. */
+export function keepEffort(
+  effort: ReasoningEffort,
+  options: readonly ReasoningEffort[],
+): ReasoningEffort {
+  return options.includes(effort) ? effort : "auto";
+}
 
 /** Clear the backend multi-turn history (new chat keeps the context). */
 export function newChat(): Promise<void> {
@@ -74,6 +115,7 @@ export function popTurn(includeReply: boolean): Promise<boolean> {
   return invoke<boolean>("chat_pop_turn", { includeReply });
 }
 
-export function listModels(id: string, refresh: boolean): Promise<string[]> {
-  return invoke<string[]>("list_models", { id, refresh });
+/** List models for a provider: ids with their reasoning-effort levels. */
+export function listModels(id: string, refresh: boolean): Promise<ModelInfoDto[]> {
+  return invoke<ModelInfoDto[]>("list_models", { id, refresh });
 }
