@@ -17,6 +17,13 @@ export interface SessionInfo {
   truncated: boolean;
 }
 
+/** `prepare_session` response: the summary plus the backend session epoch
+ * (decimal string, package 2A). The newest epoch wins; older responses are
+ * stale and must be discarded by the UI. */
+export interface PreparedSession extends SessionInfo {
+  requestId: string;
+}
+
 /** Reasoning-effort levels the OpenAI-compatible provider scale defines
  * (mirrors `wit_core::REASONING_EFFORTS`; `chat_start` rejects anything else). */
 export type ReasoningLevel = "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
@@ -71,19 +78,30 @@ export function prepareSession(
   paths: string[],
   provider?: string | null,
   model?: string | null,
-): Promise<SessionInfo> {
-  return invoke<SessionInfo>("prepare_session", {
+  requestId?: string | null,
+): Promise<PreparedSession> {
+  // `requestId` is the launch epoch the replacement arrived with (2A): the
+  // backend rejects a prepare that is already older than the newest launch.
+  return invoke<PreparedSession>("prepare_session", {
     paths,
     provider: provider ?? null,
     model: model ?? null,
+    requestId: requestId ?? null,
   });
+}
+
+/** Switch-session response: the summary plus an optional backend epoch (2A).
+ * Older builds return only the summary; the UI falls back to its token and
+ * launch-epoch guard. */
+export interface SessionSwitchInfo extends SessionInfo {
+  requestId?: string;
 }
 
 export function setSessionProvider(
   provider?: string | null,
   model?: string | null,
-): Promise<SessionInfo> {
-  return invoke<SessionInfo>("set_session_provider", {
+): Promise<SessionSwitchInfo> {
+  return invoke<SessionSwitchInfo>("set_session_provider", {
     provider: provider ?? null,
     model: model ?? null,
   });

@@ -150,9 +150,13 @@ export function Header(props: HeaderProps) {
         </div>
       </div>
       {modelsError !== null && (
-        <p className="inline-error" role="alert">
-          {modelsError}
-        </p>
+        <div className="inline-error" role="alert">
+          <span>{t("header.modelsFailed")}</span>
+          <details className="inline-details">
+            <summary>{t("common.details")}</summary>
+            <span>{modelsError}</span>
+          </details>
+        </div>
       )}
     </header>
   );

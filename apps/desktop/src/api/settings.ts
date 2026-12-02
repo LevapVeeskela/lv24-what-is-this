@@ -65,7 +65,9 @@ export interface SetupInput {
   locale: string;
   allowInsecureHttp: boolean;
   installMenu: boolean;
-  devMenu: boolean;
+  /** Explicit top-level sparse-MSIX install (Developer Mode). The backend
+   * still accepts the legacy `devMenu` wire name from old UIs. */
+  topLevelMenu: boolean;
 }
 
 export interface SetupResult {
@@ -118,24 +120,48 @@ export function previewModels(input: ProviderInput): Promise<ModelInfoDto[]> {
   return invoke<ModelInfoDto[]>("preview_models", { input });
 }
 
-/** Build a full `SettingsInput` from the current DTO with overrides. */
+/**
+ * Build a full `SettingsInput` from the current DTO with overrides.
+ *
+ * The draft starts from `userConfig` (the user file) whenever the backend
+ * sends it: the top-level fields are the merged/effective config and include
+ * the project overlay, so persisting those would promote overlay budgets,
+ * defaults and models into the user config (review M2). Backends without the
+ * field fall back to the merged values for compatibility.
+ */
 export function settingsFromDto(
   dto: AppStateDto,
   overrides: Partial<SettingsInput> = {},
 ): SettingsInput {
-  return {
-    defaultProvider: dto.defaultProvider,
-    locale: dto.localeSetting,
-    theme: dto.theme,
-    maxFiles: dto.maxFiles,
-    maxFileBytes: dto.maxFileBytes,
-    maxTotalBytes: dto.maxTotalBytes,
-    maxContextTokens: dto.maxContextTokens ?? null,
-    useGitignore: dto.useGitignore,
-    skipSecretFiles: dto.skipSecretFiles,
-    extraIgnore: dto.extraIgnore,
-    menuEnabled: dto.menuEnabled,
-    menuShowSettingsItem: dto.menuShowSettingsItem,
-    ...overrides,
-  };
+  const user = dto.userConfig;
+  const base: SettingsInput = user
+    ? {
+        defaultProvider: user.defaultProvider,
+        locale: user.locale,
+        theme: user.theme,
+        maxFiles: user.maxFiles,
+        maxFileBytes: user.maxFileBytes,
+        maxTotalBytes: user.maxTotalBytes,
+        maxContextTokens: user.maxContextTokens,
+        useGitignore: user.useGitignore,
+        skipSecretFiles: user.skipSecretFiles,
+        extraIgnore: user.extraIgnore,
+        menuEnabled: user.menuEnabled,
+        menuShowSettingsItem: user.menuShowSettingsItem,
+      }
+    : {
+        defaultProvider: dto.defaultProvider,
+        locale: dto.localeSetting,
+        theme: dto.theme,
+        maxFiles: dto.maxFiles,
+        maxFileBytes: dto.maxFileBytes,
+        maxTotalBytes: dto.maxTotalBytes,
+        maxContextTokens: dto.maxContextTokens ?? null,
+        useGitignore: dto.useGitignore,
+        skipSecretFiles: dto.skipSecretFiles,
+        extraIgnore: dto.extraIgnore,
+        menuEnabled: dto.menuEnabled,
+        menuShowSettingsItem: dto.menuShowSettingsItem,
+      };
+  return { ...base, ...overrides };
 }

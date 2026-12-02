@@ -145,7 +145,12 @@ export function MessageList({ t, messages, thinking, elapsed, reasoning }: Messa
       ? t("chat.thinkingElapsed", { seconds: elapsed })
       : t("chat.thinking");
   return (
-    <section className="messages" aria-label="messages" aria-live="polite">
+    <section className="messages" aria-label="messages">
+      {/* A single small live region: announce the turn state, not every
+          coalesced streaming delta (the transcript itself is not live). */}
+      <p className="visually-hidden" role="status" aria-live="polite">
+        {thinking ? t("chat.thinking") : ""}
+      </p>
       {messages.map((m) => {
         const reasoningForMessage =
           m.role === "assistant" &&

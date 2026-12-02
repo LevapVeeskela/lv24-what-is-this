@@ -17,11 +17,16 @@ use tauri::{AppHandle, Emitter, Manager};
 /// synchronously in the single-instance callback, so the window never
 /// stalls on a walk/assemble.
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct RequestPayload {
     paths: Vec<std::path::PathBuf>,
     provider: Option<String>,
     model: Option<String>,
     summary: Option<state::SessionInfo>,
+    /// Backend session-replacement epoch (decimal string). The frontend
+    /// echoes it to `prepare_session` so a stale prepare is rejected, and
+    /// compares it with the prepare response id to discard stale results.
+    request_id: Option<String>,
 }
 
 /// Payload for `app://second-instance`: raw args for diagnostics only.
@@ -62,12 +67,17 @@ fn apply_request(app: &AppHandle, req: wit_contract::request::LaunchRequest) {
             // requested provider is stored synchronously (no file IO) so a
             // cold start exposes it via `get_state`; the bundle itself is
             // prepared by the frontend via `prepare_session` so this
-            // callback stays fast and the window never stalls.
-            if let Err(err) =
-                state::apply_launch_selection(&app_state, paths.clone(), provider.clone())
-            {
-                eprintln!("launch selection failed for request: {err}");
-            }
+            // callback stays fast and the window never stalls. The returned
+            // epoch lets the frontend reject a prepare overtaken by this
+            // replacement.
+            let request_id =
+                match state::apply_launch_selection(&app_state, paths.clone(), provider.clone()) {
+                    Ok(epoch) => Some(epoch),
+                    Err(err) => {
+                        eprintln!("launch selection failed for request: {err}");
+                        None
+                    }
+                };
             let _ = app.emit(
                 "app://request",
                 RequestPayload {
@@ -75,6 +85,7 @@ fn apply_request(app: &AppHandle, req: wit_contract::request::LaunchRequest) {
                     provider,
                     model: None,
                     summary: None,
+                    request_id,
                 },
             );
         }

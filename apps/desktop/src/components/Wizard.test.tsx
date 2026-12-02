@@ -41,6 +41,10 @@ function mockBackend() {
       lastCall = { cmd, args };
       return [{ id: "llama3", reasoningEfforts: [] }];
     }
+    if (cmd === "setup_complete") {
+      lastCall = { cmd, args };
+      return { state: { locale: "en" }, menuWarning: null };
+    }
     throw new Error(`unexpected invoke: ${cmd}`);
   });
 }
@@ -81,5 +85,48 @@ describe("Wizard", () => {
     expect(args.input.id).toBe("ollama");
     expect(args.input.baseUrl).toBe("http://127.0.0.1:11434/v1");
     expect(args.input.apiKey).toBe("none");
+  });
+
+  async function completeWizard(user: ReturnType<typeof userEvent.setup>) {
+    await user.selectOptions(await screen.findByLabelText("wizard.preset"), "ollama");
+    await user.click(screen.getByRole("button", { name: "common.next" }));
+    await user.type(await screen.findByLabelText("wizard.model"), "llama3");
+    await user.click(screen.getByRole("button", { name: "common.next" }));
+    await screen.findByText("wizard.finishStep");
+  }
+
+  function setupInputFromLastCall(): { installMenu: boolean; topLevelMenu: boolean } {
+    const args = lastCall?.args as {
+      input: { installMenu: boolean; topLevelMenu: boolean };
+    };
+    return args.input;
+  }
+
+  it("installs the registry fallback menu by default (no Developer Mode)", async () => {
+    mockBackend();
+    const onDone = vi.fn();
+    const user = userEvent.setup();
+    render(<Wizard t={t} systemLocale="en" onDone={onDone} onClose={() => undefined} />);
+    await completeWizard(user);
+    // The top-level opt-in stays off: the fallback works everywhere.
+    await user.click(screen.getByRole("button", { name: "wizard.finish" }));
+    await vi.waitFor(() => expect(lastCall?.cmd).toBe("setup_complete"));
+    const input = setupInputFromLastCall();
+    expect(input.installMenu).toBe(true);
+    expect(input.topLevelMenu).toBe(false);
+    await vi.waitFor(() => expect(onDone).toHaveBeenCalled());
+  });
+
+  it("opts into the top-level menu only when the checkbox is set", async () => {
+    mockBackend();
+    const user = userEvent.setup();
+    render(
+      <Wizard t={t} systemLocale="en" onDone={() => undefined} onClose={() => undefined} />,
+    );
+    await completeWizard(user);
+    await user.click(screen.getByLabelText("wizard.topLevelMenu"));
+    await user.click(screen.getByRole("button", { name: "wizard.finish" }));
+    await vi.waitFor(() => expect(lastCall?.cmd).toBe("setup_complete"));
+    expect(setupInputFromLastCall().topLevelMenu).toBe(true);
   });
 });

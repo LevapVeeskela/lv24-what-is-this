@@ -8,7 +8,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tauri::State;
-use wit_core::SecretStore;
 
 use crate::commands::{require_key_for_network, resolve_key, with_timeout};
 use crate::state::{AppState, AppStateDto, mutate_user_config, sanitize_error, snapshot};
@@ -143,29 +142,41 @@ pub(crate) fn build_provider_config(
 
 /// Create or update a provider in the user layer, then return refreshed state.
 ///
-/// Ordering: the candidate config is validated (including a menu-cache size
-/// dry run inside [`persist_user_config`]) and persisted first; only then is
-/// the keychain touched, and the menu cache is refreshed best-effort
-/// afterwards so the new key presence is visible. Cache failures warn.
+/// Ordering: the candidate config is validated — including the pre-write
+/// merged (user + overlay) validation inside [`persist_user_config`] — and
+/// persisted first; only then is the keychain touched, and the menu cache is
+/// refreshed best-effort afterwards so the new key presence is visible.
+/// Cache failures warn. A refused save therefore never writes key material
+/// for a config that is not on disk (review F3).
 #[tauri::command(async)]
 pub async fn save_provider(
     state: State<'_, AppState>,
     input: ProviderInput,
 ) -> Result<AppStateDto, String> {
-    let cfg = build_provider_config(&input)?;
+    let store = wit_core::KeyringStore::new(wit_core::KEYRING_SERVICE);
+    save_provider_with_store(&state, &input, &store)
+}
+
+/// [`save_provider`] with an injectable secret store (tests use an in-memory
+/// store to prove a refused save never touches the keychain).
+fn save_provider_with_store(
+    state: &AppState,
+    input: &ProviderInput,
+    store: &dyn wit_core::SecretStore,
+) -> Result<AppStateDto, String> {
+    let cfg = build_provider_config(input)?;
     let id = input.id.clone();
     let set_default = input.set_as_default;
-    mutate_user_config(&state, |config| {
+    mutate_user_config(state, |config| {
         config.providers.insert(id.clone(), cfg.clone());
         if set_default {
             config.default_provider = Some(id.clone());
         }
         Ok(())
     })?;
-    // Keychain writes only on explicit secret input, after the config is
-    // safely on disk.
+    // Keychain writes only on explicit secret input, after the validated
+    // config is safely on disk.
     if let Some(secret) = &input.secret {
-        let store = wit_core::KeyringStore::new(wit_core::KEYRING_SERVICE);
         if secret.is_empty() {
             store.delete(&id).map_err(|e| sanitize_error(&e))?;
         } else {
@@ -177,9 +188,9 @@ pub async fn save_provider(
             })?;
         }
     }
-    crate::state::refresh_menu_cache(&state);
-    crate::state::invalidate_menu_status(&state);
-    snapshot(&state)
+    crate::state::refresh_menu_cache(state);
+    crate::state::invalidate_menu_status(state);
+    snapshot(state)
 }
 
 /// Remove a provider from the user layer. The keychain entry is left alone
@@ -327,6 +338,7 @@ pub async fn preview_models(input: ProviderInput) -> Result<Vec<ModelInfoDto>, S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wit_core::SecretStore;
 
     fn input(secret: Option<&str>) -> ProviderInput {
         ProviderInput {
@@ -343,6 +355,36 @@ mod tests {
             secret: secret.map(str::to_string),
             set_as_default: false,
         }
+    }
+
+    #[test]
+    fn refused_save_never_writes_the_keychain() {
+        use crate::state::{persist_user_config, test_state_with_layers};
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths =
+            wit_core::AppPaths::with_roots(dir.path().join("cfg"), dir.path().join("cache"));
+        std::fs::create_dir_all(paths.config_dir.clone()).unwrap();
+        let user = wit_core::Config::default();
+        persist_user_config(&paths, dir.path(), &user).unwrap();
+        let state = test_state_with_layers(paths.clone(), dir.path().to_path_buf(), user);
+        let store = wit_core::MemoryStore::default();
+        // A plain-HTTP non-loopback provider without the opt-in passes the
+        // form parsing but fails config validation: the save must be refused
+        // before the user file or the keychain is touched.
+        let mut invalid = input(Some("sk-live-secret"));
+        invalid.id = "corp".to_string();
+        invalid.base_url = "http://gateway.corp.example/v1".to_string();
+        invalid.allow_insecure_http = false;
+        let before = std::fs::read_to_string(paths.config_file()).unwrap();
+        let err = save_provider_with_store(&state, &invalid, &store).unwrap_err();
+        assert!(!err.is_empty(), "{err}");
+        // The refused save wrote neither the provider nor key material.
+        assert_eq!(
+            std::fs::read_to_string(paths.config_file()).unwrap(),
+            before
+        );
+        assert!(store.get("corp").unwrap().is_none());
     }
 
     #[test]

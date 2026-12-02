@@ -5,6 +5,10 @@
 //! keychain write, persisting config before the keychain/cache), sets it as
 //! default, stores the wizard locale choice and optionally installs the
 //! shell menu (best-effort: a menu failure warns instead of failing setup).
+//!
+//! Menu default: the registry fallback (`top_level = false`) works on every
+//! Windows build without Developer Mode. Only an explicit top-level opt-in
+//! uses the sparse MSIX path, which needs Developer Mode in this build.
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
@@ -29,6 +33,11 @@ pub struct PresetDto {
 /// Wizard completion input. `secret` is write-only (keychain); an empty key
 /// with `manual_model` lets keyless/local or later-key flows through.
 ///
+/// `top_level_menu` (wire name `topLevelMenu`, legacy alias `devMenu`) is the
+/// explicit opt-in for the sparse MSIX top-level menu; it requires Developer
+/// Mode. Left unset, setup installs only the registry fallback, which works
+/// everywhere.
+///
 /// `Debug` is hand-written: even a debug log must never carry key material.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -43,7 +52,8 @@ pub struct SetupInput {
     pub locale: String,
     pub allow_insecure_http: bool,
     pub install_menu: bool,
-    pub dev_menu: bool,
+    #[serde(rename = "topLevelMenu", alias = "devMenu", default)]
+    pub top_level_menu: bool,
 }
 
 impl std::fmt::Debug for SetupInput {
@@ -59,7 +69,7 @@ impl std::fmt::Debug for SetupInput {
             .field("locale", &self.locale)
             .field("allow_insecure_http", &self.allow_insecure_http)
             .field("install_menu", &self.install_menu)
-            .field("dev_menu", &self.dev_menu)
+            .field("top_level_menu", &self.top_level_menu)
             .finish()
     }
 }
@@ -131,13 +141,9 @@ pub async fn setup_complete(
         cfg.ui.locale.clone_from(&input.locale);
         Ok(())
     })?;
-    let mut menu_warning = None;
-    if input.install_menu
-        && let Err(e) =
-            wit_shell::install(input.dev_menu, None, None, true).map_err(|e| sanitize_error(&e))
-    {
-        menu_warning = Some(e);
-    }
+    let menu_warning = install_menu_selected(&input, |dev, top_level| {
+        wit_shell::install(dev, None, None, top_level)
+    });
     crate::state::refresh_menu_cache(&state);
     crate::state::invalidate_menu_status(&state);
     // The locale is already validated above: retitle from the input instead
@@ -148,6 +154,46 @@ pub async fn setup_complete(
         state: dto,
         menu_warning,
     })
+}
+
+/// What the wizard should install: `None` when the user unselected the menu.
+///
+/// The default is the registry fallback (`dev = false`, `top_level = false`),
+/// which needs neither Developer Mode nor a signed package. Only the explicit
+/// top-level opt-in asks `wit_shell` for the sparse MSIX dev path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MenuInstallPlan {
+    dev: bool,
+    top_level: bool,
+}
+
+fn menu_install_plan(input: &SetupInput) -> Option<MenuInstallPlan> {
+    if !input.install_menu {
+        return None;
+    }
+    if input.top_level_menu {
+        return Some(MenuInstallPlan {
+            dev: true,
+            top_level: true,
+        });
+    }
+    Some(MenuInstallPlan {
+        dev: false,
+        top_level: false,
+    })
+}
+
+/// Run the menu install selected by the wizard and reduce a failure to a
+/// non-fatal warning. Split from the command so the fallback default can be
+/// asserted without touching the registry.
+fn install_menu_selected(
+    input: &SetupInput,
+    install: impl FnOnce(bool, bool) -> wit_core::Result<wit_shell::MenuStatus>,
+) -> Option<String> {
+    let plan = menu_install_plan(input)?;
+    install(plan.dev, plan.top_level)
+        .err()
+        .map(|e| sanitize_error(&e))
 }
 
 fn preset_kind(preset_id: &str, base_url: &str) -> Result<String, String> {
@@ -213,10 +259,132 @@ mod tests {
             locale: "system".to_string(),
             allow_insecure_http: false,
             install_menu: false,
-            dev_menu: false,
+            top_level_menu: false,
         };
         let rendered = format!("{input:?}");
         assert!(!rendered.contains("sk-live-secret"));
         assert!(rendered.contains("[redacted]"));
+    }
+
+    fn setup_input(install_menu: bool, top_level_menu: bool) -> SetupInput {
+        SetupInput {
+            preset: "ollama".to_string(),
+            id: "ollama".to_string(),
+            label: "Ollama".to_string(),
+            base_url: "http://127.0.0.1:11434/v1".to_string(),
+            model: "llama3".to_string(),
+            api_key: "none".to_string(),
+            secret: None,
+            locale: "system".to_string(),
+            allow_insecure_http: false,
+            install_menu,
+            top_level_menu,
+        }
+    }
+
+    #[test]
+    fn wizard_menu_defaults_to_the_registry_fallback() {
+        // The universally working path: no Developer Mode, no sparse package.
+        let plan = menu_install_plan(&setup_input(true, false)).unwrap();
+        assert_eq!(
+            plan,
+            MenuInstallPlan {
+                dev: false,
+                top_level: false
+            }
+        );
+        // Unselecting the menu installs nothing.
+        assert_eq!(menu_install_plan(&setup_input(false, false)), None);
+        assert_eq!(menu_install_plan(&setup_input(false, true)), None);
+    }
+
+    #[test]
+    fn setup_installs_the_fallback_and_warns_on_failure() {
+        let mut called = None;
+        let warning = install_menu_selected(&setup_input(true, false), |dev, top_level| {
+            called = Some((dev, top_level));
+            Err(wit_core::WitError::Config(
+                "registry unavailable".to_string(),
+            ))
+        });
+        assert_eq!(called, Some((false, false)));
+        assert!(
+            warning
+                .as_deref()
+                .is_some_and(|message| message.contains("registry unavailable"))
+        );
+        // No menu install requested: the backend is never called.
+        let mut called = false;
+        let warning = install_menu_selected(&setup_input(false, false), |_, _| {
+            called = true;
+            Err(wit_core::WitError::Config("unexpected".to_string()))
+        });
+        assert!(!called);
+        assert!(warning.is_none());
+    }
+
+    #[test]
+    fn top_level_menu_is_an_explicit_developer_mode_opt_in() {
+        let plan = menu_install_plan(&setup_input(true, true)).unwrap();
+        assert!(plan.dev, "the sparse MSIX path needs the dev registration");
+        assert!(plan.top_level);
+        let mut called = None;
+        install_menu_selected(&setup_input(true, true), |dev, top_level| {
+            called = Some((dev, top_level));
+            Err(wit_core::WitError::Config(
+                "needs developer mode".to_string(),
+            ))
+        });
+        assert_eq!(called, Some((true, true)));
+    }
+
+    #[test]
+    fn setup_input_accepts_the_legacy_dev_menu_wire_name() {
+        // The UI sends `topLevelMenu` (2A); `devMenu` stays accepted for old
+        // frontends/bundles that still use the previous wire name.
+        let legacy = serde_json::json!({
+            "preset": "ollama",
+            "id": "ollama",
+            "label": "Ollama",
+            "baseUrl": "http://127.0.0.1:11434/v1",
+            "model": "llama3",
+            "apiKey": "none",
+            "secret": null,
+            "locale": "system",
+            "allowInsecureHttp": false,
+            "installMenu": true,
+            "devMenu": true
+        });
+        let input: SetupInput = serde_json::from_value(legacy).unwrap();
+        assert!(input.top_level_menu);
+        let current = serde_json::json!({
+            "preset": "ollama",
+            "id": "ollama",
+            "label": "Ollama",
+            "baseUrl": "http://127.0.0.1:11434/v1",
+            "model": "llama3",
+            "apiKey": "none",
+            "secret": null,
+            "locale": "system",
+            "allowInsecureHttp": false,
+            "installMenu": true,
+            "topLevelMenu": true
+        });
+        let input: SetupInput = serde_json::from_value(current).unwrap();
+        assert!(input.top_level_menu);
+        // Omitted means the fallback (field default, older callers).
+        let minimal = serde_json::json!({
+            "preset": "ollama",
+            "id": "ollama",
+            "label": "Ollama",
+            "baseUrl": "http://127.0.0.1:11434/v1",
+            "model": "llama3",
+            "apiKey": "none",
+            "locale": "system",
+            "allowInsecureHttp": false,
+            "installMenu": true
+        });
+        let input: SetupInput = serde_json::from_value(minimal).unwrap();
+        assert!(!input.top_level_menu);
     }
 }

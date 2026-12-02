@@ -41,7 +41,9 @@ export function Wizard({ t, systemLocale, onDone, onClose }: WizardProps) {
   const [allowInsecureHttp, setAllowInsecureHttp] = useState(false);
   const [locale, setLocale] = useState("system");
   const [installMenu, setInstallMenu] = useState(true);
-  const [devMenu, setDevMenu] = useState(false);
+  // Explicit top-level opt-in (sparse MSIX, Developer Mode). The default is
+  // the registry fallback, which works on every Windows build.
+  const [topLevelMenu, setTopLevelMenu] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -158,7 +160,7 @@ export function Wizard({ t, systemLocale, onDone, onClose }: WizardProps) {
         locale,
         allowInsecureHttp,
         installMenu,
-        devMenu,
+        topLevelMenu,
       });
       onDone(result.state.locale, result.menuWarning);
     } catch (err) {
@@ -327,15 +329,18 @@ export function Wizard({ t, systemLocale, onDone, onClose }: WizardProps) {
           </label>
           {installMenu && (
             <>
+              <p className="menu-explainer">{t("wizard.menuFallbackHint")}</p>
               <label>
                 <input
                   type="checkbox"
-                  checked={devMenu}
-                  onChange={(e) => setDevMenu(e.target.checked)}
+                  checked={topLevelMenu}
+                  onChange={(e) => setTopLevelMenu(e.target.checked)}
                 />{" "}
-                {t("wizard.devMode")}
+                {t("wizard.topLevelMenu")}
               </label>
-              <p className="menu-explainer">{t("wizard.menuExplanation")}</p>
+              {topLevelMenu && (
+                <p className="menu-explainer">{t("wizard.topLevelExplanation")}</p>
+              )}
             </>
           )}
           <div className="form-row">

@@ -19,6 +19,47 @@ describe("i18n catalogs", () => {
     expect(translate("en", "app.title", { extra: 1 })).toBe("What is this?");
   });
 
+  it("carries the first-run menu, stale-result and keychain keys in every locale", () => {
+    const required = [
+      "wizard.installMenu",
+      "wizard.menuFallbackHint",
+      "wizard.topLevelMenu",
+      "wizard.topLevelExplanation",
+      "settings.installMenu",
+      "settings.installTopLevelMenu",
+      "settings.menuFallbackHint",
+      "settings.menuTopLevelOptIn",
+      "settings.menuHealthTopLevel",
+      "settings.menuHealthFallback",
+      "settings.menuHealthCache",
+      "settings.menuStateHealthy",
+      "settings.menuStateBroken",
+      "settings.menuStateBrokenDetail",
+      "settings.menuStateUnknown",
+      "settings.menuStateOff",
+      "settings.menuStatePresent",
+      "settings.menuStateMissing",
+      "settings.menuStateReady",
+      "settings.keychainRecovery",
+      "settings.keychainClearFailed",
+      "settings.removeKeyWarning",
+      "settings.removeKeyNotice",
+      "wizard.menuInstallFailed",
+      "chat.staleResult",
+      "header.modelsFailed",
+      "common.details",
+      "overlay.error",
+      "errors.localeSaveFailed",
+      "errors.newChatFailed",
+    ] as const;
+    for (const locale of ["en", "ru", "zh-CN"] as const satisfies Locale[]) {
+      for (const key of required) {
+        expect(catalogKeys(locale), `${locale}:${key}`).toContain(key);
+        expect(translate(locale, key).trim(), `${locale}:${key}`).not.toBe("");
+      }
+    }
+  });
+
   it("resolves the system locale with fallback to en", () => {
     expect(resolveLocale("system", "ru-RU")).toBe("ru");
     expect(resolveLocale("system", "zh-Hans-CN")).toBe("zh-CN");

@@ -94,6 +94,27 @@ function blankEditor(): EditorState {
   };
 }
 
+/** True when the draft targets the same endpoint, headers and key source as
+ * the saved provider. An unchanged draft may refresh through the saved config
+ * (which also writes the model cache); anything else must preview the draft. */
+function sameModelTarget(input: ProviderInput, saved: ProviderDto): boolean {
+  if (
+    input.kind !== saved.kind ||
+    input.baseUrl !== saved.baseUrl ||
+    input.allowInsecureHttp !== saved.allowInsecureHttp ||
+    input.apiKey !== saved.apiKeySource ||
+    input.secret !== undefined
+  ) {
+    return false;
+  }
+  const draftKeys = Object.keys(input.headers).sort();
+  const savedKeys = Object.keys(saved.headers).sort();
+  return (
+    draftKeys.length === savedKeys.length &&
+    draftKeys.every((key, index) => key === savedKeys[index] && input.headers[key] === saved.headers[key])
+  );
+}
+
 export function Settings({ t, dto, onState, onClose }: SettingsProps) {
   const [editing, setEditing] = useState<EditorState | null>(null);
   const [isNew, setIsNew] = useState(false);
@@ -103,28 +124,78 @@ export function Settings({ t, dto, onState, onClose }: SettingsProps) {
   const [models, setModels] = useState<ModelInfoDto[]>([]);
   const [form, setForm] = useState(() => settingsForm(dto));
   const [savedNote, setSavedNote] = useState<string | null>(null);
+  // Explicit top-level menu opt-in: unchecked installs the registry fallback.
+  const [topLevelMenu, setTopLevelMenu] = useState(false);
+  // Recovery guidance when the provider saved but its key did not, or its
+  // stored key could not be removed (distinct wording per operation).
+  const [keychainIssue, setKeychainIssue] = useState<"write" | "clear" | null>(null);
+  // Post-delete note about the keychain entry that is not removed.
+  const [providerNote, setProviderNote] = useState<string | null>(null);
 
   useEffect(() => {
     setForm(settingsForm(dto));
   }, [dto]);
 
   const writable = dto.configWritable;
+  // Provider editing starts from the user layer: an overlay-provided or
+  // overlay-overridden provider must not be promoted into the user file by a
+  // plain save (package 2A contract).
+  const userConfig = dto.userConfig ?? null;
+  // Strict user-layer view: when the backend sends `userConfig`, an empty
+  // user layer means "none". Never fall back to the merged/overlay values —
+  // that would show (and later persist) the overlay's providers or default.
+  // A null `userConfig` is the legacy backend case with only merged fields.
+  const providers = userConfig !== null ? (userConfig.providers ?? []) : dto.providers;
+  const defaultProvider =
+    userConfig !== null ? userConfig.defaultProvider : dto.defaultProvider;
 
-  function fail(err: unknown, fallback: string): void {
-    setFormError(err instanceof Error ? err.message : typeof err === "string" ? err : fallback);
+  /** Classify a save failure as a keychain write/clear problem. The backend
+   * has no error code: the write path uses the stable
+   * "keychain write failed" phrase, while a clear failure is only known from
+   * the intent we sent (`secret: ""`), so a broad "keychain" match is used
+   * only there. */
+  function keychainIssueFor(
+    message: string,
+    intent: "write" | "clear" | null,
+  ): "write" | "clear" | null {
+    if (/keychain write failed/i.test(message)) {
+      return "write";
+    }
+    if (
+      intent === "clear" &&
+      /keychain|keyring|credential|secret service|delete.*entry|entry.*delete/i.test(message)
+    ) {
+      return "clear";
+    }
+    return null;
+  }
+
+  function fail(
+    err: unknown,
+    fallback: string,
+    intent: "write" | "clear" | null = null,
+  ): void {
+    const message =
+      err instanceof Error ? err.message : typeof err === "string" ? err : fallback;
+    setFormError(message);
+    setKeychainIssue(keychainIssueFor(message, intent));
   }
 
   /** Runs `fn`, applying the returned state. Resolves `true` on success,
    *  `false` on failure — callers gate follow-ups (close editor, show the
    *  saved note) on success so failures never look like saves. */
-  async function run(fn: () => Promise<AppStateDto>): Promise<boolean> {
+  async function run(
+    fn: () => Promise<AppStateDto>,
+    keychainIntent: "write" | "clear" | null = null,
+  ): Promise<boolean> {
     setBusy(true);
     setFormError(null);
+    setKeychainIssue(null);
     try {
       onState(await fn());
       return true;
     } catch (err) {
-      fail(err, "save failed");
+      fail(err, "save failed", keychainIntent);
       return false;
     } finally {
       setBusy(false);
@@ -136,6 +207,8 @@ export function Settings({ t, dto, onState, onClose }: SettingsProps) {
     setIsNew(true);
     setModels([]);
     setFormError(null);
+    setKeychainIssue(null);
+    setProviderNote(null);
   }
 
   function startEdit(p: ProviderDto): void {
@@ -143,16 +216,16 @@ export function Settings({ t, dto, onState, onClose }: SettingsProps) {
     setIsNew(false);
     setModels([]);
     setFormError(null);
+    setKeychainIssue(null);
+    setProviderNote(null);
   }
 
-  function editorInput(reportErrors = true): ProviderInput | null {
+  function editorInput(): ProviderInput | null {
     if (editing === null) {
       return null;
     }
     const failInput = (message: string): null => {
-      if (reportErrors) {
-        setFormError(message);
-      }
+      setFormError(message);
       return null;
     };
     if (editing.id.trim() === "" || editing.model.trim() === "" || editing.baseUrl.trim() === "") {
@@ -195,65 +268,24 @@ export function Settings({ t, dto, onState, onClose }: SettingsProps) {
     };
   }
 
-  /** Build the candidate input for a model refresh (saved or not). */
-  function refreshCandidate(): ProviderInput | null {
-    if (editing === null) {
-      return null;
-    }
-    const saved = dto.providers.find((p) => p.id === editing.id);
-    const input = editorInput(false);
-    if (input !== null) {
-      return input;
-    }
-    // Fall back to the stored provider so a refresh never needs a valid
-    // half-typed form: only reachable when the editor has errors.
-    if (saved === undefined) {
-      return null;
-    }
-    return {
-      id: saved.id,
-      kind: saved.kind,
-      label: saved.label,
-      baseUrl: saved.baseUrl,
-      model: saved.model,
-      apiKey: saved.apiKeySource,
-      contextWindow: saved.contextWindow,
-      maxOutputTokens: saved.maxOutputTokens,
-      allowInsecureHttp: saved.allowInsecureHttp,
-      headers: saved.headers,
-      secret: undefined,
-      setAsDefault: false,
-    };
-  }
-
   async function refreshEditorModels(): Promise<void> {
     if (editing === null) {
       return;
     }
-    if (isNew) {
-      // New providers have nothing saved: preview against the typed form
-      // (validation errors are reported) so refresh works on first run.
-      const input = editorInput();
-      if (input === null) {
-        return;
-      }
-      setBusy(true);
-      try {
-        setModels(await previewModels(input));
-      } catch (err) {
-        fail(err, "model list failed");
-      } finally {
-        setBusy(false);
-      }
+    // Always validate and use the typed draft: a saved provider with an
+    // edited base URL / kind / key source must query the draft, never the
+    // stale saved endpoint (and must not report success for it).
+    const input = editorInput();
+    if (input === null) {
       return;
     }
-    const candidate = refreshCandidate();
-    if (candidate === null) {
-      return;
-    }
+    const saved = providers.find((p) => p.id === input.id);
+    const unchanged = !isNew && saved !== undefined && sameModelTarget(input, saved);
     setBusy(true);
     try {
-      setModels(await listModels(candidate.id, true));
+      // Unchanged providers keep the cached-refresh path (cache write);
+      // edited or new ones preview the typed form, including its secret.
+      setModels(unchanged ? await listModels(input.id, true) : await previewModels(input));
     } catch (err) {
       fail(err, "model list failed");
     } finally {
@@ -261,21 +293,46 @@ export function Settings({ t, dto, onState, onClose }: SettingsProps) {
     }
   }
 
-  const menuBits: string[] = [];
-  if (dto.menuStatus.installed) {
-    menuBits.push(t("settings.menuInstalled"));
-    if (dto.menuStatus.topLevel) {
-      menuBits.push(t("settings.menuTopLevel"));
-    }
-    if (dto.menuStatus.fallback) {
-      menuBits.push(t("settings.menuFallback"));
-    }
-  } else {
-    menuBits.push(t("settings.menuAbsent"));
-  }
-  menuBits.push(
-    dto.menuStatus.cachePresent ? t("settings.menuCache") : t("settings.menuNoCache"),
-  );
+  // Menu health from 2A's probe fields: `topLevel` alone cannot distinguish
+  // "not installed" from "registered but broken" or "probe failed".
+  const menu = dto.menuStatus;
+  const topLevelKnown = menu.topLevelKnown ?? true;
+  const topLevelState: "healthy" | "broken" | "unknown" | "off" = !topLevelKnown
+    ? "unknown"
+    : !menu.topLevel
+      ? "off"
+      : menu.externalLocationValid === false
+        ? "broken"
+        : menu.externalLocationValid === true
+          ? "healthy"
+          : "unknown";
+  const topLevelStateLabel =
+    topLevelState === "healthy"
+      ? t("settings.menuStateHealthy")
+      : topLevelState === "broken"
+        ? t("settings.menuStateBroken")
+        : topLevelState === "unknown"
+          ? t("settings.menuStateUnknown")
+          : t("settings.menuStateOff");
+  const background = menu.background ?? menu.fallbackBackground;
+  const menuDetail = menu.externalLocationDetail ?? menu.probeError ?? null;
+  const presentOrMissing = (present: boolean): string =>
+    present ? t("settings.menuStatePresent") : t("settings.menuStateMissing");
+  // A fallback verb whose command target disappeared is "registered but
+  // broken" with the target detail, not merely installed.
+  const fallbackStateLabel =
+    menu.fallbackBroken !== null && menu.fallbackBroken !== undefined
+      ? t("settings.menuStateBrokenDetail", { detail: menu.fallbackBroken })
+      : presentOrMissing(menu.fallback);
+  const backgroundStateLabel =
+    background === undefined
+      ? null
+      : menu.fallbackBackgroundBroken !== null &&
+          menu.fallbackBackgroundBroken !== undefined
+        ? t("settings.menuStateBrokenDetail", {
+            detail: menu.fallbackBackgroundBroken,
+          })
+        : presentOrMissing(background);
 
   return (
     <section className="settings" aria-label={t("settings.title")}>
@@ -293,7 +350,7 @@ export function Settings({ t, dto, onState, onClose }: SettingsProps) {
 
       <h3>{t("settings.providers")}</h3>
       <ul className="provider-list">
-        {dto.providers.map((p) => (
+        {providers.map((p) => (
           <li key={p.id} className="provider-row">
             <span className="provider-name">
               {p.label} ({p.id})
@@ -305,7 +362,7 @@ export function Settings({ t, dto, onState, onClose }: SettingsProps) {
             <span className={`key-badge ${p.hasKey ? "key-ok" : "key-missing"}`}>
               {p.hasKey ? t("settings.keyPresent") : t("settings.keyMissing")}
             </span>
-            {dto.defaultProvider === p.id && (
+            {defaultProvider === p.id && (
               <span className="default-badge">{t("settings.isDefault")}</span>
             )}
             <span className="provider-actions">
@@ -329,7 +386,7 @@ export function Settings({ t, dto, onState, onClose }: SettingsProps) {
               >
                 {t("settings.test")}
               </button>
-              {dto.defaultProvider !== p.id && (
+              {defaultProvider !== p.id && (
                 <button
                   type="button"
                   disabled={busy || !writable}
@@ -345,8 +402,16 @@ export function Settings({ t, dto, onState, onClose }: SettingsProps) {
                 type="button"
                 disabled={busy || !writable}
                 onClick={() => {
-                  if (window.confirm(t("settings.removeConfirm", { id: p.id }))) {
-                    void run(() => removeProvider(p.id));
+                  // Only a keyring-backed source can orphan an OS credential;
+                  // env:/none providers must not show the keychain warning.
+                  const hasKeyringEntry = p.apiKeySource === "keyring";
+                  const warning = hasKeyringEntry ? ` ${t("settings.removeKeyWarning")}` : "";
+                  if (window.confirm(`${t("settings.removeConfirm", { id: p.id })}${warning}`)) {
+                    void run(() => removeProvider(p.id)).then((ok) => {
+                      if (ok && hasKeyringEntry) {
+                        setProviderNote(t("settings.removeKeyNotice", { id: p.id }));
+                      }
+                    });
                   }
                 }}
               >
@@ -359,6 +424,11 @@ export function Settings({ t, dto, onState, onClose }: SettingsProps) {
           </li>
         ))}
       </ul>
+      {providerNote !== null && (
+        <p className="inline-warning" role="status">
+          {providerNote}
+        </p>
+      )}
       <button type="button" disabled={busy || !writable} onClick={startAdd}>
         {t("common.add")}
       </button>
@@ -370,7 +440,9 @@ export function Settings({ t, dto, onState, onClose }: SettingsProps) {
             e.preventDefault();
             const input = editorInput();
             if (input !== null) {
-              void run(() => saveProvider(input)).then((ok) => {
+              const intent =
+                input.secret === "" ? "clear" : input.secret !== undefined ? "write" : null;
+              void run(() => saveProvider(input), intent).then((ok) => {
                 if (ok) {
                   setEditing(null);
                 }
@@ -518,6 +590,16 @@ export function Settings({ t, dto, onState, onClose }: SettingsProps) {
               {formError}
             </p>
           )}
+          {keychainIssue === "write" && (
+            <p className="inline-warning" role="alert">
+              {t("settings.keychainRecovery")}
+            </p>
+          )}
+          {keychainIssue === "clear" && (
+            <p className="inline-warning" role="alert">
+              {t("settings.keychainClearFailed")}
+            </p>
+          )}
           <div className="form-row">
             <button type="submit" disabled={busy || !writable}>
               {t("common.save")}
@@ -657,9 +739,36 @@ export function Settings({ t, dto, onState, onClose }: SettingsProps) {
           />{" "}
           {t("settings.menuShowSettings")}
         </label>
-        <p className="menu-status">
-          {t("settings.menuStatus", { status: menuBits.join(" · ") })}
-        </p>
+        <ul className="menu-status">
+          <li>{t("settings.menuHealthTopLevel", { state: topLevelStateLabel })}</li>
+          <li>{t("settings.menuHealthFallback", { state: fallbackStateLabel })}</li>
+          {backgroundStateLabel !== null && (
+            <li>{t("settings.menuHealthBackground", { state: backgroundStateLabel })}</li>
+          )}
+          <li>
+            {t("settings.menuHealthCache", {
+              state: menu.cachePresent
+                ? t("settings.menuStateReady")
+                : t("settings.menuStateMissing"),
+            })}
+          </li>
+        </ul>
+        {menuDetail !== null && (
+          <details className="inline-details menu-detail">
+            <summary>{t("common.details")}</summary>
+            <span>{menuDetail}</span>
+          </details>
+        )}
+        <p className="menu-explainer">{t("settings.menuFallbackHint")}</p>
+        <label>
+          <input
+            type="checkbox"
+            checked={topLevelMenu}
+            onChange={(e) => setTopLevelMenu(e.target.checked)}
+          />{" "}
+          {t("settings.menuTopLevelOptIn")}
+        </label>
+        {topLevelMenu && <p className="menu-explainer">{t("settings.menuTopLevelHint")}</p>}
         <div className="form-row">
           <button type="submit" disabled={busy || !writable}>
             {busy ? t("settings.saving") : t("settings.save")}
@@ -672,9 +781,11 @@ export function Settings({ t, dto, onState, onClose }: SettingsProps) {
         <button
           type="button"
           disabled={busy || !writable}
-          onClick={() => void run(() => installMenu(true, true))}
+          onClick={() =>
+            void run(() => installMenu(topLevelMenu, topLevelMenu))
+          }
         >
-          {t("settings.installMenu")}
+          {topLevelMenu ? t("settings.installTopLevelMenu") : t("settings.installMenu")}
         </button>
         <button
           type="button"
@@ -706,17 +817,21 @@ function settingsForm(dto: AppStateDto): {
   menuEnabled: boolean;
   menuShowSettingsItem: boolean;
 } {
+  // Single source of the draft values: `settingsFromDto` starts from the
+  // user layer (`userConfig`), never from overlay-merged fields, so saving an
+  // untouched overlay override cannot promote it into the user config file.
+  const draft = settingsFromDto(dto);
   return {
-    maxFiles: String(dto.maxFiles),
-    maxFileBytes: String(dto.maxFileBytes),
-    maxTotalBytes: String(dto.maxTotalBytes),
-    maxContextTokens: dto.maxContextTokens !== null ? String(dto.maxContextTokens) : "",
-    useGitignore: dto.useGitignore,
-    skipSecretFiles: dto.skipSecretFiles,
-    extraIgnore: dto.extraIgnore.join("\n"),
-    locale: dto.localeSetting,
-    theme: dto.theme,
-    menuEnabled: dto.menuEnabled,
-    menuShowSettingsItem: dto.menuShowSettingsItem,
+    maxFiles: String(draft.maxFiles),
+    maxFileBytes: String(draft.maxFileBytes),
+    maxTotalBytes: String(draft.maxTotalBytes),
+    maxContextTokens: draft.maxContextTokens !== null ? String(draft.maxContextTokens) : "",
+    useGitignore: draft.useGitignore,
+    skipSecretFiles: draft.skipSecretFiles,
+    extraIgnore: draft.extraIgnore.join("\n"),
+    locale: draft.locale,
+    theme: draft.theme,
+    menuEnabled: draft.menuEnabled,
+    menuShowSettingsItem: draft.menuShowSettingsItem,
   };
 }

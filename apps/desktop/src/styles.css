@@ -902,6 +902,24 @@ select {
   color: var(--text-secondary);
 }
 
+.menu-status {
+  list-style: none;
+  padding: 0;
+}
+
+.menu-status li {
+  margin: 2px 0;
+}
+
+.inline-details {
+  font-size: 0.85rem;
+  color: var(--text-secondary);
+}
+
+.inline-details summary {
+  cursor: pointer;
+}
+
 .inline-warning {
   margin: 0;
   font-size: 0.85rem;

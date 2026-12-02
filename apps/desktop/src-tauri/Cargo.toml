@@ -24,6 +24,8 @@ toml.workspace = true
 wit-contract.workspace = true
 wit-core.workspace = true
 wit-shell.workspace = true
+# Pre-write merged-config validation uses a scratch config home.
+tempfile.workspace = true
 
 # desktop-only: the crate is `#![cfg(not(android/ios))]`, so gate it by target too
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]

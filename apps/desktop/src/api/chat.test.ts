@@ -78,7 +78,16 @@ describe("chat invoke keys", () => {
       paths: ["C:\\a.txt"],
       provider: null,
       model: null,
+      requestId: null,
     });
+    await prepareSession(["C:\\b.txt"], "openai", null, "rq-9");
+    expect(lastCall?.args).toEqual({
+      paths: ["C:\\b.txt"],
+      provider: "openai",
+      model: null,
+      requestId: "rq-9",
+    });
+    expect(lastCall?.args).not.toHaveProperty("request_id");
     await setSessionProvider("openai", null);
     expect(lastCall?.args).toEqual({ provider: "openai", model: null });
   });

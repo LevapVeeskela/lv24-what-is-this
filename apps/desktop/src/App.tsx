@@ -70,6 +70,30 @@ function makeRequestId(): string {
   return `${Date.now().toString(36)}-${Math.floor(Math.random() * 1e9)}`;
 }
 
+/** Parse a backend session epoch (decimal string). Non-numeric ids are local
+ * placeholders and carry no ordering. */
+function parsePrepareEpoch(raw: string | null | undefined): number | null {
+  if (raw === null || raw === undefined || raw.trim() === "") {
+    return null;
+  }
+  const value = Number(raw);
+  return Number.isInteger(value) && value > 0 ? value : null;
+}
+
+/** Backend 2A's stale-prepare failure (no error code on the wire): a newer
+ * replacement owns the session, so the older result is dropped quietly with
+ * the localized stale notice instead of a raw English error. */
+function isStalePrepareError(message: string): boolean {
+  const lower = message.toLowerCase();
+  return lower.includes("stale prepare") || lower.includes("selection was replaced");
+}
+
+/** Strip the backend's own "project overlay ignored:" prefix from the raw,
+ * secret-free overlay detail so the localized banner adds it exactly once. */
+function overlayDetail(raw: string): string {
+  return raw.replace(/^\s*project overlay ignored:\s*/i, "");
+}
+
 /** Accumulated reasoning text for one request (`chat://reasoning` events). */
 interface ReasoningTurn {
   requestId: string;
@@ -101,6 +125,11 @@ export function App() {
   const [modelsLoading, setModelsLoading] = useState(false);
   const [modelsError, setModelsError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  /** Localized status/announcement line (stale result, failed locale/new chat). */
+  const [statusNote, setStatusNote] = useState<string | null>(null);
+  /** First-run menu install failed but setup succeeded: show the localized
+   * recovery banner with a Settings shortcut. */
+  const [menuWarningVisible, setMenuWarningVisible] = useState(false);
   const [reasoning, setReasoning] = useState<ReasoningTurn | null>(null);
   /** Reasoning effort for the session's turns (UI state, never the config). */
   const [effort, setEffort] = useState<ReasoningEffort>(DEFAULT_EFFORT);
@@ -110,6 +139,14 @@ export function App() {
   const [atBottom, setAtBottom] = useState(true);
 
   const activeRequestId = useRef<string | null>(null);
+  /** Session epoch of the newest prepare/replacement applied or observed.
+   * `prepare_session` responses carry the epoch they were built for; a lower
+   * one belongs to a superseded selection and must never overwrite the
+   * summary, provider or model (review MF-2). */
+  const latestPrepareEpoch = useRef<number | null>(null);
+  /** Token of the newest prepare call (ordered fallback when a response
+   * carries no epoch). */
+  const latestPrepareToken = useRef<string | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
   /** Start time of the in-flight turn; also read from the done listener. */
@@ -124,6 +161,110 @@ export function App() {
     (key: MessageKey, vars?: Record<string, string | number>) =>
       translate(effectiveLocale, key, vars),
     [effectiveLocale],
+  );
+  // Event/async callbacks stay stable across locale switches but must render
+  // notices in the current language.
+  const translateRef = useRef(t);
+  useEffect(() => {
+    translateRef.current = t;
+  }, [t]);
+
+  /** Apply a prepare/switch response only when it owns the newest session
+   * token and a launch replacement has not advanced the epoch since. The
+   * token orders local operations (prepare, provider/model switch); the
+   * backend epoch orders launch replacements. */
+  const acceptPrepare = useCallback(
+    (token: string, responseRequestId: string | null | undefined): boolean => {
+      if (latestPrepareToken.current !== token) {
+        return false;
+      }
+      const epoch = parsePrepareEpoch(responseRequestId);
+      if (epoch === null) {
+        return true;
+      }
+      const latestEpoch = latestPrepareEpoch.current;
+      if (latestEpoch !== null && epoch < latestEpoch) {
+        return false;
+      }
+      latestPrepareEpoch.current = latestEpoch === null ? epoch : Math.max(latestEpoch, epoch);
+      return true;
+    },
+    [],
+  );
+
+  /** Prepare the bundle for `token` (the launch epoch when known): a
+   * superseded prepare is discarded instead of clobbering the current
+   * selection. */
+  const prepare = useCallback(
+    (token: string, paths: string[], provider: string | null, model: string | null) => {
+      latestPrepareToken.current = token;
+      void prepareSession(paths, provider, model, token)
+        .then((prepared) => {
+          if (!acceptPrepare(token, prepared.requestId)) {
+            setStatusNote(translateRef.current("chat.staleResult"));
+            return;
+          }
+          setSummary(summaryFromSession(prepared));
+          setSessionProviderId(prepared.provider);
+          setSessionModel(prepared.model);
+        })
+        .catch((err: unknown) => {
+          if (latestPrepareToken.current !== token) {
+            return;
+          }
+          const message = err instanceof Error ? err.message : String(err);
+          if (isStalePrepareError(message)) {
+            setStatusNote(translateRef.current("chat.staleResult"));
+          } else {
+            setNotice(message);
+          }
+        });
+    },
+    [acceptPrepare],
+  );
+
+  /** Switch the session provider/model and apply the rebuilt summary only
+   * while this switch still owns the newest token and no launch replacement
+   * advanced the epoch meanwhile. Backend 2A may echo `requestId` (or fail
+   * with the stale error); both are consumed. */
+  const applySessionSelection = useCallback(
+    (provider: string | null, nextModel: string | null) => {
+      const token = makeRequestId();
+      latestPrepareToken.current = token;
+      const epochAtStart = latestPrepareEpoch.current;
+      void setSessionProvider(provider, nextModel)
+        .then((info) => {
+          if (latestPrepareToken.current !== token) {
+            setStatusNote(translateRef.current("chat.staleResult"));
+            return;
+          }
+          const responseEpoch = parsePrepareEpoch(info.requestId);
+          const accepted =
+            responseEpoch === null
+              ? latestPrepareEpoch.current === epochAtStart
+              : acceptPrepare(token, info.requestId);
+          if (!accepted) {
+            setStatusNote(translateRef.current("chat.staleResult"));
+            return;
+          }
+          setSummary(summaryFromSession(info));
+          setSessionProviderId(info.provider);
+          setSessionModel(info.model);
+          setNotice(null);
+        })
+        .catch((err: unknown) => {
+          if (latestPrepareToken.current !== token) {
+            return;
+          }
+          const message = err instanceof Error ? err.message : String(err);
+          if (isStalePrepareError(message)) {
+            setStatusNote(translateRef.current("chat.staleResult"));
+          } else {
+            setNotice(message);
+          }
+        });
+    },
+    [acceptPrepare],
   );
 
   const providers = useMemo(() => state?.providers ?? [], [state]);
@@ -176,6 +317,8 @@ export function App() {
   // bundle is prepared here (the launch event predates the listeners).
   useEffect(() => {
     let cancelled = false;
+    const startupPrepareId = makeRequestId();
+    latestPrepareToken.current = startupPrepareId;
     invoke<AppStateDto>("get_state")
       .then((dto) => {
         if (cancelled) {
@@ -187,6 +330,12 @@ export function App() {
             ? dto.localeSetting
             : "system",
         );
+        // A launch replacement can land while `get_state` is in flight; it
+        // owns the session then, so the cold-start snapshot must not apply
+        // its paths/summary over the newer selection.
+        if (latestPrepareToken.current !== startupPrepareId) {
+          return;
+        }
         setSessionPaths(dto.sessionPaths);
         const storedProvider = dto.sessionProvider ?? dto.defaultProvider ?? null;
         setSessionProviderId(storedProvider);
@@ -205,20 +354,12 @@ export function App() {
             estimatedTokens: 0,
             truncated: false,
           });
-          void prepareSession(dto.sessionPaths, storedProvider, storedModel !== "" ? storedModel : null)
-            .then((info) => {
-              if (cancelled) {
-                return;
-              }
-              setSummary(summaryFromSession(info));
-              setSessionProviderId(info.provider);
-              setSessionModel(info.model);
-            })
-            .catch((err: unknown) => {
-              if (!cancelled) {
-                setNotice(err instanceof Error ? err.message : String(err));
-              }
-            });
+          prepare(
+            startupPrepareId,
+            dto.sessionPaths,
+            storedProvider,
+            storedModel !== "" ? storedModel : null,
+          );
         } else {
           setSummary({
             files: dto.contextSummary.fileCount,
@@ -236,7 +377,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [prepare]);
 
   const changeLocale = useCallback(
     (choice: LocaleChoice) => {
@@ -245,11 +386,17 @@ export function App() {
         return;
       }
       const next = choice === "system" ? "system" : choice;
+      const previous = localeChoice;
       void saveSettings(settingsFromDto(state, { locale: next }))
         .then((dto) => setState(dto))
-        .catch(() => undefined);
+        .catch(() => {
+          // The UI already switched optimistically; revert it and say why so
+          // the setting never silently resets on restart.
+          setLocaleChoice(previous);
+          setStatusNote(translateRef.current("errors.localeSaveFailed"));
+        });
     },
-    [state],
+    [state, localeChoice],
   );
 
   const stopTurn = useCallback(() => {
@@ -264,40 +411,52 @@ export function App() {
   }, []);
 
   // A new request replaces the session: cancel, clear, prepare, focus.
-  const handleIncomingRequest = useCallback((payload: RequestPayload) => {
-    const inFlight = activeRequestId.current;
-    if (inFlight !== null) {
-      activeRequestId.current = null;
-      void cancelChat(inFlight).catch(() => undefined);
-    }
-    dispatch({ type: "request_replacement" });
-    setNotice(null);
-    setReasoning(null);
-    turnStartedAtRef.current = null;
-    setTurnDuration(null);
-    setEffort(DEFAULT_EFFORT);
-    setView("chat");
-    setSessionPaths(payload.paths);
-    if (payload.summary !== undefined && payload.summary !== null) {
-      setSummary(summaryFromSession(payload.summary));
-      setSessionProviderId(payload.summary.provider);
-      setSessionModel(payload.summary.model);
-    } else {
-      setSessionProviderId(payload.provider ?? null);
-      setSessionModel(payload.model ?? "");
-      void prepareSession(payload.paths, payload.provider ?? null, payload.model ?? null)
-        .then((info) => {
-          setSummary(summaryFromSession(info));
-          setSessionProviderId(info.provider);
-          setSessionModel(info.model);
-        })
-        .catch((err: unknown) => {
-          setSummary({ files: payload.paths.length, totalBytes: 0, estimatedTokens: 0, truncated: false });
-          setNotice(err instanceof Error ? err.message : String(err));
+  // Every replacement carries an id; a slow prepare from an older request is
+  // discarded so it can never overwrite the newer selection's bundle.
+  const handleIncomingRequest = useCallback(
+    (payload: RequestPayload) => {
+      const requestId = payload.requestId ?? makeRequestId();
+      latestPrepareToken.current = requestId;
+      // The launch epoch orders every prepare: anything built for an older
+      // replacement is stale even if it finishes later.
+      const launchEpoch = parsePrepareEpoch(payload.requestId);
+      if (launchEpoch !== null) {
+        latestPrepareEpoch.current = Math.max(latestPrepareEpoch.current ?? 0, launchEpoch);
+      }
+      const inFlight = activeRequestId.current;
+      if (inFlight !== null) {
+        activeRequestId.current = null;
+        void cancelChat(inFlight).catch(() => undefined);
+      }
+      dispatch({ type: "request_replacement" });
+      setNotice(null);
+      setStatusNote(null);
+      setMenuWarningVisible(false);
+      setReasoning(null);
+      turnStartedAtRef.current = null;
+      setTurnDuration(null);
+      setEffort(DEFAULT_EFFORT);
+      setView("chat");
+      setSessionPaths(payload.paths);
+      if (payload.summary !== undefined && payload.summary !== null) {
+        setSummary(summaryFromSession(payload.summary));
+        setSessionProviderId(payload.summary.provider);
+        setSessionModel(payload.summary.model);
+      } else {
+        setSessionProviderId(payload.provider ?? null);
+        setSessionModel(payload.model ?? "");
+        setSummary({
+          files: payload.paths.length,
+          totalBytes: 0,
+          estimatedTokens: 0,
+          truncated: false,
         });
-    }
-    composerRef.current?.focus();
-  }, []);
+        prepare(requestId, payload.paths, payload.provider ?? null, payload.model ?? null);
+      }
+      composerRef.current?.focus();
+    },
+    [prepare],
+  );
 
   // Event listeners: registered once, cleaned up on unmount.
   useEffect(() => {
@@ -434,6 +593,7 @@ export function App() {
       activeRequestId.current = id;
       dispatch({ type: "start", requestId: id, prompt });
       setNotice(null);
+      setStatusNote(null);
       setReasoning({ requestId: id, text: "" });
       setTurnDuration(null);
       turnStartedAtRef.current = Date.now();
@@ -477,6 +637,7 @@ export function App() {
       activeRequestId.current = id;
       dispatch({ type: "restart", requestId: id });
       setNotice(null);
+      setStatusNote(null);
       setReasoning({ requestId: id, text: "" });
       setTurnDuration(null);
       turnStartedAtRef.current = Date.now();
@@ -513,32 +674,72 @@ export function App() {
       current !== null
         ? Math.max(MIN_CONTEXT_TOKENS, Math.floor(current / 2))
         : Math.max(MIN_CONTEXT_TOKENS, Math.ceil(estimated / 2));
+    const prepareId = makeRequestId();
+    latestPrepareToken.current = prepareId;
+    const epochAtStart = latestPrepareEpoch.current;
     void saveSettings(settingsFromDto(state, { maxContextTokens: next }))
       .then((dto) => {
         setState({ ...dto, pendingView: null });
-        return prepareSession(sessionPaths, providerId, model !== "" ? model : null);
+        // A menu/launch selection can arrive while the config save is in
+        // flight. Never prepare the captured (old) paths over it: the backend
+        // would treat this call as the newest generation and resurrect the
+        // previous selection. Discard with the localized stale notice.
+        if (
+          latestPrepareToken.current !== prepareId ||
+          latestPrepareEpoch.current !== epochAtStart
+        ) {
+          setStatusNote(translateRef.current("chat.staleResult"));
+          return null;
+        }
+        return prepareSession(
+          sessionPaths,
+          providerId,
+          model !== "" ? model : null,
+          prepareId,
+        );
       })
-      .then((info) => {
-        setSummary(summaryFromSession(info));
+      .then((prepared) => {
+        if (prepared === null) {
+          return;
+        }
+        if (!acceptPrepare(prepareId, prepared.requestId)) {
+          setStatusNote(translateRef.current("chat.staleResult"));
+          return;
+        }
+        setSummary(summaryFromSession(prepared));
         dispatch({ type: "reset" });
         setReasoning(null);
         setTurnDuration(null);
         setNotice(t("context.reduced"));
       })
       .catch((err: unknown) => {
-        setNotice(err instanceof Error ? err.message : String(err));
+        if (latestPrepareToken.current !== prepareId) {
+          return;
+        }
+        const message = err instanceof Error ? err.message : String(err);
+        if (isStalePrepareError(message)) {
+          setStatusNote(translateRef.current("chat.staleResult"));
+        } else {
+          setNotice(message);
+        }
       });
-  }, [state, sessionPaths, providerId, model, summary, t]);
+  }, [state, sessionPaths, providerId, model, summary, t, acceptPrepare]);
 
   const newChat = useCallback(() => {
     stopTurn();
     dispatch({ type: "reset" });
     setNotice(null);
+    setStatusNote(null);
+    setMenuWarningVisible(false);
     setReasoning(null);
     turnStartedAtRef.current = null;
     setTurnDuration(null);
     setEffort(DEFAULT_EFFORT);
-    void backendNewChat().catch(() => undefined);
+    void backendNewChat().catch(() => {
+      // The transcript is already cleared locally; say that the backend
+      // clear failed instead of silently reverting on the next turn.
+      setStatusNote(translateRef.current("errors.newChatFailed"));
+    });
     setView("chat");
     composerRef.current?.focus();
   }, [stopTurn]);
@@ -551,18 +752,9 @@ export function App() {
       if (activeRequestId.current !== null) {
         stopTurn();
       }
-      void setSessionProvider(id, null)
-        .then((info) => {
-          setSummary(summaryFromSession(info));
-          setSessionProviderId(info.provider);
-          setSessionModel(info.model);
-          setNotice(null);
-        })
-        .catch((err: unknown) => {
-          setNotice(err instanceof Error ? err.message : String(err));
-        });
+      applySessionSelection(id, null);
     },
-    [stopTurn],
+    [stopTurn, applySessionSelection],
   );
 
   const changeModel = useCallback(
@@ -573,18 +765,9 @@ export function App() {
       if (activeRequestId.current !== null) {
         stopTurn();
       }
-      void setSessionProvider(providerId, next)
-        .then((info) => {
-          setSummary(summaryFromSession(info));
-          setSessionProviderId(info.provider);
-          setSessionModel(info.model);
-          setNotice(null);
-        })
-        .catch((err: unknown) => {
-          setNotice(err instanceof Error ? err.message : String(err));
-        });
+      applySessionSelection(providerId, next);
     },
-    [providerId, stopTurn],
+    [providerId, stopTurn, applySessionSelection],
   );
 
   const refreshModels = useCallback(() => {
@@ -653,12 +836,17 @@ export function App() {
           systemLocale={state.systemLocale}
           onDone={(_locale, menuWarning) => {
             setView("chat");
+            // Setup succeeded; a menu failure is a recoverable follow-up,
+            // never "Request failed: <raw English>". Settings has the retry.
+            setMenuWarningVisible(menuWarning !== null);
             if (menuWarning !== null) {
-              setNotice(menuWarning);
+              setNotice(null);
             }
             void invoke<AppStateDto>("get_state")
               .then((dto) => applyState(dto))
-              .catch(() => undefined);
+              .catch((err: unknown) => {
+                setNotice(err instanceof Error ? err.message : String(err));
+              });
           }}
           onClose={() => setView("chat")}
         />
@@ -731,6 +919,47 @@ export function App() {
         )}
         {state.projectOverlay !== null && (
           <p className="overlay-note">{t("overlay.active", { path: state.projectOverlay })}</p>
+        )}
+        {state.projectOverlayError !== null && state.projectOverlayError !== undefined && (
+          <p className="inline-warning overlay-note" role="alert">
+            {t("overlay.error", { message: overlayDetail(state.projectOverlayError) })}
+          </p>
+        )}
+        {menuWarningVisible && (
+          <p className="inline-warning status-note" role="status">
+            <span>{t("wizard.menuInstallFailed")}</span>{" "}
+            <button
+              type="button"
+              className="link-button"
+              onClick={() => {
+                setMenuWarningVisible(false);
+                openSettings();
+              }}
+            >
+              {t("errors.openSettings")}
+            </button>{" "}
+            <button
+              type="button"
+              className="link-button"
+              aria-label={t("common.close")}
+              onClick={() => setMenuWarningVisible(false)}
+            >
+              ×
+            </button>
+          </p>
+        )}
+        {statusNote !== null && (
+          <p className="inline-warning status-note" role="status">
+            <span>{statusNote}</span>{" "}
+            <button
+              type="button"
+              className="link-button"
+              aria-label={t("common.close")}
+              onClick={() => setStatusNote(null)}
+            >
+              ×
+            </button>
+          </p>
         )}
         {state.pendingView !== null && (
           <section className="pending-view" aria-label="pending">

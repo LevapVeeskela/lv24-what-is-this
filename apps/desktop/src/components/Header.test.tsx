@@ -92,3 +92,16 @@ describe("Header effort select", () => {
     expect(onEffortChange).toHaveBeenCalledWith("high");
   });
 });
+
+describe("Header model errors", () => {
+  it("shows a localized headline and keeps the raw provider text in details", () => {
+    const { container } = renderHeader({ modelsError: "connection refused by provider" });
+    expect(screen.getByText("header.modelsFailed")).toBeDefined();
+    const details = container.querySelector("details");
+    expect(details).not.toBeNull();
+    expect(details?.textContent).toContain("common.details");
+    // The raw backend message is reachable behind the details affordance,
+    // never as the alert headline itself.
+    expect(details?.textContent).toContain("connection refused by provider");
+  });
+});

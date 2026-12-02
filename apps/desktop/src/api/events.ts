@@ -30,6 +30,10 @@ export interface RequestPayload {
   provider?: string | null;
   model?: string | null;
   summary?: SessionInfo | null;
+  /** Backend epoch for this replacement (package 2A contract); echoed to
+   * `prepare_session` so a stale prepare is rejected and old results can be
+   * dropped in the UI. Optional for older backends. */
+  requestId?: string | null;
 }
 
 export interface AppErrorPayload {
