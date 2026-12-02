@@ -17,14 +17,15 @@ Commands that print secrets never do — only key *state* (`keyring`, `env:NAME`
 |---|---|---|
 | `0` | success | — |
 | `2` | usage error (bad flags, missing args) | clap |
-| `3` | config error, unknown provider, no usable config | `WitError::Config`, `WitError::NoProvider` |
+| `3` | config or selection/context input error, unknown provider, no usable config, missing or inaccessible selected path | `WitError::Config`, `WitError::Context`, `WitError::NoProvider` |
 | `4` | secret/key or provider/network failure | `WitError::Secret`, `WitError::Provider` |
-| `5` | no usable context (no inlinable content remains — e.g. only directly selected secret/binary files; a directory stays usable via its tree) | `WitError::NoUsableContext` |
+| `5` | no usable context (an empty or fully pruned directory, or a selection of only directly selected files that are all skipped) | `WitError::NoUsableContext` |
 | `1` | anything else (I/O, JSON, unexpected) | — |
 
 Verified: `ask` without `-q` exits `2`; `setup --preset bogus` exits `3`;
 `providers models` against a dead endpoint exits `4`; `ask` over an only-secrets
-selection exits `5`.
+selection or an empty directory exits `5`; a missing or inaccessible `ask` path
+exits `3`.
 
 ## `setup` — provider setup wizard
 
@@ -86,7 +87,9 @@ what-is-this config edit
   broken setups.
 - `show`: print the resolved (merged: user file + project overlay + defaults)
   config as TOML. Does **not** validate (so a broken config can still be inspected);
-  TOML parse errors still fail.
+  TOML parse errors still fail. When a project overlay is in effect, a sanitized
+  `# project overlay: <path>` comment is printed first so the merged values can be
+  traced.
 - `get <key>`: print one dotted key (`context.max_files`, `providers.openai.model`).
   Scalars print unquoted (`500`, `qwen3:8b`); tables/arrays print as a TOML fragment.
   No validation; unknown keys exit `3`.
@@ -95,11 +98,22 @@ what-is-this config edit
   string) when it round-trips exactly, else a plain string. Validates before writing
   (exit `3` on failure), writes atomically, re-verifies the merged config when a
   project overlay is in effect (rolling back the user file on failure), and refreshes
-  the menu cache (a cache failure warns on stderr instead of failing).
+  the menu cache (a cache failure warns on stderr instead of failing). With an overlay
+  in effect, a `warn:` line notes that the overlay may shadow the edited key (exit
+  stays `0`).
 - `validate`: validate the merged config. Prints
   `config is valid: <path>`; exits `3` with a reason when invalid.
 - `edit`: open the user file in `$VISUAL`/`$EDITOR` (`notepad.exe` on Windows).
   Best-effort; prints nothing on success. Exits `3` when no editor is configured.
+
+**Project overlay boundary.** `.what-is-this.toml` may set `default_provider` (an
+existing provider) and, for an existing provider, `label`, `model`, `context_window`
+and `max_output_tokens`. It may not set `kind`, `base_url`, `headers` or `api_key`,
+and it may not define new providers. Context values may only tighten:
+`max_file_bytes`, `max_total_bytes`, `max_files` and `max_context_tokens` can be
+lowered but not raised; `follow_symlinks` may only stay `false`; `skip_secret_files`
+and `use_gitignore` may only stay `true`; `extra_ignore` adds entries. A repository
+file cannot redirect a key or relax secret/symlink protections.
 
 Examples:
 
@@ -154,15 +168,20 @@ Prints `ok:`/`warn:`/`fail:` lines, in order:
 
 1. Config file presence (parsing already proven by the load; missing file is `warn`,
    defaults apply).
-2. At least one provider (`fail` + count when none).
-3. Default provider resolution (`fail` when several providers and no default).
-4. Per provider: key state — `ok` with source, `ok: local server, no key needed`
+2. Project overlay: `ok: project overlay active: <path>` when a `.what-is-this.toml`
+   was merged, else `ok: no project overlay`.
+3. At least one provider (`fail` + count when none).
+4. Default provider resolution (`fail` when several providers and no default).
+5. Per provider: key state — `ok` with source, `ok: local server, no key needed`
    for loopback base URLs, `fail` for a missing cloud key, `warn` when the keychain
    itself is unavailable.
-5. Keychain reachability probe (`warn` when unavailable, with an env-key hint).
-6. With `--network`: per-provider model-list fetch (`fail: … unreachable` each).
+6. Keychain reachability probe (`warn` when unavailable, with an env-key hint).
+7. Shell menu state on Windows (`ok`/`warn` for installed, top-level, fallback and
+   cache presence); `ok: shell menu not applicable on this platform` elsewhere.
+   Informational only — it never changes the exit code.
+8. With `--network`: per-provider model-list fetch (`fail: … unreachable` each).
    Providers already known keyless are skipped without a fetch (their `fail` from
-   step 4 stands); local providers still attempt the fetch.
+   step 5 stands); local providers still attempt the fetch.
 
 Exit `0` when usable. Check failures (no providers, no default, missing keys) exit
 `3`; only `--network` fetch failures exit `4`. Usage:
@@ -178,17 +197,31 @@ what-is-this doctor --network
 what-is-this ask -q <QUESTION> [--provider ID] [--model MODEL] [--json] [PATH]...
 ```
 
-At least one `PATH` is required (clap usage error, exit `2` when missing).
-Provider resolution: `--provider` or `default_provider`, else the single configured
-provider; ambiguous/dangling exits `3`. A cloud provider with no key exits `4`;
-loopback providers proceed keyless. Context is built with `walk` + `assemble`
-(secret-looking and binary files skipped with reasons, budgets applied). Directly
-selected files that are all skipped exit `5` without touching the network; a selected
-directory is still usable when every file inside it is skipped — the answer is built
-from the tree and skip reasons, with no file contents sent.
+At least one `PATH` is required (clap usage error, exit `2` when missing). A
+missing or inaccessible selected path, and other selection/context input errors,
+exit `3`; a selection with no usable content still exits `5`. Provider resolution:
+`--provider` or `default_provider`, else the single configured provider;
+ambiguous/dangling exits `3`. A cloud provider with no key exits `4`; loopback
+providers proceed keyless. Context is built with `walk` + `assemble` (secret-looking
+and binary files skipped with reasons, budgets applied; `.gitignore` and `.ignore` are
+honoured unless `use_gitignore = false`). An empty (or fully pruned) directory, or a
+selection of only directly selected files that are all skipped, exits `5` without
+touching the network. A directory that lists entries — even skipped ones — still
+answers from its tree and skip reasons; a selection that is only truncated still
+answers.
 
 - Plain mode: streams answer deltas to stdout (flushed), then a final newline.
-  Errors after partial output go to stderr; the exit code still reflects the failure.
+  When the assembled context has skipped or truncated items, exactly one stderr line
+  is printed before streaming:
+  `warn: context: N included, M truncated, K skipped (reason count, ...); use --json for per-file details`.
+  Stdout stays answer-only; `--json` prints no warning and carries the per-file
+  details. Errors after partial output go to stderr; the exit code still reflects the
+  failure.
+- Provider transport: 10 s connect timeout, 120 s idle read timeout (a stalled
+  stream fails instead of hanging), no transport total timeout; the CLI aborts a
+  collected stream after 30 minutes as an outer backstop. A cross-origin redirect is
+  refused, so keys and custom headers are never forwarded; response and stream sizes
+  stay capped.
 - `--json`: prints exactly one JSON object, one line:
 
 ```jsonc
@@ -207,8 +240,10 @@ from the tree and skip reasons, with no file contents sent.
 }
 ```
 
-`context` is a summary only: per-file accounting with **relative** paths, byte/token
-totals and the truncation flag. The assembled prompt text is never serialized.
+`context` is a summary only: per-file accounting with **root-relative** paths
+(unique across the selection; a multi-root selection qualifies each with a short root
+label, never absolute), byte/token totals and the truncation flag. The assembled
+prompt text is never serialized.
 
 Examples:
 
@@ -316,5 +351,5 @@ reads:
 | `WIT_GUI_PATH` | GUI executable for `open`: overrides registry discovery (`HKCU\Software\LV24\WhatIsThis\GuiPath`) and the `WhatIsThis.exe`-next-to-the-CLI fallback. **Test/portable seam** — points at the installed desktop app in production. |
 | `WIT_NO_UPDATE` | Truthy (`1`/`true`/`yes`/`on`) suppresses the daily notify-only update check; an explicit `update` still runs. |
 | `WIT_UPDATE_DIR` | Staging directory for updates (default: `%LOCALAPPDATA%\LV24\WhatIsThis\updates` on Windows, `~/Library/Caches/by.lv24.what-is-this/updates` on macOS, `$XDG_CACHE_HOME/what-is-this/updates` elsewhere). Holds `last-check.json`, the check lock and only the applied artifact. |
-| `WIT_GITHUB_TOKEN` / `GITHUB_TOKEN` / `GH_TOKEN` | GitHub API token for update checks, in that order of precedence, then the `github/token` keychain entry. Never sent to asset downloads and never printed. |
+| `WIT_GITHUB_TOKEN` / `GITHUB_TOKEN` / `GH_TOKEN` | GitHub API token for update checks, in that order of precedence, then the `github/token` keychain entry. Never printed. |
 | `WIT_UPDATE_REPO` / `WIT_UPDATE_API_BASE` | Override the release repository / API root. **Test and maintainer seams**; plain HTTP is accepted only for loopback hosts. |

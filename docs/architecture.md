@@ -40,8 +40,13 @@ becomes a third copy. `#![forbid(unsafe_code)]` holds workspace-wide.
   partial table never silently resets the rest.
 - `config::load` — layered load: `--config` file / `WIT_CONFIG_DIR` / platform dirs
   (Windows `%APPDATA%\LV24\WhatIsThis`, cache `%LOCALAPPDATA%\LV24\WhatIsThis`) plus a
-  nearest-ancestor `.what-is-this.toml` project overlay (provider/model/context only —
-  never keys, UI or menu). Atomic writes (temp file + rename).
+  nearest-ancestor `.what-is-this.toml` project overlay. It may choose an existing
+  `default_provider` and tune an existing provider (`label`, `model`, `context_window`,
+  `max_output_tokens`), but cannot set `kind`, `base_url`, `headers`, `api_key` or define
+  new providers. Context values may only tighten: lower `max_file_bytes`,
+  `max_total_bytes`, `max_files` or `max_context_tokens`; `follow_symlinks` stays
+  `false`, `skip_secret_files`/`use_gitignore` stay `true`; `extra_ignore` adds entries.
+  Never keys, UI or menu. Atomic writes (temp file + rename).
 - `config::validate` — fail-fast rules: version 1, provider-id charset `[a-z0-9_-]`,
   base-URL scheme (`https` anywhere; plain `http` only for loopback hosts unless the
   provider opts in with `allow_insecure_http = true` for a trusted private network), no userinfo,
@@ -67,10 +72,12 @@ Gemini, OpenRouter, Groq, Mistral, DeepSeek, xAI, Together, Fireworks, Ollama,
 LM Studio, vLLM, llama.cpp server, Custom). Local presets use loopback base URLs and
 `api_key = "none"`. Adapters expose `list_models` (cached 24 h in `models-cache.json`)
 and streaming `stream_chat` (SSE parsers per adapter with a 4 MiB per-event buffer
-cap; the CLI wraps model listing and the one-shot `providers test --chat` call in a
-15 s timeout, while `ask` streams without a deadline because long generations are
-expected; errors after partial output go to stderr with the mapped exit code; MCP
-relies on client cancellation — a shared MCP timeout is a follow-up).
+cap; the shared client uses a 10 s connect timeout and a 120 s idle read timeout, with
+no transport total deadline so long generations are not cut off. The CLI wraps model
+listing and the one-shot `providers test --chat` call in a 15 s timeout and adds a
+30-minute outer backstop to a collected `ask` stream; MCP inherits the shared idle read
+timeout and has no separate deadline. Errors after partial output go to stderr with the
+mapped exit code.)
 
 ## Context assembly
 

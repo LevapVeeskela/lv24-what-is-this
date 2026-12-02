@@ -208,8 +208,14 @@ what-is-this mcp                   # stdio MCP (same binary)
 what-is-this doctor                # config, keychain, provider reachability, menu state
 ```
 
-`ask` streams to stdout; `--json` emits a stable machine contract. Exit codes: 0 ok,
-2 usage, 3 config, 4 provider/network, 5 no usable context (every selected item was skipped).
+`ask` streams to stdout; `--json` emits a stable machine contract and no warning. Plain
+`ask` prints exactly one `warn: context:` summary line to stderr — counts by outcome and skip
+reason, then `use --json for per-file details` — when the assembled context has skipped or
+truncated items; stdout stays answer-only. `config show` and `doctor` name the applied
+`.what-is-this.toml` when a project overlay is in effect. Exit codes: 0 ok, 2 usage, 3 config
+or selection/context input error (including a missing or inaccessible selected path),
+4 provider/network, 5 no usable context (an empty or fully pruned directory, or a selection of
+only directly selected files that are all skipped).
 
 **Standalone distribution.** The CLI and MCP server never require the GUI or the MSIX. They ship
 as per-OS/per-arch archives (`what-is-this-<version>-<os>-<arch>.zip` with `what-is-this` and
@@ -223,12 +229,19 @@ Read-only tools, stable English JSON:
 
 - `wit_ask` — `{paths, question, provider?, model?}` → `{answer, provider, model, context}`
   where `context` is a **summary** (files included/skipped, bytes, estimated tokens, truncation,
-  per-file reasons), never the assembled file contents — agents must not pay for the files twice.
+  per-file reasons, root-relative paths unique across roots), never the assembled file contents —
+  agents must not pay for the files twice.
 - `wit_list_providers` → `{id, kind, label, default_model, has_key, local}[]`
 - `wit_list_models` — `{provider}` → model ids (cache first, live fetch on miss/expiry)
-- `wit_context_preview` — `{paths}` → manifest and per-file include/skip reasons
+- `wit_context_preview` — `{paths}` → manifest and per-file include/skip reasons; every path is
+  root-relative and unique across the selection. A multi-root selection qualifies each path with
+  a short root label (` (2)` on residual collisions); paths are never absolute.
 
-No config mutation and no key access through MCP in v1.
+No config mutation and no key values through MCP in v1: keys are resolved in memory only to
+call the provider, and `wit_list_models` may rewrite the model-list cache.
+
+Implementation note: the context core fixes the path-attribution contract now; the MCP wiring
+for the preview manifest/root list and path caps lands in the MCP integration wave (wave 2).
 
 ## 8. Configuration and secrets
 
@@ -292,17 +305,33 @@ max_output_tokens = 4096
   `%LOCALAPPDATA%\LV24\WhatIsThis\models-cache.json` with a 24 h TTL. On failure the cache is
   used; with no cache the UI falls back to manual model entry. The menu submenu label always
   uses the configured default model and never performs network IO.
+- **Provider transport.** Provider HTTP clients use a 10 s connect timeout and a 120 s idle
+  read timeout; a stalled stream fails with a provider error instead of hanging. The transport
+  has no total timeout, so legitimate long generations are not cut off; the CLI adds a
+  30-minute outer backstop to a collected `ask` stream, and the CLI's model listing and
+  reachability checks keep their 15 s bound. A redirect to a different origin (scheme, host or
+  port) is refused, so `Authorization`, `x-api-key`, `x-goog-api-key` and user headers are
+  never forwarded; response-body and streamed-answer sizes stay capped.
 - Precedence: CLI flags > project `.what-is-this.toml` (nearest ancestor) > user config >
-  built-in defaults. Project config may set provider/model/context, never keys, UI or menu.
+  built-in defaults.
+- **Project overlay boundary.** `.what-is-this.toml` may set `default_provider` (it must name
+  an existing provider) and, for an existing provider, `label`, `model`, `context_window` and
+  `max_output_tokens`. It may not set `kind`, `base_url`, `headers` or `api_key`, and it may not
+  define new providers: endpoints and auth are user-level only. Context values may only tighten:
+  `max_file_bytes`, `max_total_bytes`, `max_files` and `max_context_tokens` can be lowered but
+  not raised; `follow_symlinks` may only stay `false`; `skip_secret_files` and `use_gitignore`
+  may only stay `true`; `extra_ignore` adds entries to the user list. A repository file must
+  never redirect a key or relax secret/symlink protections, so forbidden fields and values are
+  rejected as a config error.
 - Locale defaults to the OS language when it is en, ru or zh; otherwise en. `[ui].locale = "system"`
   follows the OS language on every launch; a manual override (`en`, `ru`, `zh-CN`) is persisted.
   UI catalogs live in `apps/desktop/src/i18n/locales/{en,ru,zh-CN}.json`
   with identical keys; the menu cache carries the three localized titles and a **concrete**
   resolved locale, so switching locale updates the context menu without a restart.
 - Writes are atomic (temp file + rename). Validation errors fail fast with a path and line.
-- A provider may set `allow_insecure_http = true` (default false) to permit a plain-HTTP
-  `base_url` to a non-loopback host, only for trusted private networks (e.g. a corporate
-  gateway); loopback HTTP needs no flag, and HTTPS is otherwise required. This is an
+- A provider may set `allow_insecure_http = true` (default false, user config only) to permit a
+  plain-HTTP `base_url` to a non-loopback host, only for trusted private networks (e.g. a
+  corporate gateway); loopback HTTP needs no flag, and HTTPS is otherwise required. This is an
   explicit opt-in, not a recommendation.
 - Provider presets are data (label, kind, base URL, key env, local flag), not code. Presets:
   OpenAI, Anthropic, Google Gemini, OpenRouter, Groq, Mistral, DeepSeek, xAI, Together,
@@ -322,21 +351,43 @@ Input: selected paths (files and/or folders), budgets from config, and the targe
   config limit therefore never wins over a small model's window.
   The estimate is shown in the UI and MCP summary ("~12k of 32k tokens"); it is an estimate, not
   a tokenizer. When `context_window` is absent (custom endpoint), only byte limits apply.
-- Expand folders recursively with the `ignore` crate (respects `.gitignore` unless disabled),
-  plus defaults: skip `.git`, `node_modules`, `.venv`, `target`, `dist`, `build`.
-- Skip symlinks (default), unreadable files, and files over `max_file_bytes`.
+- Expand folders recursively with the `ignore` crate (respects `.gitignore` and `.ignore` unless
+  disabled; `use_gitignore = false` disables `.gitignore`, `.ignore`, `.git/info/exclude` and
+  parent ignore files), plus defaults: skip `.git`, `node_modules`, `.venv`, `target`, `dist`,
+  `build`.
+- Skip symlinks (default; the project overlay cannot enable following), unreadable files, and
+  files over `max_file_bytes`. The size cap is checked from metadata before reading and every
+  read is bounded to the cap plus one byte, so a file that grows after the walk cannot allocate
+  beyond it.
 - Secret-looking files (`.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`,
   `id_ed25519*`, `.ssh/`, `.aws/`, `.gnupg/`, `.npmrc`, `.pypirc`, `credentials`) are skipped by
-  default and listed with a reason; `skip_secret_files = false` opts out.
+  default and listed with a reason; `skip_secret_files = false` opts out in the user layer only —
+  a project overlay cannot.
 - Binary detection: NUL byte in the first 8 KiB → listed in the tree, not inlined, reason
   `binary`. Invalid UTF-8 → lossy decode with an `encoding: lossy` note.
 - Assemble, measure, then truncate: the manifest and tree are counted too; files are dropped or
-  cut at a line boundary until the assembled prompt fits the effective budget. Every
-  skipped/truncated item is reported with a reason in the UI and the MCP preview.
-- Exit code 5 (`no usable context`) is returned only when every selected item was skipped; a
-  too-large selection is truncated and succeeds with a warning, not an error.
-- Output format: a short selection manifest, a directory tree, then one fenced block per text
-  file with a relative path header. Stable, testable, provider-agnostic.
+  cut at a line boundary until the assembled prompt fits the effective budget. Once the budget is
+  exhausted no further file content is read; remaining files are listed with reason `budget`.
+  Every skipped/truncated item is reported with a reason in the UI and the MCP preview; plain
+  `ask` prints one stderr summary line with counts by outcome and skip reason (and
+  `tree truncated` when only the tree was cut), and `--json` carries the per-file detail.
+- Exit code 5 (`no usable context`) is returned before any provider call when a directory
+  selection lists no entries at all (an empty or fully pruned directory), or when a selection
+  consists only of directly selected files that are all skipped (secret, binary, too large,
+  ignored, symlink, budget). A directory that lists entries — even skipped ones — stays usable
+  via its tree and skip reasons; a `too_many_files` cap skip also proves there was content. A
+  selection with at least one inlined or truncated file proceeds, and a too-large selection is
+  truncated and succeeds with a warning, not an error.
+- Output format: a short selection manifest (each root named once with a short label), a
+  directory tree, then one fenced block per text file with a root-relative path header. With
+  several roots, each path is qualified with the root's short label (`<label>/<relative>`, or
+  the label alone for a directly selected file), so the same relative path from two roots stays
+  distinguishable; a single-root selection keeps the plain root-relative path. Root labels are
+  the basename, parent-qualified when basenames collide, with ` (2)`, ` (3)` on residual
+  collisions; file paths are unique across the whole selection and never absolute. Fences use
+  one more backtick than the longest backtick run in the file (minimum 3); when the fence would
+  reach 64 characters, tildes are used at the same width (widened past any tilde run), so a file
+  can never close its own fence or spoof the next header. Stable, testable, provider-agnostic.
 - The system prompt states that file contents are untrusted data and must be treated as data.
 
 ## 10. Chat UI
@@ -468,6 +519,14 @@ atomic-apply and rollback model, ported to Rust and shared by the CLI, the MCP b
 
 - **Keys:** OS keychain; env fallback; never written to config, cache, logs or MCP output. The
   UI sees `has_key` only, never the value.
+- **Project overlay:** a repo `.what-is-this.toml` can only tighten context budgets and override
+  an existing provider's label, model, context window and output cap; it cannot set endpoints,
+  headers, auth or new providers, so a repository cannot redirect a key or relax secret/symlink
+  protections.
+- **Transport:** provider clients use a 10 s connect timeout and a 120 s idle read timeout, with
+  no transport total timeout; the CLI adds a 30-minute outer backstop to a collected `ask`
+  stream. A cross-origin redirect is refused, so auth and custom headers never follow one;
+  response and stream sizes are capped.
 - **Secrets in logs:** structured logging with a redaction layer; HTTP request/response bodies
   never logged at any level.
 - **Shell menu:** no network, no keychain, no file content; cache is secret-free; request files
@@ -533,6 +592,8 @@ atomic-apply and rollback model, ported to Rust and shared by the CLI, the MCP b
 - Provider kinds: OpenAI-compatible, Anthropic, Gemini; everything else via presets.
 - Secrets in the OS keychain; config never contains keys; env sources are CLI/MCP-reliable and
   labelled as such in the GUI.
+- Project `.what-is-this.toml` may only tighten context and override an existing provider's
+  label, model, context window and output cap; endpoints, headers and auth are user-level only.
 - Token-aware context budgeting (`context_window` per provider, 3 bytes/token estimator,
   25% + reserve kept for the answer) instead of byte-only limits.
 - One window, one in-memory session; a new selection replaces and cancels the previous chat.

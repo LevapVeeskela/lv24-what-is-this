@@ -10,8 +10,8 @@ Claude, Codex, OpenCode and other MCP clients.
 
 > Status: this build includes the core CLI + MCP server (v0.1.0), the Windows
 > desktop chat window (`WhatIsThis.exe`, Tauri 2), the Windows 11 Explorer
-> context menu (`WhatIsThis.Menu.dll` + sparse MSIX + registry fallback) and
-> the updater core (`what-is-this update`; signed public releases still need an
+> context menu (`WhatIsThis.Menu.dll` + dev-mode sparse MSIX + registry fallback)
+> and the CLI updater (`what-is-this update`; signed public releases still need an
 > embedded release key). macOS/Linux integrations are separate plans. See
 > [Not yet included](#not-yet-included).
 
@@ -116,6 +116,16 @@ what-is-this ask -q "What does this project do?" . --json
 {"version":1,"provider":"ollama","model":"qwen3:8b","answer":"…","usage":{"input_tokens":120,"output_tokens":45},"context":{"files":[{"path":"README.md","bytes":1200,"included_bytes":1200,"status":"included"}],"total_bytes":1200,"estimated_tokens":400,"truncated":false}}
 ```
 
+Plain mode prints exactly one `warn: context: …` summary line to stderr when the
+assembled context has skipped or truncated items (counts by outcome and skip reason);
+`--json` prints no warning and carries the per-file details. An empty (or fully pruned)
+directory, or a selection of only directly selected files that are all skipped,
+exits `5` before any provider call. A missing or inaccessible selected path, and other
+selection/context input errors, exit `3`. A directory that lists entries — even skipped
+ones — still answers from its tree and skip reasons. Context paths are relative to
+their root; with several roots each is qualified by a short root label so they stay
+unique (never absolute).
+
 ## Open in the desktop app
 
 ```sh
@@ -171,13 +181,24 @@ what-is-this config validate           # exits 3 with a reason when invalid
 
 Config file resolution: `--config <FILE>` > `WIT_CONFIG_DIR` (`<dir>/config.toml`) >
 platform config dir (`%APPDATA%\LV24\WhatIsThis\config.toml` on Windows).
-A `.what-is-this.toml` in the nearest ancestor is merged **on top of** that file;
-it may set provider/model/context — never keys, UI or menu settings.
+A `.what-is-this.toml` in the nearest ancestor is merged **on top of** that file,
+but it is deliberately limited: it may choose an existing `default_provider`,
+override an existing provider's `label`, `model`, `context_window` and
+`max_output_tokens`, and only **tighten** context budgets (`extra_ignore` adds
+entries). It cannot add or re-point a provider (`kind`, `base_url`, `headers`),
+carry `api_key`, or relax `skip_secret_files`, `follow_symlinks` or `use_gitignore`.
+`config show` and `doctor` name the applied overlay file.
+
+**A repository cannot redirect your key.** Project files cannot change provider
+endpoints or auth, and provider requests refuse cross-origin redirects, so
+`Authorization`, `x-api-key`, `x-goog-api-key` and custom headers are never
+forwarded to another host. Secret-file and symlink protections can only be
+loosened in your own user config.
 
 ## Doctor
 
 ```sh
-what-is-this doctor            # config, providers, key presence, keychain reachability
+what-is-this doctor            # config, project overlay, providers, keys, keychain/menu state
 what-is-this doctor --network  # additionally fetches each provider's model list
 ```
 
@@ -197,13 +218,16 @@ what-is-this update --channel beta
 Releases are published on GitHub Releases from `v*` tags with a signed
 `release.json`; selection is by semantic version (`stable` skips prereleases,
 `beta` accepts them). Only a manifest signed by a key embedded in the build is
-trusted, and every artifact is pinned by SHA-256 before it is staged or
-applied. Ordinary commands run a notify-only check at most once per 24 h
-(3 s timeout, 30 min backoff after a failure); `WIT_NO_UPDATE=1` disables it.
+trusted, and every artifact's SHA-256 is verified before it is staged. Ordinary
+commands run a notify-only check at most once per 24 h (3 s timeout, 30 min
+backoff after a failure); `WIT_NO_UPDATE=1` disables it.
 
 This build embeds the placeholder `TRUSTED_RELEASE_KEYS = &[]`, so it refuses
 every update until the owner generates the offline release key and embeds the
 public half — see `docs/release-signing.md`.
+
+Only the CLI updates itself; the desktop app has no update check, banner or
+apply path yet (see [Not yet included](#not-yet-included)).
 
 ## API keys
 
@@ -269,19 +293,25 @@ enough for an MCP-only machine — no GUI install needed.
   There is no other network traffic (except an explicit `--network`/`--refresh`/setup
   verification fetch, or the provider call itself).
 - Secret-looking files (`.env`, `*.pem`, keys, `.aws/`, …) are **skipped by default**
-  (`[context] skip_secret_files = true`) and listed with a reason — but treat the
-  selection as public to the provider anyway, and review `--json` context summaries
-  before sharing them.
+  (`[context] skip_secret_files = true`) and listed with a reason — a project overlay
+  cannot disable this. But treat the selection as public to the provider anyway, and
+  review `--json` context summaries before sharing them.
 - Keys never leave the machine except to the provider's API; key values never appear in
   stdout, logs or MCP results (presence only: `keyring`, `env:NAME`, `missing`, …).
 - No telemetry, no accounts, no history persistence.
 
 ## Not yet included
 
-- **MSIX re-registration and the detached apply retry helper** — the updater
+- **Desktop auto-update** — only the CLI (`what-is-this update`) checks, applies
+  and rolls back releases; the desktop app has no update check, banner or apply
+  path yet.
+- **MSIX re-registration and the detached apply retry helper** — the CLI updater
   checks, stages, applies and rolls back signed releases, but a file locked by a
-  long-lived process still fails the apply (the current build is restored), and
-  a signed sparse package is not re-registered after an update.
+  long-lived process still fails the apply (a failed apply can also leave newly
+  added files in place), and a signed sparse package is not re-registered after an
+  update.
+- **Code signing** — the Windows installers and binaries are unsigned in this
+  build; SmartScreen warnings are expected until a certificate is in place.
 - **macOS / Linux integrations** — Quick Action / file-manager scripts, and the
   macOS release runner (deferred to phase 2 by the CI cost policy).
 

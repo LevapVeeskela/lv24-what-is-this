@@ -12,14 +12,18 @@ Two entry points serve the same four tools:
 
 Both load the layered config (`--config` > `WIT_CONFIG_DIR` > platform dirs; a project
 overlay is merged on top of the chosen base file) and validate it before serving. The
-`mcp` subcommand fails fast with exit `3` on an invalid config; the standalone binary
-reports argument, config and startup errors with exit `1` (usage/`--help` exits `0`).
+project overlay may only tighten context budgets and override an existing provider's
+label, model, context window and max output tokens; it cannot add or re-point providers
+or relax secret/symlink rules (see `docs/cli.md`). The `mcp` subcommand fails fast with
+exit `3` on an invalid config; the standalone binary reports argument, config and startup
+errors with exit `1` (usage/`--help` exits `0`).
 Transport is stdio: **stdout carries only JSON-RPC**; all diagnostics and
 logs go to stderr. Malformed or missing tool parameters are rejected before the
 handler runs and come back as a tool-level error result (`isError: true`, message
 `failed to deserialize parameters: …`); unknown tools and protocol violations remain
 JSON-RPC errors. Tool-level failures (unknown provider, missing key, network error,
-no usable context) surface as `isError` results (`Err(String)`), never as crashes.
+missing path, no usable context) surface as `isError` results (`Err(String)`), never as
+crashes.
 
 Config validation happens once at startup; there is no config or key mutation through
 MCP in v1. Keys are resolved in memory only to call the provider; tools expose key
@@ -52,8 +56,10 @@ Output: one JSON string as the single text content of the result:
 ```
 
 `context` is a **summary**, never the assembled file contents: per-file accounting
-(`path` relative with `/` separators, `bytes`, `included_bytes`, `status`),
-byte/token totals and the truncation flag. `status` is `"included"`,
+(`path` is a root-relative path with `/` separators, unique across the selection; a
+multi-root selection qualifies each path with a short root label, never absolute;
+`bytes`, `included_bytes`, `status`), byte/token totals and the truncation flag.
+`status` is `"included"`,
 `"truncated"`, or `{"skipped": "<reason>"}` with reasons `binary`, `too_large`,
 `secret`, `ignored`, `symlink`, `unreadable`, `budget`, `too_many_files`.
 `usage` token fields are `null` when the provider does not report them.
@@ -108,7 +114,9 @@ Input:
 ```
 
 Output: one JSON object — per-file include/skip reasons plus the tree, byte/token
-totals and the truncation flag. Never file contents:
+totals and the truncation flag. `path` values and tree entries are root-relative and
+unique across the selection (a multi-root selection qualifies each with a short root
+label; never absolute). Never file contents:
 
 ```json
 {"files": [{"path": ".env", "bytes": 30, "included_bytes": 0, "status": {"skipped": "secret"}}],
@@ -116,6 +124,9 @@ totals and the truncation flag. Never file contents:
 ```
 
 Provider-independent: no context-window budget, only the byte caps.
+
+Implementation note: the path-attribution contract is fixed; the full preview
+manifest/root list and MCP path caps are wired in the MCP integration wave (wave 2).
 
 ## Client configuration
 
@@ -156,5 +167,8 @@ providers need their variables in the server process environment.
 - Read-only, except the `wit_list_models` cache rewrite on successful fetch.
   Only `menu-cache.json` (written by CLI `setup`/`config set`, schema version 1)
   and `models-cache.json` are ever written; no config, key or history writes.
+- Provider calls use the shared transport: 10 s connect timeout, 120 s idle read
+  timeout, no total timeout for long streams; a cross-origin redirect is refused,
+  so keys and custom headers are never forwarded.
 - `WIT_KEYRING_DISABLED` (truthy: `1`/`true`/`yes`/`on`) disables keychain access:
   a test/CI seam, never for production.
