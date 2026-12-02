@@ -16,7 +16,7 @@ use rmcp::{
 };
 use wit_core::{AppPaths, Config};
 
-use crate::tools::{self, AskParams, ListModelsParams, PreviewParams};
+use crate::tools::{self, AskParams, ListModelsParams, ListProvidersParams, PreviewParams};
 
 /// Shared state for the MCP tools: resolved paths and merged config.
 #[derive(Debug, Clone)]
@@ -49,7 +49,10 @@ impl WitMcp {
         name = "wit_list_providers",
         description = "List configured providers and their key state."
     )]
-    async fn list_providers(&self) -> Result<String, String> {
+    async fn list_providers(
+        &self,
+        Parameters(_params): Parameters<ListProvidersParams>,
+    ) -> Result<String, String> {
         tools::list_providers_tool(&self.app)
     }
 

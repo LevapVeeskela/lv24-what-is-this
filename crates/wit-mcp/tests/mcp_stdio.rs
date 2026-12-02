@@ -13,8 +13,9 @@
 //! Assumptions (see the package-B report):
 //! - The binary accepts `--config <FILE>` and otherwise discovers paths.
 //! - Tool outputs are single `{"type": "text", "text": ...}` content blocks;
-//!   `wit_context_preview` returns an object with `files`, `tree`,
-//!   `total_bytes`, `estimated_tokens`, `truncated` and never file contents.
+//!   `wit_context_preview` returns an object with `roots`, `files`, `tree`,
+//!   `total_bytes`, `estimated_tokens`, `truncated` and never file contents
+//!   or absolute paths.
 //! - Tool-level failures come back as `result` with `isError: true`, never a
 //!   JSON-RPC `error` member. That includes malformed tool arguments: rmcp
 //!   3.12 converts argument deserialization failures into a tool result whose
@@ -192,6 +193,19 @@ impl Session {
         self.stdin.flush().await.expect("flush server stdin");
     }
 
+    /// Write one raw line (no JSON serialization) to the server's stdin.
+    async fn write_raw(&mut self, line: &str) {
+        self.stdin
+            .write_all(line.as_bytes())
+            .await
+            .expect("write raw line to server stdin");
+        self.stdin
+            .write_all(b"\n")
+            .await
+            .expect("write newline to server stdin");
+        self.stdin.flush().await.expect("flush server stdin");
+    }
+
     /// Read stdout lines until the response with `id` arrives.
     async fn read_response(&mut self, id: u64) -> Value {
         loop {
@@ -260,6 +274,51 @@ async fn call(session: &mut Session, name: &str, arguments: Value) -> Value {
             Some(json!({"name": name, "arguments": arguments})),
         )
         .await
+}
+
+/// Build the minimal valid arguments for a path-taking tool.
+fn path_args(tool: &str, paths: &[String]) -> Value {
+    if tool == "wit_ask" {
+        json!({"paths": paths, "question": "What is this?"})
+    } else {
+        json!({"paths": paths})
+    }
+}
+
+/// Find an advertised tool entry by name.
+fn find_tool<'a>(tools: &'a [Value], name: &str) -> &'a Value {
+    tools
+        .iter()
+        .find(|tool| tool.get("name") == Some(&json!(name)))
+        .unwrap_or_else(|| panic!("{name} must be advertised"))
+}
+
+/// Sum of `roots[].files` in a preview payload.
+fn root_file_sum(summary: &Value) -> u64 {
+    summary["roots"]
+        .as_array()
+        .expect("preview must carry roots")
+        .iter()
+        .map(|root| root["files"].as_u64().expect("root files count"))
+        .sum()
+}
+
+/// Collect every string value in a JSON tree (for leak assertions).
+fn collect_strings(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(text) => out.push(text.clone()),
+        Value::Array(items) => {
+            for item in items {
+                collect_strings(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values() {
+                collect_strings(item, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Names advertised by `tools/list`, sorted.
@@ -377,6 +436,7 @@ async fn mcp_lists_tools_and_previews_context() {
     );
     let summary: Value = serde_json::from_str(&text).expect("preview text must be a JSON summary");
     for key in [
+        "roots",
         "files",
         "tree",
         "total_bytes",
@@ -581,7 +641,18 @@ async fn mcp_rejects_invalid_params_and_stays_alive() {
     for (tool, arguments) in [
         ("wit_ask", json!({})),
         ("wit_ask", json!({"question": "What is this?"})),
+        (
+            "wit_ask",
+            json!({"paths": "not-an-array", "question": "What is this?"}),
+        ),
+        (
+            "wit_ask",
+            json!({"paths": [42], "question": "What is this?"}),
+        ),
         ("wit_context_preview", json!({})),
+        ("wit_context_preview", json!({"paths": "not-an-array"})),
+        ("wit_list_models", json!({})),
+        ("wit_list_models", json!({"provider": 7})),
     ] {
         let response = call(&mut session, tool, arguments).await;
         assert!(
@@ -597,6 +668,39 @@ async fn mcp_rejects_invalid_params_and_stays_alive() {
             text.to_lowercase()
                 .contains("failed to deserialize parameters"),
             "{tool} error must name the deserialization failure, got: {text}"
+        );
+    }
+
+    // Unknown parameter names are rejected too, so a typo (`path` instead of
+    // `paths`, `providers` instead of `provider`) cannot be silently ignored.
+    for (tool, arguments) in [
+        (
+            "wit_ask",
+            json!({"paths": [fixture.target.to_string_lossy()], "question": "q", "path": "typo"}),
+        ),
+        (
+            "wit_context_preview",
+            json!({"paths": [fixture.target.to_string_lossy()], "tree": true}),
+        ),
+        (
+            "wit_list_models",
+            json!({"provider": "ollama", "refresh": false, "extra": 1}),
+        ),
+        ("wit_list_providers", json!({"provider": "ollama"})),
+    ] {
+        let response = call(&mut session, tool, arguments).await;
+        assert!(
+            response.get("error").is_none(),
+            "{tool} with an unknown field must be a tool-level error, not a protocol error: {response}"
+        );
+        assert!(
+            is_tool_error(&response),
+            "{tool} with an unknown field must set isError: {response}"
+        );
+        let text = tool_text(&response);
+        assert!(
+            text.contains("unknown field"),
+            "{tool} must name the unknown field, got: {text}"
         );
     }
 
@@ -647,4 +751,526 @@ async fn mcp_ask_without_provider_reports_clean_error() {
     );
 
     session.close().await;
+}
+
+#[tokio::test]
+async fn mcp_rejects_path_caps_and_missing_paths() {
+    let fixture = Fixture::empty_config();
+    let mut session = spawn(&fixture.config, fixture.cwd()).await;
+    handshake(&mut session).await;
+
+    let too_long = "a".repeat(32_769);
+    let missing = fixture
+        .dir
+        .path()
+        .join("nope.txt")
+        .to_string_lossy()
+        .into_owned();
+    let cases: [(&str, Vec<String>, &str); 4] = [
+        ("too-long", vec![too_long], "too long"),
+        ("empty", vec![String::new()], "must not be empty"),
+        ("nul", vec!["bad\0path".to_string()], "NUL"),
+        ("missing", vec![missing], "does not exist"),
+    ];
+
+    for (label, paths, needle) in cases {
+        for tool in ["wit_ask", "wit_context_preview"] {
+            let response = call(&mut session, tool, path_args(tool, &paths)).await;
+            assert!(
+                response.get("error").is_none(),
+                "{tool}/{label} must be a tool-level error, not a protocol error: {response}"
+            );
+            assert!(
+                is_tool_error(&response),
+                "{tool}/{label} must set isError: {response}"
+            );
+            let text = tool_text(&response);
+            assert!(
+                text.contains(needle),
+                "{tool}/{label} error must contain {needle:?}, got: {text}"
+            );
+        }
+    }
+
+    // The count cap is exact: 1000 accepted (all duplicates collapse to one
+    // root), 1001 rejected before any walk or provider work.
+    let at_cap = vec![fixture.target.to_string_lossy().into_owned(); 1000];
+    let response = call(
+        &mut session,
+        "wit_context_preview",
+        path_args("wit_context_preview", &at_cap),
+    )
+    .await;
+    assert!(
+        !is_tool_error(&response),
+        "exactly 1000 paths must be accepted: {response}"
+    );
+    let summary: Value = serde_json::from_str(&tool_text(&response)).expect("preview JSON");
+    assert_eq!(summary["roots"].as_array().expect("roots").len(), 1);
+    assert_eq!(summary["files"].as_array().expect("files").len(), 1);
+
+    let over_cap = vec![fixture.target.to_string_lossy().into_owned(); 1001];
+    for tool in ["wit_ask", "wit_context_preview"] {
+        let response = call(&mut session, tool, path_args(tool, &over_cap)).await;
+        assert!(
+            response.get("error").is_none(),
+            "{tool} over the cap must be a tool-level error: {response}"
+        );
+        assert!(is_tool_error(&response), "{tool} over the cap: {response}");
+        let text = tool_text(&response);
+        assert!(text.contains("too many paths"), "{text}");
+        assert!(text.contains("1000"), "cap must be named, got: {text}");
+    }
+
+    // The server survived every invalid selection.
+    let names = list_tool_names(&mut session).await;
+    let mut expected: Vec<String> = EXPECTED_TOOLS.iter().map(ToString::to_string).collect();
+    expected.sort();
+    assert_eq!(names, expected, "server must stay alive after path errors");
+
+    session.close().await;
+}
+
+#[tokio::test]
+async fn mcp_context_preview_reports_roots_and_unique_paths() {
+    let fixture = Fixture::empty_config();
+    let root_a = fixture.dir.path().join("rootA");
+    let root_b = fixture.dir.path().join("rootB");
+    std::fs::create_dir_all(&root_a).expect("create rootA");
+    std::fs::create_dir_all(&root_b).expect("create rootB");
+    let sentinel_a = "export const alpha = 'SENTINEL-ROOT-A';\n";
+    let sentinel_b = "export const beta = 'SENTINEL-ROOT-B';\n";
+    std::fs::write(root_a.join("index.ts"), sentinel_a).expect("write rootA/index.ts");
+    std::fs::write(root_b.join("index.ts"), sentinel_b).expect("write rootB/index.ts");
+
+    let mut session = spawn(&fixture.config, fixture.cwd()).await;
+    handshake(&mut session).await;
+
+    let response = call(
+        &mut session,
+        "wit_context_preview",
+        json!({"paths": [root_a.to_string_lossy(), root_b.to_string_lossy()]}),
+    )
+    .await;
+    assert!(
+        response.get("error").is_none(),
+        "preview must not be a protocol error: {response}"
+    );
+    assert!(
+        !is_tool_error(&response),
+        "two existing roots must preview cleanly: {response}"
+    );
+    let text = tool_text(&response);
+    let summary: Value = serde_json::from_str(&text).expect("preview text must be JSON");
+
+    let roots = summary
+        .get("roots")
+        .and_then(Value::as_array)
+        .expect("preview must carry a roots manifest");
+    assert_eq!(roots.len(), 2, "both roots must be listed: {summary}");
+    assert_eq!(
+        roots[0],
+        json!({"name": "rootA", "kind": "directory", "files": 1})
+    );
+    assert_eq!(
+        roots[1],
+        json!({"name": "rootB", "kind": "directory", "files": 1})
+    );
+
+    let files = summary["files"]
+        .as_array()
+        .expect("preview files must be an array");
+    let paths: Vec<&str> = files
+        .iter()
+        .map(|file| {
+            file.get("path")
+                .and_then(Value::as_str)
+                .expect("every file needs a string path")
+        })
+        .collect();
+    assert_eq!(
+        paths,
+        vec!["rootA/index.ts", "rootB/index.ts"],
+        "same relative name must stay distinguishable"
+    );
+    let tree = summary["tree"].as_str().expect("tree must be a string");
+    assert!(
+        tree.contains("rootA/") && tree.contains("rootB/"),
+        "tree must group by root: {tree}"
+    );
+    assert_eq!(
+        root_file_sum(&summary),
+        files.len() as u64,
+        "every walked file must be attributed to exactly one root"
+    );
+
+    // No absolute path and no file body may reach the payload.
+    let mut strings = Vec::new();
+    collect_strings(&summary, &mut strings);
+    let absolute = fixture.dir.path().to_string_lossy().into_owned();
+    for value in &strings {
+        assert!(
+            !value.contains(absolute.as_str()),
+            "preview must never leak absolute paths: {value:?}"
+        );
+        assert!(
+            !value.contains("SENTINEL-ROOT-A") && !value.contains("SENTINEL-ROOT-B"),
+            "preview must never leak file contents: {value:?}"
+        );
+    }
+
+    // A single-root direct file keeps its plain root label and path.
+    let response = call(
+        &mut session,
+        "wit_context_preview",
+        json!({"paths": [fixture.target.to_string_lossy()]}),
+    )
+    .await;
+    let summary: Value = serde_json::from_str(&tool_text(&response)).expect("preview JSON");
+    assert_eq!(
+        summary["roots"],
+        json!([{"name": "a.txt", "kind": "file", "files": 1}])
+    );
+    assert_eq!(summary["files"][0]["path"], "a.txt");
+    assert_eq!(root_file_sum(&summary), 1);
+
+    // Colliding root basenames are parent-qualified by the core renderer, and
+    // the preview must carry those exact labels.
+    let team_a = fixture.dir.path().join("teamA").join("proj");
+    let team_b = fixture.dir.path().join("teamB").join("proj");
+    std::fs::create_dir_all(&team_a).expect("create teamA/proj");
+    std::fs::create_dir_all(&team_b).expect("create teamB/proj");
+    std::fs::write(team_a.join("index.ts"), "a\n").expect("write teamA index");
+    std::fs::write(team_b.join("index.ts"), "b\n").expect("write teamB index");
+    let response = call(
+        &mut session,
+        "wit_context_preview",
+        json!({"paths": [team_a.to_string_lossy(), team_b.to_string_lossy()]}),
+    )
+    .await;
+    let summary: Value = serde_json::from_str(&tool_text(&response)).expect("preview JSON");
+    assert_eq!(
+        summary["roots"],
+        json!([
+            {"name": "teamA/proj", "kind": "directory", "files": 1},
+            {"name": "teamB/proj", "kind": "directory", "files": 1}
+        ]),
+        "colliding basenames must use the parent-qualified labels: {summary}"
+    );
+    assert_eq!(
+        summary["files"]
+            .as_array()
+            .expect("files array")
+            .iter()
+            .map(|file| file["path"].as_str().expect("path"))
+            .collect::<Vec<_>>(),
+        vec!["teamA/proj/index.ts", "teamB/proj/index.ts"]
+    );
+    assert_eq!(
+        root_file_sum(&summary),
+        summary["files"].as_array().expect("files").len() as u64
+    );
+
+    // `.` and `..` spellings of the same root collapse to one walk.
+    let plain = root_a.to_string_lossy().into_owned();
+    let dotted = format!("{plain}/./");
+    let parented = format!("{plain}/../rootA");
+    let response = call(
+        &mut session,
+        "wit_context_preview",
+        json!({"paths": [plain, dotted, parented]}),
+    )
+    .await;
+    let summary: Value = serde_json::from_str(&tool_text(&response)).expect("preview JSON");
+    assert_eq!(
+        summary["roots"],
+        json!([{"name": "rootA", "kind": "directory", "files": 1}]),
+        "repeated spellings must collapse: {summary}"
+    );
+    assert_eq!(root_file_sum(&summary), 1);
+
+    session.close().await;
+}
+
+#[tokio::test]
+async fn mcp_tool_schemas_document_optional_params() {
+    let fixture = Fixture::empty_config();
+    let mut session = spawn(&fixture.config, fixture.cwd()).await;
+    handshake(&mut session).await;
+
+    let response = session.request("tools/list", Some(json!({}))).await;
+    let tools = response
+        .pointer("/result/tools")
+        .and_then(Value::as_array)
+        .expect("tools/list must carry tools");
+    let ask = find_tool(tools, "wit_ask");
+    assert!(
+        ask["description"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty()),
+        "tool needs a description: {ask}"
+    );
+    let schema = &ask["inputSchema"];
+    let required = schema["required"]
+        .as_array()
+        .expect("wit_ask schema needs a required list");
+    let mut required: Vec<&str> = required.iter().filter_map(Value::as_str).collect();
+    required.sort_unstable();
+    assert_eq!(
+        required,
+        vec!["paths", "question"],
+        "provider/model must stay optional: {schema}"
+    );
+    assert_eq!(schema["properties"]["paths"]["type"], "array");
+    assert_eq!(schema["properties"]["paths"]["items"]["type"], "string");
+    for optional in ["provider", "model"] {
+        assert!(
+            schema["properties"].get(optional).is_some(),
+            "wit_ask schema must document {optional}: {schema}"
+        );
+        assert!(
+            !required.contains(&optional),
+            "{optional} must stay optional: {schema}"
+        );
+        let kind = &schema["properties"][optional]["type"];
+        assert!(
+            kind == "string"
+                || kind
+                    .as_array()
+                    .is_some_and(|values| values.contains(&json!("string"))),
+            "{optional} must be a string: {schema}"
+        );
+    }
+    assert_eq!(
+        schema["additionalProperties"],
+        json!(false),
+        "unknown parameters must be rejected by the schema: {schema}"
+    );
+
+    let preview = find_tool(tools, "wit_context_preview");
+    let schema = &preview["inputSchema"];
+    let required: Vec<&str> = schema["required"]
+        .as_array()
+        .expect("preview schema needs a required list")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(required, vec!["paths"], "{schema}");
+    assert_eq!(schema["additionalProperties"], json!(false), "{schema}");
+
+    let models = find_tool(tools, "wit_list_models");
+    let schema = &models["inputSchema"];
+    assert_eq!(schema["properties"]["refresh"]["type"], "boolean");
+    assert_eq!(schema["properties"]["refresh"]["default"], json!(false));
+    let required: Vec<&str> = schema["required"]
+        .as_array()
+        .expect("wit_list_models schema needs a required list")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(required, vec!["provider"], "{schema}");
+
+    let providers = find_tool(tools, "wit_list_providers");
+    let schema = &providers["inputSchema"];
+    assert_eq!(
+        schema["additionalProperties"],
+        json!(false),
+        "the no-argument tool must also reject unknown parameters: {schema}"
+    );
+
+    session.close().await;
+}
+
+#[tokio::test]
+async fn mcp_ask_dead_endpoint_is_a_provider_tool_error() {
+    let port = dead_loopback_port();
+    let fixture = Fixture::dead_provider(port);
+    let mut session = spawn(&fixture.config, fixture.cwd()).await;
+    handshake(&mut session).await;
+
+    let response = call(
+        &mut session,
+        "wit_ask",
+        json!({
+            "paths": [fixture.target.to_string_lossy()],
+            "question": "What is this?",
+        }),
+    )
+    .await;
+    assert!(
+        response.get("error").is_none(),
+        "a transport failure must be a tool-level error, not a protocol error: {response}"
+    );
+    assert!(
+        is_tool_error(&response),
+        "a transport failure must set isError: {response}"
+    );
+    let text = tool_text(&response);
+    assert!(
+        text.to_lowercase().contains("provider"),
+        "the error must be labelled as a provider failure, got: {text}"
+    );
+    assert!(
+        text.to_lowercase().contains("connection")
+            || text.to_lowercase().contains("timed out")
+            || text.to_lowercase().contains("request failed"),
+        "the error must describe the transport failure, got: {text}"
+    );
+
+    // The server survived the failed provider call.
+    let names = list_tool_names(&mut session).await;
+    let mut expected: Vec<String> = EXPECTED_TOOLS.iter().map(ToString::to_string).collect();
+    expected.sort();
+    assert_eq!(
+        names, expected,
+        "server must stay alive after a provider error"
+    );
+
+    session.close().await;
+}
+
+#[tokio::test]
+async fn mcp_survives_a_malformed_json_frame() {
+    let fixture = Fixture::empty_config();
+    let mut session = spawn(&fixture.config, fixture.cwd()).await;
+    handshake(&mut session).await;
+
+    // An unparseable JSON-RPC frame is a protocol-level event: rmcp may drop
+    // it without a reply. Either way the server must stay alive and every
+    // stdout line must remain a JSON-RPC object (the Session validates that).
+    session
+        .write_raw("{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"tools/call\",\"params\":")
+        .await;
+
+    let names = list_tool_names(&mut session).await;
+    let mut expected: Vec<String> = EXPECTED_TOOLS.iter().map(ToString::to_string).collect();
+    expected.sort();
+    assert_eq!(
+        names, expected,
+        "server must stay alive after a malformed frame"
+    );
+
+    session.close().await;
+}
+
+#[tokio::test]
+async fn mcp_handles_omitted_and_non_object_arguments() {
+    let fixture = Fixture::empty_config();
+    let mut session = spawn(&fixture.config, fixture.cwd()).await;
+    handshake(&mut session).await;
+
+    // `arguments` may be omitted (or null): rmcp treats it as `{}` and a
+    // no-parameter tool runs normally.
+    for params in [
+        json!({"name": "wit_list_providers"}),
+        json!({"name": "wit_list_providers", "arguments": null}),
+    ] {
+        let response = session.request("tools/call", Some(params)).await;
+        assert!(
+            response.get("error").is_none(),
+            "omitted/null arguments must not be a protocol error: {response}"
+        );
+        assert!(
+            !is_tool_error(&response),
+            "wit_list_providers must accept omitted/null arguments: {response}"
+        );
+        let text = tool_text(&response);
+        let value: Value = serde_json::from_str(&text).expect("providers JSON");
+        assert!(value.is_array(), "providers must be an array: {value}");
+    }
+
+    // A tool with required params sees omitted arguments as a tool-level
+    // deserialization error, not a protocol error.
+    let response = session
+        .request("tools/call", Some(json!({"name": "wit_context_preview"})))
+        .await;
+    assert!(
+        response.get("error").is_none(),
+        "omitted arguments for a required-param tool must be a tool-level error: {response}"
+    );
+    assert!(is_tool_error(&response), "{response}");
+    assert!(
+        tool_text(&response).contains("missing field"),
+        "the error must name the missing field: {response}"
+    );
+
+    // A non-object `arguments` value is rejected by the transport as a
+    // JSON-RPC protocol error; the tool handler never runs.
+    let response = session
+        .request(
+            "tools/call",
+            Some(json!({"name": "wit_list_providers", "arguments": "not-an-object"})),
+        )
+        .await;
+    assert!(
+        response.get("error").is_some(),
+        "non-object arguments must be a JSON-RPC protocol error: {response}"
+    );
+    assert!(
+        response.get("result").is_none(),
+        "a protocol error must not carry a tool result: {response}"
+    );
+    assert!(
+        response
+            .pointer("/error/code")
+            .and_then(Value::as_i64)
+            .is_some(),
+        "the protocol error must carry a code: {response}"
+    );
+
+    // The server survived both cases.
+    let names = list_tool_names(&mut session).await;
+    let mut expected: Vec<String> = EXPECTED_TOOLS.iter().map(ToString::to_string).collect();
+    expected.sort();
+    assert_eq!(
+        names, expected,
+        "server must stay alive after omitted and non-object arguments"
+    );
+
+    session.close().await;
+}
+
+#[tokio::test]
+async fn mcp_startup_errors_keep_stdout_protocol_only() {
+    let bin = env!("CARGO_BIN_EXE_what-is-this-mcp");
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let config = dir.path().join("bad.toml");
+    std::fs::write(&config, "version = [[[\n").expect("write invalid config");
+
+    let output = Command::new(bin)
+        .arg("--config")
+        .arg(&config)
+        .env_remove("WIT_CONFIG_DIR")
+        .output()
+        .await
+        .expect("run what-is-this-mcp");
+    assert_eq!(output.status.code(), Some(1), "startup failure exits 1");
+    assert!(
+        output.stdout.is_empty(),
+        "stdout must stay protocol-only, got: {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("error:"),
+        "diagnostics must go to stderr, got: {stderr:?}"
+    );
+
+    let output = Command::new(bin)
+        .arg("--bogus")
+        .env_remove("WIT_CONFIG_DIR")
+        .output()
+        .await
+        .expect("run what-is-this-mcp with a bad argument");
+    assert_eq!(output.status.code(), Some(1), "bad arguments exit 1");
+    assert!(
+        output.stdout.is_empty(),
+        "stdout must stay protocol-only, got: {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("unexpected argument"),
+        "the argument error must be on stderr, got: {stderr:?}"
+    );
 }

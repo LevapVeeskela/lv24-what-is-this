@@ -10,10 +10,26 @@
 //!
 //! [`wit_ask`](ask_tool) and [`context_preview_tool`] return **summaries**
 //! only: per-file accounting (`ContextFile`), byte/token totals and the
-//! truncation flag. The assembled prompt (`ContextBundle::text`) and the
-//! tree beyond the preview are never serialized here — agents must not pay
-//! for the files twice. In particular, never add
-//! `serde_json::to_value(&bundle)`.
+//! truncation flag. The preview also returns the selection manifest as a
+//! `roots` array (display name, kind and file count per selected root), so
+//! an agent can map a root-attributed path back to its selection. The
+//! assembled prompt (`ContextBundle::text`) and the tree beyond the preview
+//! are never serialized here — agents must not pay for the files twice. In
+//! particular, never add `serde_json::to_value(&bundle)`.
+//!
+//! Every tool validates its selected paths before walking or resolving a
+//! provider: at most [`MAX_SELECTED_PATHS`] paths, at most
+//! [`MAX_SELECTED_PATH_LEN`] UTF-8 bytes each, no NUL bytes, and every path
+//! must exist as a file, directory or symlink. Rejections are clean tool
+//! errors, so a malformed selection cannot start a walk or a provider call.
+//! Relative paths resolve against the server's working directory, exactly
+//! like the CLI.
+//!
+//! [`wit_ask`](ask_tool) also puts a [`STREAM_TOTAL_TIMEOUT`] backstop around
+//! the whole collected provider stream: the transport fails a silent stream
+//! after its 120 s idle read timeout, and the backstop bounds a provider that
+//! trickles bytes forever. On expiry the stream task is aborted and the tool
+//! returns a provider error instead of holding the MCP turn open.
 //!
 //! Key state is resolved through core [`resolve_api_key`](wit_core::resolve_api_key)
 //! over a [`KeyringStore`](wit_core::KeyringStore); values are never exposed,
@@ -33,20 +49,43 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::HashSet;
 use std::env;
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use schemars::JsonSchema;
 use serde::Deserialize;
 use tokio::sync::mpsc;
 use wit_core::{
     ApiKeySource, ChatEvent, ChatRequest, Config, ContextBundle, KEYRING_SERVICE, KeyringStore,
-    ProviderClient, ProviderConfig, ProviderKind, SecretStore, SecretString, Usage, WitError,
-    assemble, build_messages, list_models_cached, resolve_api_key as core_resolve_api_key, walk,
+    ProviderClient, ProviderConfig, ProviderKind, SecretStore, SecretString, Usage, WalkResult,
+    WitError, assemble, build_messages, list_models_cached,
+    resolve_api_key as core_resolve_api_key, walk,
 };
 
 use crate::server::AppContext;
+
+/// Maximum number of selected paths accepted by one tool call.
+///
+/// Reuses the launch-request contract cap
+/// ([`wit_contract::request::MAX_REQUEST_PATHS`]) so the CLI, the GUI request
+/// files and the MCP tools agree on how large one selection may be.
+const MAX_SELECTED_PATHS: usize = wit_contract::request::MAX_REQUEST_PATHS;
+
+/// Maximum UTF-8 byte length of one selected path.
+///
+/// Reuses the launch-request contract cap
+/// ([`wit_contract::request::MAX_PATH_LEN`]), which keeps a hostile or buggy
+/// client from sending a megabyte-long path.
+const MAX_SELECTED_PATH_LEN: usize = wit_contract::request::MAX_PATH_LEN;
+
+/// Total wall-clock cap for one collected `wit_ask` stream.
+///
+/// Matches the CLI `ask` backstop. The transport's 120 s idle read timeout
+/// already fails a silent stream; this outer limit also bounds a provider
+/// that keeps trickling bytes without ever finishing.
+const STREAM_TOTAL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// Env var disabling OS-keychain access: a test/CI seam shared with `wit-cli`.
 ///
@@ -68,7 +107,12 @@ fn keyring_disabled() -> bool {
 }
 
 /// Parameters of the `wit_ask` tool.
+///
+/// Unknown fields are rejected (`deny_unknown_fields`) so a typo such as
+/// `path` instead of `paths` is a clean tool error, not a silently ignored
+/// argument.
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AskParams {
     /// Files or directories to ask about.
     pub paths: Vec<String>,
@@ -84,6 +128,7 @@ pub struct AskParams {
 
 /// Parameters of the `wit_list_models` tool.
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ListModelsParams {
     /// Provider id.
     pub provider: String,
@@ -92,8 +137,18 @@ pub struct ListModelsParams {
     pub refresh: bool,
 }
 
+/// Parameters of the `wit_list_providers` tool: none.
+///
+/// An explicit empty struct (rather than no `Parameters` extractor) keeps the
+/// tool schema strict: unknown arguments are rejected instead of silently
+/// ignored, matching the other tools.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ListProvidersParams {}
+
 /// Parameters of the `wit_context_preview` tool.
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct PreviewParams {
     /// Files or directories to preview.
     pub paths: Vec<String>,
@@ -104,6 +159,9 @@ pub struct PreviewParams {
 /// and concatenate the answer. Returns `{answer, provider, model, usage,
 /// context}` where `context` is a summary, never file contents.
 pub async fn ask_tool(app: &AppContext, params: AskParams) -> Result<String, String> {
+    // Validate the selection before provider resolution: a bad path is an
+    // input error regardless of how the provider is configured.
+    let selections = validate_selected_paths(&params.paths)?;
     let config = &app.config;
     let (provider_id, pcfg) = match params.provider.as_deref() {
         Some(id) => lookup_provider(config, id),
@@ -129,7 +187,7 @@ pub async fn ask_tool(app: &AppContext, params: AskParams) -> Result<String, Str
 
     let bundle = build_bundle(
         config,
-        &params.paths,
+        &selections,
         pcfg.context_window,
         pcfg.max_output_tokens,
     )?;
@@ -212,12 +270,17 @@ pub async fn list_models_tool(
     serde_json::to_string(&ids).map_err(|err| err.to_string())
 }
 
-/// Preview the context for the selected paths: per-file include/skip reasons
-/// plus tree, byte/token totals and the truncation flag. Never file contents.
+/// Preview the context for the selected paths: the selection manifest
+/// (`roots`), per-file include/skip reasons, the tree, byte/token totals and
+/// the truncation flag. Never file contents or absolute paths.
 pub fn context_preview_tool(app: &AppContext, params: PreviewParams) -> Result<String, String> {
+    let selections = validate_selected_paths(&params.paths)?;
+    let walked = walk(&selections, &app.config.context).map_err(|err| err.to_string())?;
     // Provider-independent: no context-window budget, only the byte cap.
-    let bundle = build_bundle(&app.config, &params.paths, None, 0)?;
+    let bundle = assemble(&walked, &app.config.context, None, 0).map_err(|err| err.to_string())?;
+    let roots = root_summaries(&walked, &bundle)?;
     serde_json::to_string(&serde_json::json!({
+        "roots": roots,
         "files": bundle.files,
         "tree": bundle.tree,
         "total_bytes": bundle.total_bytes,
@@ -323,17 +386,259 @@ fn provider_kind_label(kind: &ProviderKind) -> &'static str {
     }
 }
 
-/// Walk the selections and assemble the prompt under the provider budget.
+/// Validate the selected paths of one tool call before any walk or provider
+/// resolution.
+///
+/// Rules reuse the launch-request contract: at least one path, at most
+/// [`MAX_SELECTED_PATHS`] paths, at most [`MAX_SELECTED_PATH_LEN`] UTF-8
+/// bytes per path, no NUL bytes, and every path must resolve to a file, a
+/// directory or a symlink. A directly selected symlink is allowed; a symlink
+/// inside a selected directory (or alongside a usable root) is listed as
+/// `skipped: symlink`, while a selection of only symlinks has no usable
+/// context, exactly as the CLI behaves. Repeated paths are collapsed (first
+/// occurrence wins) after lexical normalization, so one selection cannot
+/// multiply a directory walk by repeating the same root in another spelling.
+/// Relative paths resolve against the server's working directory, exactly
+/// like the CLI.
+fn validate_selected_paths(paths: &[String]) -> Result<Vec<PathBuf>, String> {
+    if paths.is_empty() {
+        return Err("paths must contain at least one file or directory".to_string());
+    }
+    if paths.len() > MAX_SELECTED_PATHS {
+        return Err(format!(
+            "too many paths: {} selected, maximum is {MAX_SELECTED_PATHS}",
+            paths.len()
+        ));
+    }
+    let mut selections = Vec::with_capacity(paths.len());
+    let mut seen: HashSet<PathBuf> = HashSet::with_capacity(paths.len());
+    for raw in paths {
+        if raw.is_empty() {
+            return Err("path must not be empty".to_string());
+        }
+        // `String::len` is the UTF-8 byte length, the same unit as the
+        // contract cap.
+        if raw.len() > MAX_SELECTED_PATH_LEN {
+            return Err(format!(
+                "path is too long: {} bytes, maximum is {MAX_SELECTED_PATH_LEN}",
+                raw.len()
+            ));
+        }
+        if raw.contains('\0') {
+            return Err("path must not contain a NUL byte".to_string());
+        }
+        let path = PathBuf::from(raw);
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => {
+                let kind = metadata.file_type();
+                if !(kind.is_file() || kind.is_dir() || kind.is_symlink()) {
+                    // Sockets, FIFOs and device nodes are not selections:
+                    // walking or reading them can block or never terminate.
+                    return Err(format!(
+                        "path is not a file or directory: {}",
+                        one_line(raw)
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(format!("path does not exist: {}", one_line(raw)));
+            }
+            Err(err) => {
+                return Err(format!(
+                    "cannot access path {}: {}",
+                    one_line(raw),
+                    one_line(&err.to_string())
+                ));
+            }
+        }
+        if !seen.insert(dedupe_key(&path)) {
+            continue;
+        }
+        selections.push(path);
+    }
+    Ok(selections)
+}
+
+/// Lexical dedupe key for a selected path.
+///
+/// Makes the path absolute, resolves `.` and `..` components lexically (no
+/// filesystem access, so a symlink and its target stay distinct) and
+/// case-folds on Windows and macOS, where the default filesystems are
+/// case-insensitive. Two spellings of the same root are then walked once.
+fn dedupe_key(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    fold_case(normalize_lexically(&absolute))
+}
+
+/// Resolve `.` and `..` components without touching the filesystem.
+///
+/// `..` pops the previous normal component; at a filesystem root it is a
+/// no-op (the OS resolves it the same way). Leading `..` components of a
+/// still-relative path are preserved, so the fallback key stays honest.
+fn normalize_lexically(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match normalized.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    normalized.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => normalized.push(component.as_os_str()),
+            },
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+/// Case-fold a dedupe key on case-insensitive default filesystems.
+#[cfg(any(windows, target_os = "macos"))]
+fn fold_case(path: PathBuf) -> PathBuf {
+    PathBuf::from(path.to_string_lossy().to_lowercase())
+}
+
+/// Case-sensitive filesystems keep the path as-is.
+#[cfg(not(any(windows, target_os = "macos")))]
+fn fold_case(path: PathBuf) -> PathBuf {
+    path
+}
+
+/// Render client-supplied text on one line for a tool error.
+///
+/// Escapes ASCII/C1 controls (`\n`, `\r`, `\t`, every other control as
+/// `\u{..}`, which covers the ANSI ESC prefix and DEL) and the common bidi,
+/// zero-width and line/paragraph-separator characters, so a crafted path
+/// cannot inject extra lines, ANSI sequences or direction overrides into an
+/// MCP error. Printable non-ASCII text stays readable.
+fn one_line(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if ch.is_control() || is_display_control(ch) => {
+                out.push_str(&format!("\\u{{{:x}}}", ch as u32));
+            }
+            ch => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Format/separator characters that can split a line or spoof direction.
+fn is_display_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{2028}'
+            | '\u{2029}'
+            | '\u{ad}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}'
+    )
+}
+
+/// Walk the validated selections and assemble the prompt under the provider
+/// budget.
 fn build_bundle(
     config: &Config,
-    paths: &[String],
+    selections: &[PathBuf],
     context_window: Option<u32>,
     max_output_tokens: u32,
 ) -> Result<ContextBundle, String> {
-    let selections: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
-    let walked = walk(&selections, &config.context).map_err(|err| err.to_string())?;
+    let walked = walk(selections, &config.context).map_err(|err| err.to_string())?;
     assemble(&walked, &config.context, context_window, max_output_tokens)
         .map_err(|err| err.to_string())
+}
+
+/// One `- <name> (<kind>)` line of the assembled context's `## Selected`
+/// manifest.
+#[derive(Debug, PartialEq, Eq)]
+struct ManifestRoot {
+    /// Root display label: the basename, parent-qualified when basenames
+    /// collide, then ` (2)`, ` (3)` on residual collisions.
+    name: String,
+    /// `file` or `directory` (the manifest keeps the core classification).
+    kind: String,
+}
+
+/// Selection manifest for the preview: each selected root with the display
+/// name the core renderer uses, its kind and the number of walked files
+/// attributed to it.
+///
+/// The names are read back from the `## Selected` section the core renderer
+/// produced, so they cannot drift from the `ContextFile::path` prefixes
+/// (basename, parent-qualified on collisions, ` (2)` on residual collisions).
+/// Only that manifest section is parsed; the rest of the prompt, including
+/// every file body, never enters the payload.
+fn root_summaries(
+    walked: &WalkResult,
+    bundle: &ContextBundle,
+) -> Result<Vec<serde_json::Value>, String> {
+    let manifest = parse_manifest(&bundle.text)?;
+    if manifest.len() != walked.roots.len() {
+        return Err(format!(
+            "internal error: context manifest lists {} roots for {} selected paths",
+            manifest.len(),
+            walked.roots.len()
+        ));
+    }
+    let mut counts = vec![0usize; walked.roots.len()];
+    for attribution in walked.root_attribution().into_iter().flatten() {
+        counts[attribution.root] += 1;
+    }
+    Ok(manifest
+        .into_iter()
+        .enumerate()
+        .map(|(index, root)| {
+            serde_json::json!({
+                "name": root.name,
+                "kind": root.kind,
+                "files": counts[index],
+            })
+        })
+        .collect())
+}
+
+/// Parse the `## Selected` manifest that starts every assembled context.
+///
+/// The renderer emits `## Selected\n- <name> (<kind>)\n…\n\n## Tree\n`.
+/// Labels are sanitized upstream, so a root name can never contain a raw
+/// newline or forge the tree header; the first `\n\n## Tree\n` therefore
+/// always ends the manifest.
+fn parse_manifest(text: &str) -> Result<Vec<ManifestRoot>, String> {
+    let manifest = text
+        .split_once("\n\n## Tree\n")
+        .map(|(manifest, _)| manifest)
+        .ok_or_else(|| "internal error: context bundle has no tree section".to_string())?;
+    let mut roots = Vec::new();
+    for line in manifest.lines() {
+        if line == "## Selected" {
+            continue;
+        }
+        let entry = line
+            .strip_prefix("- ")
+            .ok_or_else(|| "internal error: malformed context manifest entry".to_string())?;
+        let (name, kind) = entry
+            .rsplit_once(" (")
+            .ok_or_else(|| "internal error: context manifest entry has no root kind".to_string())?;
+        let kind = kind.strip_suffix(')').ok_or_else(|| {
+            "internal error: context manifest root kind is not closed".to_string()
+        })?;
+        roots.push(ManifestRoot {
+            name: name.to_string(),
+            kind: kind.to_string(),
+        });
+    }
+    if roots.is_empty() {
+        return Err("internal error: context manifest lists no roots".to_string());
+    }
+    Ok(roots)
 }
 
 /// Summary of an assembled bundle: per-file accounting plus totals, never
@@ -365,16 +670,87 @@ async fn collect_answer(
     client: ProviderClient,
     req: ChatRequest,
 ) -> wit_core::Result<(String, Option<Usage>)> {
+    collect_answer_within(client, req, STREAM_TOTAL_TIMEOUT).await
+}
+
+/// [`collect_answer`] with an explicit total wall-clock limit.
+///
+/// Split out so a test can use a short limit instead of waiting 30 minutes.
+/// On expiry the stream task is aborted, the receiver is dropped and the call
+/// returns a provider error; it never waits for the provider to finish. The
+/// final task join is bounded by the same deadline, so a task that closes its
+/// channel early and then stalls cannot hold the call past the limit.
+async fn collect_answer_within(
+    client: ProviderClient,
+    req: ChatRequest,
+    limit: Duration,
+) -> wit_core::Result<(String, Option<Usage>)> {
     let (tx, mut rx) = mpsc::channel::<wit_core::Result<ChatEvent>>(32);
     let task = tokio::spawn(async move { client.stream_chat(req, tx).await });
+    let deadline_at = tokio::time::Instant::now() + limit;
+    let deadline = tokio::time::sleep_until(deadline_at);
+    tokio::pin!(deadline);
     let mut text = String::new();
     let mut usage = None;
-    while let Some(event) = rx.recv().await {
-        absorb(event?, &mut text, &mut usage);
+    loop {
+        tokio::select! {
+            _ = &mut deadline => {
+                task.abort();
+                // Reap the aborted task so it cannot linger detached.
+                let _ = task.await;
+                return Err(stream_timeout_error(limit));
+            }
+            event = rx.recv() => {
+                let Some(event) = event else { break };
+                match event {
+                    Ok(event) => absorb(event, &mut text, &mut usage),
+                    Err(err) => {
+                        // Do not leave a task that reported an error running.
+                        task.abort();
+                        let _ = task.await;
+                        return Err(err);
+                    }
+                }
+            }
+        }
     }
-    task.await
-        .map_err(|err| WitError::Provider(format!("chat task failed: {err}")))??;
-    Ok((text, usage))
+    let abort = task.abort_handle();
+    tokio::select! {
+        // A completed task wins a tie with the deadline; the join itself is
+        // still bounded, so an early channel close cannot bypass the limit.
+        biased;
+        result = task => {
+            result.map_err(|err| WitError::Provider(format!("chat task failed: {err}")))??;
+            Ok((text, usage))
+        }
+        _ = &mut deadline => {
+            abort.abort();
+            Err(stream_timeout_error(limit))
+        }
+    }
+}
+
+/// Provider error for an expired `wit_ask` stream limit.
+fn stream_timeout_error(limit: Duration) -> WitError {
+    WitError::Provider(format!(
+        "chat stream timed out after {}",
+        describe_duration(limit)
+    ))
+}
+
+/// Human-readable duration for the stream-limit error (`30 minutes`,
+/// `1 second`, `200 ms`).
+fn describe_duration(limit: Duration) -> String {
+    let secs = limit.as_secs();
+    if secs >= 60 && secs.is_multiple_of(60) {
+        format!("{} minutes", secs / 60)
+    } else if secs == 1 {
+        "1 second".to_string()
+    } else if secs > 0 {
+        format!("{secs} seconds")
+    } else {
+        format!("{} ms", limit.as_millis())
+    }
 }
 
 #[cfg(test)]
@@ -419,6 +795,283 @@ mod tests {
                 input_tokens: Some(3),
                 output_tokens: Some(2),
             })
+        );
+    }
+
+    #[test]
+    fn selected_paths_are_capped_and_existence_checked() {
+        assert!(
+            validate_selected_paths(&[])
+                .unwrap_err()
+                .contains("at least one"),
+            "an empty selection is an input error"
+        );
+
+        let too_many = vec!["x".to_string(); MAX_SELECTED_PATHS + 1];
+        let error = validate_selected_paths(&too_many).unwrap_err();
+        assert!(error.contains("too many paths"), "{error}");
+        assert!(error.contains(&MAX_SELECTED_PATHS.to_string()), "{error}");
+
+        let too_long = vec!["a".repeat(MAX_SELECTED_PATH_LEN + 1)];
+        let error = validate_selected_paths(&too_long).unwrap_err();
+        assert!(error.contains("too long"), "{error}");
+        assert!(
+            error.contains(&MAX_SELECTED_PATH_LEN.to_string()),
+            "{error}"
+        );
+
+        let error = validate_selected_paths(&[String::new()]).unwrap_err();
+        assert!(error.contains("must not be empty"), "{error}");
+
+        let error = validate_selected_paths(&["bad\0path".to_string()]).unwrap_err();
+        assert!(error.contains("NUL"), "{error}");
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // Exactly the cap is accepted; repeated valid roots collapse to one.
+        let at_cap_path = dir.path().to_string_lossy().into_owned();
+        let at_cap = vec![at_cap_path; MAX_SELECTED_PATHS];
+        let validated = validate_selected_paths(&at_cap).expect("exactly the cap is accepted");
+        assert_eq!(validated.len(), 1, "duplicates collapse after validation");
+
+        let missing = dir.path().join("nope.txt");
+        let error = validate_selected_paths(&[missing.to_string_lossy().into_owned()]).unwrap_err();
+        assert!(error.contains("does not exist"), "{error}");
+
+        // Existing files and directories pass unchanged.
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "hello\n").unwrap();
+        let validated = validate_selected_paths(&[
+            dir.path().to_string_lossy().into_owned(),
+            file.to_string_lossy().into_owned(),
+        ])
+        .expect("existing selections are valid");
+        assert_eq!(validated, vec![dir.path().to_path_buf(), file]);
+
+        // Repeated roots are walked once; the first occurrence wins.
+        let twice = validate_selected_paths(&[
+            dir.path().to_string_lossy().into_owned(),
+            dir.path().to_string_lossy().into_owned(),
+        ])
+        .expect("duplicate roots are valid");
+        assert_eq!(twice, vec![dir.path().to_path_buf()]);
+    }
+
+    #[test]
+    fn duplicate_roots_collapse_case_and_dot_segments() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("rootA");
+        std::fs::create_dir(&root).unwrap();
+        let plain = root.to_string_lossy().into_owned();
+        let dotted = format!("{plain}/./");
+        let parented = format!("{plain}/../rootA");
+
+        let validated = validate_selected_paths(&[plain.clone(), dotted, parented])
+            .expect("spellings of the same root are valid");
+        assert_eq!(
+            validated,
+            vec![root.clone()],
+            "`.` and `..` spellings must collapse to the first selection"
+        );
+
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            let upper = plain.to_uppercase();
+            if upper != plain {
+                let validated = validate_selected_paths(&[plain.clone(), upper])
+                    .expect("case variants are valid on a case-insensitive default filesystem");
+                assert_eq!(
+                    validated,
+                    vec![root.clone()],
+                    "case variants of the same root must collapse"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_and_target_stay_distinct_selections() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let validated = validate_selected_paths(&[
+            target.to_string_lossy().into_owned(),
+            link.to_string_lossy().into_owned(),
+        ])
+        .expect("a symlink and its target are both valid selections");
+        assert_eq!(
+            validated,
+            vec![target, link],
+            "the dedupe key must not resolve symlinks"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_only_selection_is_no_usable_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.txt");
+        std::fs::write(&target, "target\n").unwrap();
+        let link = dir.path().join("link.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let cfg = wit_core::ContextConfig::default();
+        let walked = walk(&[link], &cfg).unwrap();
+        assert_eq!(walked.files.len(), 1);
+        assert_eq!(walked.files[0].status, wit_core::WalkStatus::Symlink);
+        let error = assemble(&walked, &cfg, None, 4_096).unwrap_err();
+        assert!(
+            matches!(error, WitError::NoUsableContext),
+            "a symlink-only selection must have no usable context, got {error}"
+        );
+    }
+
+    #[test]
+    fn tool_error_paths_are_escaped_to_one_line() {
+        let rendered = one_line("bad\npath\r\t\u{1b}[31m\u{202e}txt");
+        for forbidden in ['\n', '\r', '\t', '\u{1b}', '\u{202e}'] {
+            assert!(
+                !rendered.contains(forbidden),
+                "control {forbidden:?} must be escaped: {rendered:?}"
+            );
+        }
+        assert!(rendered.contains("\\n"), "{rendered:?}");
+        assert!(rendered.contains("\\u{1b}"), "{rendered:?}");
+        assert!(
+            rendered.contains("[31m"),
+            "printable text stays: {rendered:?}"
+        );
+
+        let error = validate_selected_paths(&["missing\nfile\u{1b}[31m".to_string()]).unwrap_err();
+        assert!(!error.contains('\n'), "{error:?}");
+        assert!(!error.contains('\u{1b}'), "{error:?}");
+        assert!(error.contains("\\n"), "{error:?}");
+        assert!(error.contains("\\u{1b}"), "{error:?}");
+    }
+
+    #[test]
+    fn manifest_parsing_keeps_root_names_and_kinds() {
+        let roots = parse_manifest(
+            "## Selected\n\
+             - a (directory)\n\
+             - team/proj (2) (file)\n\
+             \n\
+             ## Tree\n\
+             a/\n\
+             \n\
+             ## Files\n",
+        )
+        .expect("a well-formed manifest parses");
+        assert_eq!(
+            roots,
+            vec![
+                ManifestRoot {
+                    name: "a".to_string(),
+                    kind: "directory".to_string(),
+                },
+                ManifestRoot {
+                    name: "team/proj (2)".to_string(),
+                    kind: "file".to_string(),
+                },
+            ]
+        );
+        assert!(parse_manifest("no manifest here").is_err());
+        assert!(parse_manifest("## Selected\n\n## Tree\n").is_err());
+    }
+
+    #[test]
+    fn preview_roots_match_root_attributed_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_a = dir.path().join("rootA");
+        let root_b = dir.path().join("rootB");
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+        std::fs::write(root_a.join("index.ts"), "export const a = 1;\n").unwrap();
+        std::fs::write(root_b.join("index.ts"), "export const b = 2;\n").unwrap();
+        let cfg = wit_core::ContextConfig::default();
+        let walked = walk(&[root_a, root_b], &cfg).unwrap();
+        let bundle = assemble(&walked, &cfg, None, 4_096).unwrap();
+
+        let paths: Vec<&str> = bundle.files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(paths, vec!["rootA/index.ts", "rootB/index.ts"]);
+        let roots = root_summaries(&walked, &bundle).unwrap();
+        assert_eq!(
+            roots,
+            vec![
+                serde_json::json!({"name": "rootA", "kind": "directory", "files": 1}),
+                serde_json::json!({"name": "rootB", "kind": "directory", "files": 1}),
+            ]
+        );
+        // The manifest labels are exactly the path prefixes.
+        for (root, path) in roots.iter().zip(&paths) {
+            let name = root["name"].as_str().unwrap();
+            assert_eq!(*path, format!("{name}/index.ts"));
+        }
+        // Every walked file is attributed to exactly one root.
+        let attributed: u64 = roots
+            .iter()
+            .map(|root| root["files"].as_u64().expect("files count"))
+            .sum();
+        assert_eq!(attributed as usize, bundle.files.len());
+    }
+
+    #[tokio::test]
+    async fn stream_deadline_aborts_a_stalled_provider() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let address = listener.local_addr().expect("local address");
+        // Accept one connection, read the request, never answer: only the
+        // outer stream deadline can end the wait.
+        let _server = std::thread::spawn(move || {
+            let Ok((mut socket, _)) = listener.accept() else {
+                return;
+            };
+            let mut buffer = [0_u8; 1024];
+            loop {
+                match std::io::Read::read(&mut socket, &mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        });
+
+        let cfg = ProviderConfig {
+            kind: ProviderKind::OpenAiCompat,
+            label: "stalled".to_string(),
+            base_url: format!("http://{address}/v1"),
+            model: "m".to_string(),
+            api_key: ApiKeySource::None,
+            context_window: None,
+            max_output_tokens: 8,
+            allow_insecure_http: false,
+            headers: std::collections::BTreeMap::new(),
+        };
+        let client = ProviderClient::build(&cfg, None).expect("client builds");
+        let req = ChatRequest {
+            model: "m".to_string(),
+            messages: Vec::new(),
+            max_output_tokens: 8,
+            reasoning_effort: None,
+        };
+        let started = std::time::Instant::now();
+        let error = tokio::time::timeout(
+            Duration::from_secs(10),
+            collect_answer_within(client, req, Duration::from_millis(200)),
+        )
+        .await
+        .expect("the stream deadline must not hang the test")
+        .expect_err("a stalled stream must hit the total limit");
+        assert!(matches!(error, WitError::Provider(_)), "{error}");
+        assert!(error.to_string().contains("timed out after"), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the deadline must fire promptly, took {:?}",
+            started.elapsed()
         );
     }
 }

@@ -15,15 +15,40 @@ overlay is merged on top of the chosen base file) and validate it before serving
 project overlay may only tighten context budgets and override an existing provider's
 label, model, context window and max output tokens; it cannot add or re-point providers
 or relax secret/symlink rules (see `docs/cli.md`). The `mcp` subcommand fails fast with
-exit `3` on an invalid config; the standalone binary reports argument, config and startup
-errors with exit `1` (usage/`--help` exits `0`).
+exit `3` on an invalid config; the standalone binary reports argument, config, startup,
+serve and transport errors with exit `1` (usage/`--help` exits `0`).
 Transport is stdio: **stdout carries only JSON-RPC**; all diagnostics and
-logs go to stderr. Malformed or missing tool parameters are rejected before the
-handler runs and come back as a tool-level error result (`isError: true`, message
-`failed to deserialize parameters: …`); unknown tools and protocol violations remain
-JSON-RPC errors. Tool-level failures (unknown provider, missing key, network error,
-missing path, no usable context) surface as `isError` results (`Err(String)`), never as
-crashes.
+logs go to stderr. Malformed, missing or unknown tool parameters are rejected
+before the handler runs and come back as a tool-level error result (`isError:
+true`, message `failed to deserialize parameters: …`); unknown tools and
+protocol violations remain JSON-RPC errors. `arguments` must be a JSON object
+(or omitted/`null`, which is treated as `{}`): a non-object `arguments` value is
+rejected by the transport as a JSON-RPC protocol error, before the tool handler
+runs, while object arguments that fail the tool schema are tool-level
+`isError` results. Tool-level failures (unknown provider, missing key, network
+error, missing path, no usable context) surface as `isError` results
+(`Err(String)`), never as crashes.
+
+Every path-taking tool validates its selection before walking or resolving a
+provider: at least one path, at most 1000 paths per call, at most 32,768 UTF-8
+bytes per path (the same caps as the launch-request contract), no NUL bytes, and
+each path must exist as a file, directory or symlink. A missing, empty,
+oversized or nonexistent path is a tool error, and its text is escaped to one
+line (control, newline and ANSI characters never reach the result raw). A
+selection that consists only of directly selected symlinks has no usable context
+and returns a `no usable context` tool error; symlinks found inside a selected
+directory, or selected alongside a usable root, are listed with `skipped:
+symlink`. Repeated spellings of the same root are collapsed after lexical
+normalization (first occurrence wins; `.`, `..` and case variants on
+Windows/macOS, whose default filesystems are case-insensitive). Relative paths
+resolve against the server's working directory, exactly like the CLI.
+
+A serve or transport failure of the `what-is-this mcp` subcommand maps to the
+CLI's provider-error class (exit `4`); an invalid config still exits `3` before
+serving. The standalone `what-is-this-mcp` binary prints `error: …` to stderr,
+writes nothing to stdout and exits `1` for argument, config, startup, serve and
+transport failures. Exit `4` is the CLI class for a failed server/provider
+transport, not a claim that a provider call was made.
 
 Config validation happens once at startup; there is no config or key mutation through
 MCP in v1. Keys are resolved in memory only to call the provider; tools expose key
@@ -66,6 +91,11 @@ multi-root selection qualifies each path with a short root label, never absolute
 Key behavior mirrors `ask`: unknown provider → error; cloud provider without a key
 → error naming `` what-is-this setup ``; loopback (local) providers proceed keyless;
 a broken keychain degrades to "no key".
+
+The provider stream has a 30-minute total wall-clock cap (the same backstop as the
+CLI `ask`), in addition to the shared transport's 120 s idle read timeout. On expiry
+the tool returns `provider error: chat stream timed out after 30 minutes`; provider
+and transport failures are always `isError` results, never JSON-RPC errors.
 
 ### `wit_list_providers` — list configured providers and key state
 
@@ -113,20 +143,29 @@ Input:
 {"paths": ["src", "Cargo.toml"]}
 ```
 
-Output: one JSON object — per-file include/skip reasons plus the tree, byte/token
-totals and the truncation flag. `path` values and tree entries are root-relative and
-unique across the selection (a multi-root selection qualifies each with a short root
-label; never absolute). Never file contents:
+Output: one JSON object — the selection manifest (`roots`), per-file include/skip
+reasons, the tree, byte/token totals and the truncation flag. `path` values and tree
+entries are root-relative and unique across the selection (a multi-root selection
+qualifies each with a short root label; never absolute). Never file contents:
 
 ```json
-{"files": [{"path": ".env", "bytes": 30, "included_bytes": 0, "status": {"skipped": "secret"}}],
+{"roots": [{"name": "src", "kind": "directory", "files": 12},
+           {"name": "shared", "kind": "directory", "files": 3}],
+ "files": [{"path": "src/.env", "bytes": 30, "included_bytes": 0, "status": {"skipped": "secret"}}],
  "tree": "…", "total_bytes": 1200, "estimated_tokens": 400, "truncated": false}
 ```
 
-Provider-independent: no context-window budget, only the byte caps.
+`roots` is the selection manifest: for each selected root, its display `name` (the
+exact label prefixed to that root's `files[].path` entries), `kind` (`file` or
+`directory`) and the number of walked files attributed to it. Names are the basename,
+parent-qualified when basenames collide, with ` (2)`, ` (3)` on residual collisions;
+a directly selected file uses its label alone. The names come from the same manifest
+the prompt uses, so every preview path maps back to a root — two roots with the same
+relative name stay distinguishable (`rootA/index.ts`, `rootB/index.ts`). A single-root
+selection keeps the plain root-relative path. Only that manifest section is read;
+file bodies never enter the payload.
 
-Implementation note: the path-attribution contract is fixed; the full preview
-manifest/root list and MCP path caps are wired in the MCP integration wave (wave 2).
+Provider-independent: no context-window budget, only the byte caps.
 
 ## Client configuration
 
@@ -168,7 +207,18 @@ providers need their variables in the server process environment.
   Only `menu-cache.json` (written by CLI `setup`/`config set`, schema version 1)
   and `models-cache.json` are ever written; no config, key or history writes.
 - Provider calls use the shared transport: 10 s connect timeout, 120 s idle read
-  timeout, no total timeout for long streams; a cross-origin redirect is refused,
-  so keys and custom headers are never forwarded.
+  timeout, no transport total timeout; `wit_ask` adds a 30-minute total wall-clock
+  backstop. A cross-origin redirect is refused, so keys and custom headers are
+  never forwarded.
 - `WIT_KEYRING_DISABLED` (truthy: `1`/`true`/`yes`/`on`) disables keychain access:
   a test/CI seam, never for production.
+
+## Trust model
+
+An MCP client that is allowed to start the server is trusted with the same filesystem
+access as the user running it: the tools read any file or directory that user can read
+(subject to the selection caps and the context skip rules), and `wit_list_models` may
+rewrite the models cache. The path caps bound the size of one request, not its scope.
+Do not connect an untrusted MCP client; run the server under an account scoped to the
+directories it should see. Symlinks are not followed by default, so a link inside a
+selected directory cannot widen the selection.
