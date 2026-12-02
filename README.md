@@ -223,9 +223,10 @@ trusted, and every artifact's SHA-256 is verified before it is staged. Ordinary
 commands run a notify-only check at most once per 24 h (3 s timeout, 30 min
 backoff after a failure); `WIT_NO_UPDATE=1` disables it.
 
-This build embeds the placeholder `TRUSTED_RELEASE_KEYS = &[]`, so it refuses
-every update until the owner generates the offline release key and embeds the
-public half — see `docs/release-signing.md`.
+This build embeds the release public key in `TRUSTED_RELEASE_KEYS`. Until the
+first signed release is published, `update --check` reports no release; the
+private seed stays in the Actions secret and never in the repository - see
+`docs/release-signing.md`.
 
 Only the CLI updates itself; the desktop app has no update check, banner or
 apply path yet (see [Not yet included](#not-yet-included)).

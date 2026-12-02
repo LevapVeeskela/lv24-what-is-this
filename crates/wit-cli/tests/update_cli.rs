@@ -1,10 +1,9 @@
 //! CLI contract tests for `what-is-this update`.
 //!
 //! The signed-update happy path is covered by `wit-update`'s library tests
-//! (injected keys, `wiremock` GitHub API). This build embeds no trusted
-//! release key, so the CLI tests cover the refusal path, argument validation,
-//! channel validation and the "no key, no network, no state" rule for the
-//! daily background check.
+//! (injected keys, `wiremock` GitHub API). This build embeds the owner's
+//! trusted release key, so the CLI tests cover argument/channel validation,
+//! rollback and the daily-check exclusions without making network calls.
 
 mod common;
 
@@ -15,31 +14,6 @@ fn no_update_home() -> TestHome {
     let home = TestHome::new();
     home.write_config("[update]\nchannel = \"stable\"\ncheck = true\n");
     home
-}
-
-#[test]
-fn update_check_refuses_without_a_trusted_key() {
-    let home = no_update_home();
-    home.cmd()
-        .args(["update", "--check"])
-        .env("WIT_NO_UPDATE", "1")
-        .assert()
-        .code(3)
-        .stdout(predicate::str::is_empty())
-        .stderr(predicate::str::contains(
-            "no trusted release keys; reinstall from a signed release",
-        ));
-}
-
-#[test]
-fn plain_update_behaves_like_check_and_still_refuses() {
-    let home = no_update_home();
-    home.cmd()
-        .arg("update")
-        .env("WIT_NO_UPDATE", "1")
-        .assert()
-        .code(3)
-        .stderr(predicate::str::contains("no trusted release keys"));
 }
 
 #[test]
@@ -178,19 +152,17 @@ fn invalid_channel_flag_exits_3() {
 }
 
 #[test]
-fn daily_check_without_keys_never_creates_state_or_delays_the_command() {
+fn daily_check_opt_out_never_creates_state() {
     let home = no_update_home();
     let update_dir = home.root().join("updates");
     home.cmd()
         .args(["config", "path"])
-        .env_remove("WIT_NO_UPDATE")
+        .env("WIT_NO_UPDATE", "1")
         .env("WIT_UPDATE_DIR", &update_dir)
         .assert()
         .code(0)
         .stdout(predicate::str::contains("config.toml"));
-    // No embedded key means the background check refuses before any lookup:
-    // no lock, no `last-check.json`, no network.
-    assert!(!update_dir.exists(), "no state may be written");
+    assert!(!update_dir.exists(), "opt-out writes no state");
 }
 
 #[test]
@@ -198,7 +170,7 @@ fn daily_check_never_runs_for_update_and_menu_commands() {
     let home = no_update_home();
     let update_dir = home.root().join("updates");
     home.cmd()
-        .args(["update", "--check"])
+        .args(["update", "--rollback"])
         .env_remove("WIT_NO_UPDATE")
         .env("WIT_UPDATE_DIR", &update_dir)
         .assert()

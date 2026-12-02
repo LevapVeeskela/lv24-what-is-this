@@ -10,27 +10,18 @@ certificate — is untrusted input.
 `crates/wit-update/src/manifest.rs`:
 
 ```rust
-pub const TRUSTED_RELEASE_KEYS: &[&str] = &[];
+pub const TRUSTED_RELEASE_KEYS: &[&str] = &["<base64 public key>"];
 ```
 
-The array is **intentionally empty** in this build. An empty list means every
-`what-is-this update` and every background check refuses with
+The shipped build embeds the owner's release public key. An empty list is a
+safe refusal mode (every `what-is-this update` and background check exits with
+`update: this build has no trusted release keys; reinstall from a signed
+release`), but a published build must not ship empty. The private seed stays
+offline; only the public half is compiled in.
 
-```
-update: this build has no trusted release keys; reinstall from a signed release
-```
-
-so a build that was never signed cannot be lured into installing an unsigned
-release. The owner must:
-
-1. Generate the offline release key (below).
-2. Paste the base64 public key into the array.
-3. Cut a new signed release; installed builds only accept releases signed by a
-   key they already embed.
-
-Several keys may be listed to rotate without breaking installed builds: add
-the new key, ship a release signed with it, and remove the old key only after
-every supported build embeds the new one.
+To rotate, add the new public key, ship a release signed with it, and remove
+the old key only after every supported build embeds the new one. Installed
+builds only accept releases signed by a key they already embed.
 
 ## Generate the key (offline)
 

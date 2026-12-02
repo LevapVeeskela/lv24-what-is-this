@@ -37,7 +37,7 @@ pub const MAX_SIGNATURE_BYTES: u64 = 4 << 10;
 /// (see `docs/release-signing.md`). An empty list makes every update check
 /// refuse, which is the safe default for an unsigned build. Rotate by adding
 /// a new key while keeping the old one until every installed build embeds it.
-pub const TRUSTED_RELEASE_KEYS: &[&str] = &[];
+pub const TRUSTED_RELEASE_KEYS: &[&str] = &["mwvYnZbnQrhlATTh0rBGioZ7K1gUXQ0GlN4AtZTHalA="];
 
 /// Asset kinds published for a release.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -518,7 +518,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_key_list_refuses_and_embedded_list_is_empty_until_owner_signs() {
+    fn empty_key_list_refuses_and_embedded_keys_parse() {
         let key = signing_key(3);
         let bytes = manifest_json();
         let signature = sign_manifest(&bytes, &key);
@@ -526,9 +526,9 @@ mod tests {
             ReleaseManifest::verify_and_parse(&bytes, &signature, &TrustedKeys::default()),
             Err(UpdateError::NoTrustedKeys)
         ));
-        // Placeholder policy: an unsigned build refuses every release.
-        assert!(TrustedKeys::embedded().unwrap().is_empty());
-        assert!(TRUSTED_RELEASE_KEYS.is_empty());
+        // The shipped build embeds the owner's release key.
+        assert!(!TRUSTED_RELEASE_KEYS.is_empty());
+        assert!(!TrustedKeys::embedded().unwrap().is_empty());
     }
 
     #[test]
