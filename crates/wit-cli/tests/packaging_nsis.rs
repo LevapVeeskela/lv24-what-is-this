@@ -182,6 +182,27 @@ fn verify_script_checks_the_launcher_and_background_root() {
 }
 
 #[test]
+fn app_and_package_icons_are_not_placeholder_squares() {
+    // The first icon set was a solid blue square (~70-120 bytes). Keep a
+    // product icon: a real 32x32 PNG with a graphic compresses above this.
+    let root = repo_root();
+    for rel in [
+        "apps/desktop/src-tauri/icons/32x32.png",
+        "apps/desktop/src-tauri/icons/128x128.png",
+        "apps/desktop/src-tauri/icons/128x128@2x.png",
+        "apps/desktop/src-tauri/icons/icon.ico",
+        "packaging/windows/msix/Assets/Square44x44Logo.png",
+        "packaging/windows/msix/Assets/Square150x150Logo.png",
+        "packaging/windows/msix/Assets/StoreLogo.png",
+    ] {
+        let len = fs::metadata(root.join(rel))
+            .unwrap_or_else(|e| panic!("{rel} exists: {e}"))
+            .len();
+        assert!(len > 500, "{rel} looks like a placeholder ({len} bytes)");
+    }
+}
+
+#[test]
 fn product_name_derives_the_documented_install_path() {
     // Tauri's NSIS currentUser template installs to
     // `$LOCALAPPDATA\${PRODUCTNAME}` — with productName "What is this" the
