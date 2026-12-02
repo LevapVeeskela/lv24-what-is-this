@@ -12,8 +12,11 @@
 
 use std::io::{Read, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(windows)]
+use std::time::Instant;
 
 use wit_core::{Result, WitError};
 
@@ -621,19 +624,6 @@ pub fn require_dev_mode() -> Result<()> {
 pub fn register_dev(_manifest: &Path, _external_dir: &Path) -> Result<()> {
     Err(WitError::Config(
         "sparse-MSIX registration is only supported on Windows".to_string(),
-    ))
-}
-
-#[cfg(not(windows))]
-#[must_use]
-pub fn query_package(_package_name: &str) -> Option<PackageInfo> {
-    None
-}
-
-#[cfg(not(windows))]
-pub fn query_package_result(_package_name: &str) -> Result<Option<PackageInfo>> {
-    Err(WitError::Config(
-        "sparse-MSIX queries are only supported on Windows".to_string(),
     ))
 }
 
