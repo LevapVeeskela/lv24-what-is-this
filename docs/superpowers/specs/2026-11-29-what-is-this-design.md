@@ -33,7 +33,7 @@ app, and per-OS shell integrations.
 - Signed auto-update from GitHub Releases with channels and rollback, mirroring the lv24-brain
   updater.
 - UI and context menu localized in English, Russian and Simplified Chinese (zh-CN).
-- Public, documented, MIT OR Apache-2.0.
+- Public, documented, Apache-2.0.
 
 ## 3. Non-goals (v1)
 
@@ -608,7 +608,7 @@ atomic-apply and rollback model, ported to Rust and shared by the CLI, the MCP b
 - Windows v1, macOS and Linux in later phases; Tauri NSIS per-user installer.
 - UI and menu locales en, ru, zh-CN in v1 (keyed i18n, OS detection + override); English docs
   and code.
-- License MIT OR Apache-2.0.
+- License Apache-2.0.
 - Binary names: `what-is-this` (CLI), `WhatIsThis` (GUI), `WhatIsThis.Menu.dll` (shell).
 
 ## 17. Open questions (owner input needed)

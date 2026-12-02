@@ -1,6 +1,6 @@
 # AGENTS.md — What Is This?
 
-This repo is open source under `MIT OR Apache-2.0` (`LICENSE-MIT`, `LICENSE-APACHE`).
+This repo is open source under `Apache-2.0` (`LICENSE-APACHE`).
 
 ## Spec first
 

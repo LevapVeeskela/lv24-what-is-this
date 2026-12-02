@@ -330,4 +330,4 @@ Details live in `docs/superpowers/specs/2026-11-29-what-is-this-design.md`.
 
 ## License
 
-Licensed under `MIT OR Apache-2.0`. See `LICENSE-MIT` and `LICENSE-APACHE`.
+Licensed under `Apache-2.0`. See `LICENSE-APACHE`.

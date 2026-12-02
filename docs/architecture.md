@@ -6,7 +6,7 @@ The spec is the authority; this note summarizes what the headless build implemen
 ## Workspace crates
 
 ```
-Cargo.toml                    # workspace (resolver 3, Rust 1.95, MIT OR Apache-2.0)
+Cargo.toml                    # workspace (resolver 3, Rust 1.95, Apache-2.0)
 crates/
   wit-core/                   # config, secrets, context, providers, chat, menu cache
   wit-cli/                    # bin: what-is-this (setup/config/providers/doctor/ask/mcp/update)
