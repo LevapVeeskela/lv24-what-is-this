@@ -187,10 +187,14 @@ impl ReleaseManifest {
             let parsed = url::Url::parse(&asset.url).map_err(|err| {
                 UpdateError::Manifest(format!("asset {index} url {:?}: {err}", asset.url))
             })?;
-            if !matches!(parsed.scheme(), "https" | "http") {
+            // Same rule as the transport layer: HTTPS, or plain HTTP to a
+            // loopback host. A manifest that passes here can always be
+            // downloaded, so `wit-release-tools manifest` cannot publish an
+            // asset list the updater would refuse.
+            if !crate::github::is_secure_url(&parsed) {
                 return Err(UpdateError::Manifest(format!(
-                    "asset {index} url must be https, got {:?}",
-                    parsed.scheme()
+                    "asset {index} url must be https (or http to a loopback host), got {:?}",
+                    asset.url
                 )));
             }
             if !is_valid_sha256(&asset.sha256) {
@@ -426,6 +430,28 @@ mod tests {
         let mut value: serde_json::Value = serde_json::from_slice(&manifest_json()).unwrap();
         value["assets"][0]["url"] = serde_json::json!("ftp://example.test/x.zip");
         assert!(ReleaseManifest::parse(&serde_json::to_vec(&value).unwrap()).is_err());
+    }
+
+    #[test]
+    fn asset_urls_must_be_https_or_loopback_http() {
+        let mut value: serde_json::Value = serde_json::from_slice(&manifest_json()).unwrap();
+        value["assets"][0]["url"] = serde_json::json!("http://example.com/release.zip");
+        assert!(
+            matches!(
+                ReleaseManifest::parse(&serde_json::to_vec(&value).unwrap()),
+                Err(UpdateError::Manifest(_))
+            ),
+            "plain HTTP to the internet is rejected by validate()"
+        );
+
+        value["assets"][0]["url"] = serde_json::json!("http://127.0.0.1:8080/release.zip");
+        assert!(
+            ReleaseManifest::parse(&serde_json::to_vec(&value).unwrap()).is_ok(),
+            "loopback HTTP stays available as the test seam"
+        );
+
+        value["assets"][0]["url"] = serde_json::json!("http://localhost/release.zip");
+        assert!(ReleaseManifest::parse(&serde_json::to_vec(&value).unwrap()).is_ok());
     }
 
     #[test]

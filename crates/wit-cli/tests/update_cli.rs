@@ -90,6 +90,24 @@ fn update_rollback_restores_previous_files_and_keeps_the_copy() {
     );
 }
 
+#[test]
+fn update_rollback_refuses_while_another_applier_holds_the_lock() {
+    let home = no_update_home();
+    let install_dir = tempfile::tempdir().unwrap();
+    let runner = copy_stateful_runner(install_dir.path());
+    // A live per-install lock: rollback must not rename files concurrently.
+    std::fs::write(install_dir.path().join("apply.lock"), b"held 0\n").unwrap();
+    cmd_for(&home, &runner)
+        .args(["update", "--rollback"])
+        .env("WIT_NO_UPDATE", "1")
+        .env("WIT_UPDATE_DIR", home.root().join("updates"))
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains(
+            "another update is already being applied",
+        ));
+}
+
 /// Copy the built CLI into `dir` under a neutral name so its install
 /// directory (the parent of the running executable) is the temp dir.
 fn copy_stateful_runner(dir: &std::path::Path) -> std::path::PathBuf {

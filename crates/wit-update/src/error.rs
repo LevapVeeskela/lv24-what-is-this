@@ -90,6 +90,9 @@ pub enum UpdateError {
     /// Rollback found no `.previous` files.
     #[error("update: no previous files to roll back to in {0}")]
     NoPrevious(String),
+    /// Another process holds the single-flight apply lock.
+    #[error("update: another update is already being applied in {0}")]
+    ApplyInProgress(String),
     /// Underlying I/O failure.
     #[error("update: I/O error: {0}")]
     Io(#[from] std::io::Error),

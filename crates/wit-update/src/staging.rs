@@ -4,8 +4,9 @@
 //! Apply keeps the replaced file as `<name>.previous` next to it. On Windows a
 //! running image cannot be overwritten but can be renamed, so the current file
 //! is renamed aside first and the new file is moved into place immediately;
-//! if any step fails the current build is restored and the update reports an
-//! error (spec §12).
+//! if any step fails the replaced files are restored, files created by this
+//! apply are removed and the pre-apply directory is re-established (spec §12).
+//! On Unix the executable bit recorded in the archive is preserved.
 
 use std::env;
 use std::fs;
@@ -115,8 +116,10 @@ pub struct RollbackReport {
 /// Replace every regular file of `payload` into `target`, keeping backups.
 ///
 /// All-or-nothing per call: if a replacement fails, files already replaced by
-/// this call are restored from their `.previous` copies before the error is
-/// returned, so a failed update leaves the current build untouched.
+/// this call are restored from their `.previous` copies, files this call
+/// created are removed, and any pre-existing `.previous` backup that was
+/// displaced is put back. A failed apply therefore leaves the directory as it
+/// was; if a file cannot be restored, the returned error names it.
 pub fn apply_payload(payload: &Path, target: &Path) -> Result<ApplyReport> {
     let names = payload_file_names(payload)?;
     if names.is_empty() {
@@ -125,67 +128,194 @@ pub fn apply_payload(payload: &Path, target: &Path) -> Result<ApplyReport> {
             payload.display()
         )));
     }
+    apply_named(payload, target, &names)
+}
+
+/// Apply an explicit list of payload names (the seam used by the failure
+/// tests; production always goes through [`apply_payload`]).
+fn apply_named(payload: &Path, target: &Path, names: &[String]) -> Result<ApplyReport> {
     fs::create_dir_all(target)?;
-    let mut applied: Vec<String> = Vec::new();
+    let mut applied: Vec<Applied> = Vec::new();
     let mut previous: Vec<String> = Vec::new();
-    for name in &names {
+    for name in names {
         match apply_one(payload, target, name) {
-            Ok(had_previous) => {
-                applied.push(name.clone());
-                if had_previous {
+            Ok(record) => {
+                if record.had_previous {
                     previous.push(name.clone());
                 }
+                applied.push(record);
             }
             Err(err) => {
-                for done in applied.iter().rev() {
-                    let _ = restore_previous(target, done);
+                let unreverted = revert_applied(target, &applied);
+                if unreverted.is_empty() {
+                    return Err(err);
                 }
-                return Err(err);
+                return Err(UpdateError::Io(std::io::Error::other(format!(
+                    "{err}; could not revert: {}",
+                    unreverted.join(", ")
+                ))));
             }
+        }
+    }
+    // The apply is complete: displaced older backups are superseded.
+    for record in &applied {
+        if let Some(path) = &record.displaced_previous {
+            let _ = fs::remove_file(path);
         }
     }
     Ok(ApplyReport {
         target_dir: target.to_path_buf(),
-        applied,
+        applied: applied.into_iter().map(|record| record.name).collect(),
         previous,
     })
 }
 
-/// Replace one file; returns true when a `.previous` copy was created.
-fn apply_one(payload: &Path, target: &Path, name: &str) -> Result<bool> {
+/// One file replaced by [`apply_payload`], kept for the failure path.
+struct Applied {
+    name: String,
+    /// The destination existed before this call (a `.previous` copy was made).
+    had_previous: bool,
+    /// A pre-existing `<name>.previous` backup moved aside so a failed apply
+    /// can put it back exactly where it was.
+    displaced_previous: Option<PathBuf>,
+}
+
+/// Replace one file; returns the record needed to undo it.
+fn apply_one(payload: &Path, target: &Path, name: &str) -> Result<Applied> {
     let source = payload.join(name);
     let destination = target.join(name);
     let previous = target.join(format!("{name}.previous"));
-    let mut had_previous = false;
-    if destination.exists() {
+    let existed = destination.exists();
+    let mut displaced_previous = None;
+    if existed {
         if previous.exists() {
-            fs::remove_file(&previous)?;
+            // Keep the older backup until the whole apply succeeds so a
+            // failure restores the directory byte for byte.
+            let aside = target.join(format!(".{name}.previous-{}", std::process::id()));
+            let _ = fs::remove_file(&aside);
+            fs::rename(&previous, &aside)?;
+            displaced_previous = Some(aside);
         }
         // A running Windows image cannot be overwritten, but it can be
         // renamed: move it aside instead of deleting it.
-        fs::rename(&destination, &previous)?;
-        had_previous = true;
+        if let Err(err) = fs::rename(&destination, &previous) {
+            if let Some(aside) = &displaced_previous
+                && fs::rename(aside, &previous).is_err()
+            {
+                return Err(apply_rollback_error(
+                    err,
+                    &[format!(
+                        "{name}.previous (older copy kept at {})",
+                        aside.display()
+                    )],
+                ));
+            }
+            return Err(UpdateError::Io(err));
+        }
     }
     let temp = target.join(format!(".{name}.new-{}", std::process::id()));
     let copied = fs::copy(&source, &temp).and_then(|_| fs::rename(&temp, &destination));
     if let Err(err) = copied {
         let _ = fs::remove_file(&temp);
-        if had_previous {
-            let _ = fs::rename(&previous, &destination);
+        let unreverted = revert_failed_copy(target, name, existed, &displaced_previous);
+        if unreverted.is_empty() {
+            return Err(UpdateError::Io(err));
         }
-        return Err(UpdateError::Io(err));
+        return Err(apply_rollback_error(err, &unreverted));
     }
-    Ok(had_previous)
+    Ok(Applied {
+        name: name.to_string(),
+        had_previous: existed,
+        displaced_previous,
+    })
 }
 
-/// Restore one `<name>.previous` file (best effort; keeps the backup).
-fn restore_previous(target: &Path, name: &str) -> Result<()> {
-    let previous = target.join(format!("{name}.previous"));
+/// Put the old current back after a failed copy, then restore a displaced
+/// `.previous` backup.
+///
+/// The displaced backup is restored **only after** the old-current copy has
+/// been moved back to `destination`. If the old current cannot be restored it
+/// stays at `<name>.previous`; moving an older backup over it would destroy
+/// the only copy of the pre-apply build.
+///
+/// Returns the files that could not be restored, with their location.
+fn revert_failed_copy(
+    target: &Path,
+    name: &str,
+    existed: bool,
+    displaced: &Option<PathBuf>,
+) -> Vec<String> {
     let destination = target.join(name);
-    if !previous.exists() {
-        return Ok(());
+    let previous = target.join(format!("{name}.previous"));
+    let mut unreverted = Vec::new();
+    if existed {
+        let _ = fs::remove_file(&destination);
+        if fs::rename(&previous, &destination).is_err() {
+            unreverted.push(format!(
+                "{name} (pre-apply copy kept at {})",
+                previous.display()
+            ));
+            if let Some(aside) = displaced {
+                unreverted.push(format!(
+                    "{name}.previous (older copy kept at {})",
+                    aside.display()
+                ));
+            }
+            // Never overwrite `previous`: it still holds the pre-apply build.
+            return unreverted;
+        }
     }
-    fs::copy(&previous, &destination)?;
+    if let Some(aside) = displaced
+        && let Err(err) = fs::rename(aside, &previous)
+    {
+        unreverted.push(format!(
+            "{name}.previous (older copy kept at {}: {err})",
+            aside.display()
+        ));
+    }
+    unreverted
+}
+
+/// Error describing an apply that could not put every file back.
+fn apply_rollback_error(err: impl std::fmt::Display, unreverted: &[String]) -> UpdateError {
+    UpdateError::Io(std::io::Error::other(format!(
+        "{err}; could not revert: {}",
+        unreverted.join(", ")
+    )))
+}
+
+/// Undo the files this call already applied, newest first.
+///
+/// Returns the names that could not be restored (with the reason) so the
+/// caller can report precisely which files were left behind.
+fn revert_applied(target: &Path, applied: &[Applied]) -> Vec<String> {
+    let mut unreverted = Vec::new();
+    for record in applied.iter().rev() {
+        if let Err(err) = revert_one(target, record) {
+            unreverted.push(format!("{} ({err})", record.name));
+        }
+    }
+    unreverted
+}
+
+/// Restore one applied file (and its displaced backup).
+fn revert_one(target: &Path, record: &Applied) -> std::io::Result<()> {
+    let destination = target.join(&record.name);
+    let previous = target.join(format!("{}.previous", record.name));
+    if record.had_previous {
+        // Replace the new file with the old one; on Windows `rename` replaces
+        // an existing destination, and if the new image is momentarily held the
+        // copy fallback still restores the bytes.
+        if fs::rename(&previous, &destination).is_err() {
+            fs::copy(&previous, &destination)?;
+            fs::remove_file(&previous)?;
+        }
+    } else if destination.exists() {
+        fs::remove_file(&destination)?;
+    }
+    if let Some(displaced) = &record.displaced_previous {
+        fs::rename(displaced, &previous)?;
+    }
     Ok(())
 }
 
@@ -333,8 +463,23 @@ pub fn unpack_zip(archive: &Path, destination: &Path) -> Result<Vec<PathBuf>> {
             });
         }
         let path = destination.join(&name);
+        let mode = entry.unix_mode();
         let mut output = fs::File::create(&path)?;
         std::io::copy(&mut entry, &mut output)?;
+        drop(output);
+        // Preserve the executable bit recorded in the archive: the updater
+        // must not install a non-executable CLI on Unix. `fs::copy` later
+        // propagates the mode to the installed file.
+        #[cfg(unix)]
+        if let Some(mode) = mode {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = mode & 0o777;
+            if mode != 0 {
+                fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
         written.push(path);
     }
     Ok(written)
@@ -353,7 +498,9 @@ pub fn prune_versions(update_dir: &Path, keep: &semver::Version) {
         let path = entry.path();
         if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
             let _ = fs::remove_dir_all(&path);
-        } else if name != crate::state::LAST_CHECK_FILE && name != crate::state::LOCK_FILE {
+        } else if name != crate::state::LAST_CHECK_FILE && !name.ends_with(".lock") {
+            // Lock files (`check.lock`, `apply.lock`) and the check state stay:
+            // this runs while the caller holds `apply.lock`.
             let _ = fs::remove_file(&path);
         }
     }
@@ -428,6 +575,198 @@ mod tests {
             apply_payload(&staged, &root.path().join("install")),
             Err(UpdateError::Archive(_))
         ));
+    }
+
+    /// Full content snapshot of a directory tree, for byte-identical checks.
+    fn snapshot(dir: &Path) -> Vec<(String, Option<Vec<u8>>)> {
+        fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, Option<Vec<u8>>)>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let relative = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if entry.file_type().unwrap().is_dir() {
+                    out.push((format!("{relative}/"), None));
+                    walk(root, &path, out);
+                } else {
+                    out.push((relative, Some(fs::read(&path).unwrap())));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(dir, dir, &mut out);
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn a_failed_copy_restores_the_old_current_and_displaced_backup() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("install");
+        payload(
+            &target,
+            &[
+                ("a.exe.previous", b"old-current"),
+                (".a.exe.previous-1", b"older"),
+            ],
+        );
+        let displaced = Some(target.join(".a.exe.previous-1"));
+        let unreverted = revert_failed_copy(&target, "a.exe", true, &displaced);
+        assert!(unreverted.is_empty(), "{unreverted:?}");
+        assert_eq!(fs::read(target.join("a.exe")).unwrap(), b"old-current");
+        assert_eq!(fs::read(target.join("a.exe.previous")).unwrap(), b"older");
+    }
+
+    #[test]
+    fn a_failed_restore_never_overwrites_the_pre_apply_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("install");
+        payload(
+            &target,
+            &[
+                ("a.exe.previous", b"old-current"),
+                (".a.exe.previous-1", b"older"),
+            ],
+        );
+        // A non-empty directory at the destination makes the rename-back fail
+        // on every platform.
+        payload(&target.join("a.exe"), &[("blocker", b"x")]);
+        let displaced = Some(target.join(".a.exe.previous-1"));
+        let unreverted = revert_failed_copy(&target, "a.exe", true, &displaced);
+        assert_eq!(unreverted.len(), 2, "{unreverted:?}");
+        // Both copies survive untouched: the older backup was not renamed over
+        // the pre-apply copy.
+        assert_eq!(
+            fs::read(target.join("a.exe.previous")).unwrap(),
+            b"old-current"
+        );
+        assert_eq!(
+            fs::read(target.join(".a.exe.previous-1")).unwrap(),
+            b"older"
+        );
+    }
+
+    #[test]
+    fn a_mid_apply_failure_restores_the_directory_byte_for_byte() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("install");
+        payload(
+            &target,
+            &[
+                ("a.exe", b"old-a"),
+                ("a.exe.previous", b"older-a"),
+                ("c.exe", b"old-c"),
+            ],
+        );
+        let before = snapshot(&target);
+
+        let staged = root.path().join("payload");
+        payload(
+            &staged,
+            &[
+                ("a.exe", b"new-a"),
+                ("b.exe", b"new-b"),
+                ("c.exe", b"new-c"),
+            ],
+        );
+        // `missing.exe` fails after `a.exe` was replaced and `b.exe` created;
+        // the failure must remove the new file and restore the old one *and*
+        // the older `.previous` that was displaced by the replacement.
+        let names = vec![
+            "a.exe".to_string(),
+            "b.exe".to_string(),
+            "missing.exe".to_string(),
+        ];
+        let err = apply_named(&staged, &target, &names).unwrap_err();
+        assert!(matches!(err, UpdateError::Io(_)), "{err}");
+        assert!(!err.to_string().contains("could not revert"), "{err}");
+
+        assert_eq!(snapshot(&target), before);
+        assert_eq!(fs::read(target.join("a.exe")).unwrap(), b"old-a");
+        assert_eq!(fs::read(target.join("a.exe.previous")).unwrap(), b"older-a");
+        assert!(!target.join("b.exe").exists());
+        assert_eq!(fs::read(target.join("c.exe")).unwrap(), b"old-c");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_binary_mid_apply_restores_the_directory() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("install");
+        payload(&target, &[("a.exe", b"old-a"), ("c.exe", b"old-c")]);
+        let before = snapshot(&target);
+
+        let staged = root.path().join("payload");
+        payload(
+            &staged,
+            &[
+                ("a.exe", b"new-a"),
+                ("b.exe", b"new-b"),
+                ("c.exe", b"new-c"),
+            ],
+        );
+        // A running image without delete sharing cannot be renamed aside; the
+        // failure comes after `a.exe` was replaced and `b.exe` was created.
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(target.join("c.exe"))
+            .unwrap();
+        let err = apply_payload(&staged, &target).unwrap_err();
+        assert!(matches!(err, UpdateError::Io(_)), "{err}");
+        drop(held);
+
+        assert_eq!(snapshot(&target), before);
+        assert_eq!(fs::read(target.join("a.exe")).unwrap(), b"old-a");
+        assert!(!target.join("b.exe").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unpack_and_apply_preserve_the_executable_bit() {
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("release.zip");
+        let mut writer = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+        let executable = zip::write::SimpleFileOptions::default()
+            .unix_permissions(0o755)
+            .compression_method(zip::CompressionMethod::Deflated);
+        let plain = zip::write::SimpleFileOptions::default()
+            .unix_permissions(0o644)
+            .compression_method(zip::CompressionMethod::Deflated);
+        writer.start_file("what-is-this", executable).unwrap();
+        writer.write_all(b"bin").unwrap();
+        writer.start_file("what-is-this-mcp", plain).unwrap();
+        writer.write_all(b"mcp").unwrap();
+        writer.finish().unwrap();
+
+        let payload_dir = dir.path().join("payload");
+        unpack_zip(&archive, &payload_dir).unwrap();
+        let mode = fs::metadata(payload_dir.join("what-is-this"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o111, 0o111, "{mode:o}");
+        let mode = fs::metadata(payload_dir.join("what-is-this-mcp"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o111, 0, "{mode:o}");
+
+        let install = dir.path().join("install");
+        apply_payload(&payload_dir, &install).unwrap();
+        let mode = fs::metadata(install.join("what-is-this"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o111, 0o111, "{mode:o}");
     }
 
     #[test]
@@ -527,10 +866,12 @@ mod tests {
         write(&root.path().join("0.1.0").join("a.zip"), b"x");
         write(&root.path().join("0.2.0").join("b.zip"), b"y");
         write(&root.path().join(crate::state::LAST_CHECK_FILE), b"{}");
+        write(&root.path().join(crate::state::APPLY_LOCK_FILE), b"");
         prune_versions(root.path(), &keep);
         assert!(!root.path().join("0.1.0").exists());
         assert!(root.path().join("0.2.0").exists());
         assert!(root.path().join(crate::state::LAST_CHECK_FILE).exists());
+        assert!(root.path().join(crate::state::APPLY_LOCK_FILE).exists());
     }
 
     #[cfg(target_os = "windows")]

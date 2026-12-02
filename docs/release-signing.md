@@ -87,7 +87,8 @@ cargo run -p wit-release-tools -- verify \
    `ubuntu-latest` (free runners only; macOS is deferred to phase 2),
 2. packages one flat `.zip` per platform,
 3. writes `checksums.txt`,
-4. generates `release.json` from the uploaded asset URLs,
+4. generates `release.json` from the predictable download URLs
+   (`.../releases/download/<tag>/<asset>`), before the assets are uploaded,
 5. signs it with `WIT_RELEASE_SIGNING_KEY` (the base64 seed, stored as a
    repository secret and passed through `--key-env`, never written to disk),
 6. publishes the release with `gh release create` (prerelease when the tag
@@ -104,23 +105,55 @@ and an unsigned/missing MSIX is a warning for the updater, never a failure.
 ## What the updater enforces at runtime
 
 - HTTPS only (plain HTTP is accepted for loopback hosts so tests can use a
-  local mock server).
+  local mock server). `ReleaseManifest::validate()` runs the same rule, so
+  `wit-release-tools manifest` cannot emit an asset list the updater would
+  refuse at download time.
 - Manifest ≤ 1 MiB, signature ≤ 4 KiB, release list ≤ 8 MiB, artifact
   ≤ 256 MiB, unpacked archive ≤ 512 MiB and ≤ 256 flat entries.
 - Release tag == manifest version; manifest channel == GitHub prerelease flag;
   release selection by semantic version, never upload time.
 - `stable` refuses prereleases; `beta` accepts both.
-- SHA-256 from the signed manifest is checked before staging and again before
-  apply; a mismatch deletes the partial download.
+- A repository with no releases, or whose releases are all at or below the
+  running version, is reported as **up to date** (exit 0). A release newer than
+  the running build that cannot be verified — no `release.json`, unsigned,
+  unknown key, tampered body, missing this platform's asset — is a hard error
+  even when an older valid release exists, so a newer broken release is never
+  reported as "up to date". A valid older release that is still newer than the
+  running build is offered as the update.
+- SHA-256 from the signed manifest is checked when the archive is staged and
+  **again immediately before the archive is unpacked**, i.e. at apply time; a
+  mismatch refuses the staged file and nothing is installed.
 - Archive entries must be flat safe file names; nested or traversal entries
   reject the archive.
+- Apply and rollback are serialised by `apply.lock` next to the installed
+  binaries (not in the staging directory, so two updaters with different
+  `WIT_UPDATE_DIR` values still share it): a second `update --yes` or
+  `update --rollback` while an apply is running is refused instead of renaming
+  files concurrently. A lock older than 6 hours is treated as abandoned and
+  taken over once; the owner is re-read after creation and before a takeover,
+  and the takeover is an atomic rename.
 - Apply renames the current file to `<name>.previous` and moves the new file
-  into place; a failure restores the already-replaced files, so a failed
-  update leaves the current build working. `update --rollback` restores the
-  `.previous` copies and keeps them for retries.
+  into place. A pre-existing older `.previous` is kept aside until the whole
+  apply succeeds. If any file fails, the files already replaced are restored,
+  the files this apply created are removed and the older backups are put back,
+  so the directory equals its pre-apply state. If something cannot be restored,
+  the error returns the exact file names and where the copies were kept; the
+  pre-apply copy at `<name>.previous` is never overwritten by an older backup.
+- On Unix the executable bit recorded in the zip (`unix_mode`) is preserved
+  while unpacking, and `fs::copy` propagates it to the installed file, so an
+  updated binary stays executable. Archives without Unix metadata keep the
+  process default mode.
+- `update --rollback` restores the `.previous` copies and keeps them for
+  retries.
 - The GitHub token (`WIT_GITHUB_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN`, then the
-  `github/token` keychain entry) is only attached to API requests, never to
-  asset downloads.
+  `github/token` keychain entry) is attached **only** to GitHub API requests,
+  and only when the request targets the configured API origin
+  (`WIT_UPDATE_API_BASE`, default `https://api.github.com`); a mismatched
+  origin is refused before the request is sent. Manifest, signature and archive
+  downloads are always unauthenticated, so a `browser_download_url` chosen by
+  an untrusted response can never receive the token. A cross-host redirect of
+  an API request cannot forward it either: `reqwest` strips sensitive headers
+  when the host changes (covered by a test).
 
 ## Environment seams
 
@@ -136,7 +169,14 @@ and an unsigned/missing MSIX is a warning for the updater, never a failure.
 
 - Windows detached retry helper for binaries locked by a long-lived process
   (MCP server, Explorer surrogate) for up to 120 s. Today a locked file makes
-  apply fail, and the failure path restores the current build.
+  apply fail, and the failure path restores the pre-apply directory (including
+  removing files the release would have added).
+- Crash or power-loss recovery: the rollback above covers an **error return**,
+  not a process killed mid-apply. A hard kill can still leave
+  `<name>.previous`, a hidden `.<name>.previous-<pid>` backup and a missing or
+  mixed file; startup recovery (a `pending-apply` marker resumed or reverted at
+  launch) is part of the same follow-up as the detached retry helper and is not
+  implemented.
 - MSIX re-registration (`Add-AppxPackage -ExternalLocation`) after an update.
 - The desktop app's own check/banner; the update crate is ready for it and the
   single-flight lock in `last-check.json` is designed to be shared.

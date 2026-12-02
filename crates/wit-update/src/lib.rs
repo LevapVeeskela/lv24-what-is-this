@@ -23,8 +23,9 @@
 //!
 //! Known gaps (tracked for the release milestone): the Windows "detached retry
 //! helper" for binaries locked by long-lived processes is not implemented (a
-//! locked file makes apply fail and the current build stays untouched), and
-//! MSIX re-registration after an update is not wired yet.
+//! locked file makes apply fail; the install directory is restored to its
+//! pre-apply state, and any file that cannot be restored is named in the
+//! error), and MSIX re-registration after an update is not wired yet.
 
 pub mod channel;
 pub mod error;
@@ -40,7 +41,7 @@ pub use channel::Channel;
 pub use error::{Result, UpdateError};
 pub use github::{
     DEFAULT_API_BASE, DEFAULT_TIMEOUT, GitHubAsset, GitHubRelease, Http, MAX_DOWNLOAD_BYTES,
-    ReleaseSource, is_loopback, validate_url,
+    ReleaseSource, is_loopback, is_secure_url, validate_url,
 };
 pub use manifest::{
     AssetKind, MANIFEST_ASSET, MAX_MANIFEST_BYTES, MAX_SIGNATURE_BYTES, ReleaseAsset,
@@ -54,10 +55,10 @@ pub use staging::{
     verify_file, version_dir,
 };
 pub use state::{
-    CheckLock, CheckState, DAILY_INTERVAL_SECS, ENV_NO_UPDATE, LAST_CHECK_FILE, LOCK_FILE,
-    RETRY_BACKOFF_SECS, STALE_LOCK_SECS, SkipReason, is_fresh, is_truthy, mark_notified, now_unix,
-    read_state, record_failure, record_success, skip_reason, try_lock, updates_disabled,
-    updates_disabled_from_env, write_state,
+    APPLY_LOCK_FILE, CheckLock, CheckState, DAILY_INTERVAL_SECS, ENV_NO_UPDATE, LAST_CHECK_FILE,
+    LOCK_FILE, RETRY_BACKOFF_SECS, STALE_APPLY_LOCK_SECS, STALE_LOCK_SECS, SkipReason, is_fresh,
+    is_truthy, mark_notified, now_unix, read_state, record_failure, record_success, skip_reason,
+    try_lock, try_lock_file, updates_disabled, updates_disabled_from_env, write_state,
 };
 pub use updater::{DEFAULT_REPO, ENV_API_BASE, ENV_REPO, ReleaseInfo, Updater, UpdaterOptions};
 

@@ -21,6 +21,7 @@ use crate::staging::{
     ApplyReport, RollbackReport, apply_payload, prune_versions, rollback, unpack_zip, verify_file,
     version_dir,
 };
+use crate::state::{APPLY_LOCK_FILE, CheckLock, STALE_APPLY_LOCK_SECS, now_unix, try_lock_file};
 
 /// Public product repository publishing releases (confirm before first tag).
 pub const DEFAULT_REPO: &str = "LevapVeeskela/lv24-what-is-this";
@@ -31,7 +32,7 @@ pub const ENV_REPO: &str = "WIT_UPDATE_REPO";
 pub const ENV_API_BASE: &str = "WIT_UPDATE_API_BASE";
 
 /// Construction options for [`Updater`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct UpdaterOptions {
     /// `owner/name`; defaults to [`DEFAULT_REPO`].
     pub repo: Option<String>,
@@ -78,7 +79,7 @@ impl ReleaseInfo {
 }
 
 /// The updater for one build, platform and channel.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Updater {
     source: ReleaseSource,
     channel: Channel,
@@ -90,6 +91,41 @@ pub struct Updater {
     token: Option<String>,
     update_dir: PathBuf,
     install_dir: PathBuf,
+}
+
+impl std::fmt::Debug for UpdaterOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdaterOptions")
+            .field("repo", &self.repo)
+            .field("api_base", &self.api_base)
+            .field("channel", &self.channel)
+            .field("current_version", &self.current_version)
+            .field("os", &self.os)
+            .field("arch", &self.arch)
+            .field("keys", &self.keys)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("update_dir", &self.update_dir)
+            .field("install_dir", &self.install_dir)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for Updater {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Updater")
+            .field("source", &self.source)
+            .field("channel", &self.channel)
+            .field("current", &self.current)
+            .field("os", &self.os)
+            .field("arch", &self.arch)
+            .field("http", &self.http)
+            .field("keys", &self.keys)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("update_dir", &self.update_dir)
+            .field("install_dir", &self.install_dir)
+            .finish()
+    }
 }
 
 impl Updater {
@@ -160,9 +196,13 @@ impl Updater {
 
     /// Find the newest release newer than the running build.
     ///
-    /// `Ok(None)` means "up to date". Releases that are unsigned, signed by an
-    /// unknown key, tampered with, or missing this platform's asset are
-    /// skipped; the newest *valid* release wins.
+    /// `Ok(None)` means "up to date". A repository with no releases at all, or
+    /// whose releases are all at or below the running version, is "up to date".
+    /// A release newer than the running build that cannot be verified (no
+    /// `release.json`, unsigned, unknown key, tampered body, wrong platform) is
+    /// an error even when an older valid release exists: a newer, unverifiable
+    /// release must never be presented as "up to date". A valid older release
+    /// that is still newer than the running build is offered as the update.
     pub async fn check(&self) -> Result<Option<ReleaseInfo>> {
         if self.keys.is_empty() {
             return Err(UpdateError::NoTrustedKeys);
@@ -172,6 +212,9 @@ impl Updater {
             .list_releases(&self.http, self.token.as_deref())
             .await?;
         let mut candidates: Vec<(semver::Version, Channel, GitHubRelease)> = Vec::new();
+        // The first rejection of a release newer than the running build. A
+        // newer release that fails verification is never silently ignored.
+        let mut rejection: Option<UpdateError> = None;
         for release in releases {
             if release.draft {
                 continue;
@@ -188,35 +231,43 @@ impl Updater {
                 continue;
             }
             if release.asset(MANIFEST_ASSET).is_none() {
-                // Unsigned releases are skipped, never fatal.
+                // Not a signed release. Skipped, but a newer one is still
+                // reported instead of a false "up to date".
+                if version > self.current && rejection.is_none() {
+                    rejection = Some(UpdateError::Manifest(format!(
+                        "release {} carries no {MANIFEST_ASSET}",
+                        release.tag_name
+                    )));
+                }
                 continue;
             }
             candidates.push((version, release_channel, release));
         }
         // Semantic-version ordering, never upload time.
         candidates.sort_by(|left, right| right.0.cmp(&left.0));
-        if candidates.is_empty() {
-            return Err(UpdateError::Manifest(format!(
-                "no release on the {} channel carries a signed {MANIFEST_ASSET}",
-                self.channel
-            )));
-        }
 
-        let mut last_error: Option<UpdateError> = None;
         for (version, release_channel, release) in candidates {
             match self
                 .verify_release(&release, &version, release_channel)
                 .await
             {
                 Ok(info) => {
-                    return Ok((info.version > self.current).then_some(info));
+                    // A valid release newer than the running build wins.
+                    if info.version > self.current {
+                        return Ok(Some(info));
+                    }
+                    // Nothing newer than the running build is installable.
+                    // Surface a rejected newer release; otherwise "up to date".
+                    return rejection.map_or(Ok(None), Err);
                 }
-                Err(err) => last_error = Some(err),
+                Err(err) => {
+                    if version > self.current && rejection.is_none() {
+                        rejection = Some(err);
+                    }
+                }
             }
         }
-        Err(last_error.unwrap_or_else(|| {
-            UpdateError::Manifest("no verifiable release on the channel".to_string())
-        }))
+        rejection.map_or(Ok(None), Err)
     }
 
     /// Verify one candidate release and pick the platform asset.
@@ -232,21 +283,15 @@ impl Updater {
         let signature_asset = release
             .asset(SIGNATURE_ASSET)
             .ok_or_else(|| UpdateError::Unsigned(SIGNATURE_ASSET.to_string()))?;
+        // Manifest and signature are release assets: they are fetched without
+        // credentials so the GitHub token can never leak to the download host.
         let manifest_bytes = self
             .http
-            .get_capped(
-                &manifest_asset.browser_download_url,
-                MAX_MANIFEST_BYTES,
-                self.token.as_deref(),
-            )
+            .get_public(&manifest_asset.browser_download_url, MAX_MANIFEST_BYTES)
             .await?;
         let signature_bytes = self
             .http
-            .get_capped(
-                &signature_asset.browser_download_url,
-                MAX_SIGNATURE_BYTES,
-                self.token.as_deref(),
-            )
+            .get_public(&signature_asset.browser_download_url, MAX_SIGNATURE_BYTES)
             .await?;
         let signature =
             std::str::from_utf8(&signature_bytes).map_err(|_| UpdateError::BadSignature)?;
@@ -315,14 +360,42 @@ impl Updater {
     /// Stage, unpack and atomically replace the installed binaries.
     ///
     /// The staged archive is kept for the applied version; other staged
-    /// versions are pruned.
+    /// versions are pruned. A single-flight `apply.lock` next to the installed
+    /// binaries serialises appliers, so two runs — even with different staging
+    /// directories — cannot replace or prune each other's files.
     pub async fn install(&self, info: &ReleaseInfo) -> Result<ApplyReport> {
+        let _lock = self.take_apply_lock()?;
         let archive = self.stage(info).await?;
+        self.install_staged(info, &archive)
+    }
+
+    /// Take the single-flight lock for this install directory.
+    ///
+    /// The lock file lives next to the binaries rather than in the staging
+    /// directory: two updaters configured with different `WIT_UPDATE_DIR`
+    /// values still mutate the same install and must serialise.
+    fn take_apply_lock(&self) -> Result<CheckLock> {
+        try_lock_file(
+            &self.install_dir,
+            APPLY_LOCK_FILE,
+            now_unix(),
+            STALE_APPLY_LOCK_SECS,
+        )?
+        .ok_or_else(|| UpdateError::ApplyInProgress(self.install_dir.display().to_string()))
+    }
+
+    /// Unpack and apply an already staged archive.
+    ///
+    /// The signed SHA-256 is re-verified here, immediately before unpacking:
+    /// the staging directory is user-writable, so the bytes on disk are checked
+    /// again after [`Updater::stage`] returned them.
+    fn install_staged(&self, info: &ReleaseInfo, archive: &Path) -> Result<ApplyReport> {
+        verify_file(archive, &info.asset.sha256)?;
         let payload = version_dir(&self.update_dir, &info.version).join("payload");
         if payload.exists() {
             std::fs::remove_dir_all(&payload)?;
         }
-        let unpacked = unpack_zip(&archive, &payload)?;
+        let unpacked = unpack_zip(archive, &payload)?;
         if unpacked.is_empty() {
             return Err(UpdateError::Archive(
                 "release archive contains no files".to_string(),
@@ -335,7 +408,15 @@ impl Updater {
     }
 
     /// Restore the `.previous` files saved by the last applied update.
+    ///
+    /// Takes the same per-install lock as [`Updater::install`]: a rollback must
+    /// never rename files while another applier is installing.
     pub fn rollback(&self) -> Result<RollbackReport> {
+        if !self.install_dir.is_dir() {
+            // Nothing to roll back; do not create the directory just to lock it.
+            return rollback(&self.install_dir);
+        }
+        let _lock = self.take_apply_lock()?;
         rollback(&self.install_dir)
     }
 
@@ -637,6 +718,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_tampered_newest_release_is_an_error_even_with_a_valid_older_one() {
+        let archive = b"zip-bytes";
+        let fixture = Fixture::new(archive).await;
+        let sha = archive_sha(archive);
+        let url = format!("{}/download/release.zip", fixture.server().uri());
+        let valid = manifest_bytes("0.1.0", "stable", &url, "release.zip", &sha);
+        fixture.serve_release("v0.1.0", false, &valid, true).await;
+
+        let tampered = manifest_bytes("0.2.0", "stable", &url, "release.zip", &sha);
+        let signature = sign_manifest(&tampered, &fixture.key);
+        let tampered = String::from_utf8(tampered)
+            .unwrap()
+            .replace("0.2.0", "0.9.9")
+            .into_bytes();
+        fixture
+            .serve("/releases/v0.2.0/release.json", &tampered)
+            .await;
+        fixture
+            .serve("/releases/v0.2.0/release.json.sig", signature.as_bytes())
+            .await;
+        fixture
+            .serve_releases(json!([
+                fixture.release_json("v0.2.0", false),
+                fixture.release_json("v0.1.0", false),
+            ]))
+            .await;
+
+        // The valid older release is the running version: "up to date" would
+        // hide that a newer release exists and failed verification.
+        let err = updater(&fixture, Channel::Stable, CURRENT)
+            .check()
+            .await
+            .unwrap_err();
+        assert!(matches!(err, UpdateError::BadSignature), "{err}");
+    }
+
+    #[tokio::test]
     async fn manifest_channel_must_match_the_prerelease_flag() {
         let archive = b"zip-bytes";
         let fixture = Fixture::new(archive).await;
@@ -773,6 +891,265 @@ mod tests {
             install_dir: updater.install_dir.clone(),
             timeout: Some(Duration::from_secs(5)),
         }
+    }
+
+    #[tokio::test]
+    async fn a_repository_without_releases_is_up_to_date() {
+        let fixture = Fixture::new(b"zip-bytes").await;
+        fixture.serve_releases(json!([])).await;
+        let info = updater(&fixture, Channel::Stable, CURRENT)
+            .check()
+            .await
+            .unwrap();
+        assert!(info.is_none(), "an empty repository is not an error");
+    }
+
+    #[tokio::test]
+    async fn releases_at_or_below_the_running_version_without_a_manifest_are_up_to_date() {
+        let fixture = Fixture::new(b"zip-bytes").await;
+        fixture
+            .serve_releases(json!([{
+                "tag_name": "v0.1.0",
+                "draft": false,
+                "prerelease": false,
+                "assets": [{
+                    "name": "what-is-this-windows-x86_64.zip",
+                    "browser_download_url": "https://example.test/release.zip"
+                }],
+            }]))
+            .await;
+        let info = updater(&fixture, Channel::Stable, CURRENT)
+            .check()
+            .await
+            .unwrap();
+        assert!(info.is_none(), "nothing newer than the running build");
+    }
+
+    #[tokio::test]
+    async fn a_newer_release_without_a_manifest_is_an_error() {
+        let fixture = Fixture::new(b"zip-bytes").await;
+        fixture
+            .serve_releases(json!([{
+                "tag_name": "v0.2.0",
+                "draft": false,
+                "prerelease": false,
+                "assets": [{
+                    "name": "what-is-this-windows-x86_64.zip",
+                    "browser_download_url": "https://example.test/release.zip"
+                }],
+            }]))
+            .await;
+        let err = updater(&fixture, Channel::Stable, CURRENT)
+            .check()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, UpdateError::Manifest(message) if message.contains("carries no release.json")),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_github_token_is_only_sent_to_the_api_listing() {
+        let archive = zip_bytes(&[("what-is-this.exe", b"new-cli")]);
+        let fixture = Fixture::new(&archive).await;
+        let sha = archive_sha(&archive);
+        let url = format!("{}/download/release.zip", fixture.server().uri());
+        let manifest = manifest_bytes("0.2.0", "stable", &url, "release.zip", &sha);
+        fixture
+            .serve_release("v0.2.0", false, &manifest, true)
+            .await;
+        fixture
+            .serve_releases(json!([fixture.release_json("v0.2.0", false)]))
+            .await;
+
+        let base = updater(&fixture, Channel::Stable, CURRENT);
+        let updater = Updater::new(UpdaterOptions {
+            token: Some("ghp_test_token".to_string()),
+            install_dir: tempfile::tempdir().unwrap().keep(),
+            ..updater_options(&base)
+        })
+        .unwrap();
+
+        let info = updater.check().await.unwrap().unwrap();
+        updater.install(&info).await.unwrap();
+
+        let requests = fixture.server().received_requests().await.unwrap();
+        let authorization = |request: &wiremock::Request| {
+            request
+                .headers
+                .get("authorization")
+                .map(|value| value.to_str().unwrap().to_string())
+        };
+        let listing = requests
+            .iter()
+            .find(|request| request.url.path().starts_with("/repos/"))
+            .expect("the release listing was requested");
+        assert_eq!(
+            authorization(listing).as_deref(),
+            Some("Bearer ghp_test_token"),
+            "the API listing is authenticated"
+        );
+        for request in requests
+            .iter()
+            .filter(|request| !request.url.path().starts_with("/repos/"))
+        {
+            assert!(
+                authorization(request).is_none(),
+                "the token leaked to {}",
+                request.url
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_concurrent_apply_is_refused_and_does_not_prune() {
+        let archive = zip_bytes(&[("what-is-this.exe", b"new-cli")]);
+        let fixture = Fixture::new(&archive).await;
+        let sha = archive_sha(&archive);
+        let url = format!("{}/download/release.zip", fixture.server().uri());
+        let manifest = manifest_bytes("0.2.0", "stable", &url, "release.zip", &sha);
+        fixture
+            .serve_release("v0.2.0", false, &manifest, true)
+            .await;
+        fixture
+            .serve_releases(json!([fixture.release_json("v0.2.0", false)]))
+            .await;
+        let updater = updater(&fixture, Channel::Stable, CURRENT);
+        let info = updater.check().await.unwrap().unwrap();
+
+        // Another applier holds the per-install lock.
+        std::fs::write(updater.install_dir().join(APPLY_LOCK_FILE), b"held 0\n").unwrap();
+        // A staged directory from that applier must survive our refusal.
+        let other = version_dir(
+            updater.update_dir(),
+            &semver::Version::parse("0.0.9").unwrap(),
+        );
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("staged.zip"), b"keep").unwrap();
+
+        let err = updater.install(&info).await.unwrap_err();
+        assert!(matches!(err, UpdateError::ApplyInProgress(_)), "{err}");
+        assert!(
+            other.join("staged.zip").exists(),
+            "a refused apply must not prune another applier's staging"
+        );
+        assert!(updater.install_dir().join(APPLY_LOCK_FILE).exists());
+        assert!(
+            !updater.update_dir().join(APPLY_LOCK_FILE).exists(),
+            "the apply lock is per install, not per staging directory"
+        );
+        let installed: Vec<String> = std::fs::read_dir(updater.install_dir())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .filter(|name| name != APPLY_LOCK_FILE)
+            .collect();
+        assert!(
+            installed.is_empty(),
+            "a refused apply installs nothing: {installed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn two_appliers_with_different_staging_dirs_never_both_apply() {
+        let archive = zip_bytes(&[("what-is-this.exe", b"new-cli")]);
+        let fixture = Fixture::new(&archive).await;
+        let sha = archive_sha(&archive);
+        let url = format!("{}/download/release.zip", fixture.server().uri());
+        let manifest = manifest_bytes("0.2.0", "stable", &url, "release.zip", &sha);
+        fixture
+            .serve_release("v0.2.0", false, &manifest, true)
+            .await;
+        fixture
+            .serve_releases(json!([fixture.release_json("v0.2.0", false)]))
+            .await;
+
+        let first = updater(&fixture, Channel::Stable, CURRENT);
+        let info = first.check().await.unwrap().unwrap();
+        // Second applier: same install directory, different staging root.
+        let second = Updater::new(UpdaterOptions {
+            update_dir: tempfile::tempdir().unwrap().keep(),
+            install_dir: first.install_dir().to_path_buf(),
+            ..updater_options(&first)
+        })
+        .unwrap();
+
+        let (left, right) = tokio::join!(first.install(&info), second.install(&info));
+        let successes = usize::from(left.is_ok()) + usize::from(right.is_ok());
+        assert_eq!(successes, 1, "exactly one applier may install");
+        let refused = if let Err(err) = left {
+            err
+        } else {
+            right.unwrap_err()
+        };
+        assert!(
+            matches!(refused, UpdateError::ApplyInProgress(_)),
+            "{refused}"
+        );
+        assert!(!first.install_dir().join(APPLY_LOCK_FILE).exists());
+    }
+
+    #[tokio::test]
+    async fn rollback_takes_the_same_per_install_lock() {
+        let fixture = Fixture::new(b"zip-bytes").await;
+        let updater = updater(&fixture, Channel::Stable, CURRENT);
+        std::fs::write(updater.install_dir().join(APPLY_LOCK_FILE), b"held 0\n").unwrap();
+        let err = updater.rollback().unwrap_err();
+        assert!(matches!(err, UpdateError::ApplyInProgress(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn install_reverifies_the_staged_digest_before_applying() {
+        let archive = zip_bytes(&[("what-is-this.exe", b"new-cli")]);
+        let fixture = Fixture::new(&archive).await;
+        let sha = archive_sha(&archive);
+        let url = format!("{}/download/release.zip", fixture.server().uri());
+        let manifest = manifest_bytes("0.2.0", "stable", &url, "release.zip", &sha);
+        fixture
+            .serve_release("v0.2.0", false, &manifest, true)
+            .await;
+        fixture
+            .serve_releases(json!([fixture.release_json("v0.2.0", false)]))
+            .await;
+        let updater = updater(&fixture, Channel::Stable, CURRENT);
+        let info = updater.check().await.unwrap().unwrap();
+        let staged = updater.stage(&info).await.unwrap();
+        // The staging directory is user-writable: replace the archive after
+        // staging and prove the digest is checked again right before unpack.
+        std::fs::write(&staged, b"tampered-after-staging").unwrap();
+
+        let err = updater.install_staged(&info, &staged).unwrap_err();
+        assert!(matches!(err, UpdateError::Checksum { .. }), "{err}");
+        assert_eq!(
+            std::fs::read_dir(updater.install_dir()).unwrap().count(),
+            0,
+            "nothing is applied from a changed archive"
+        );
+    }
+
+    #[test]
+    fn debug_output_redacts_the_github_token() {
+        let options = UpdaterOptions {
+            repo: Some("owner/repo".to_string()),
+            api_base: Some("http://127.0.0.1:9".to_string()),
+            channel: Channel::Stable,
+            current_version: CURRENT.to_string(),
+            os: Some("windows".to_string()),
+            arch: Some("x86_64".to_string()),
+            keys: Some(TrustedKeys::default()),
+            token: Some("ghp_secret_value".to_string()),
+            update_dir: tempfile::tempdir().unwrap().keep(),
+            install_dir: tempfile::tempdir().unwrap().keep(),
+            timeout: Some(Duration::from_secs(5)),
+        };
+        let debug = format!("{options:?}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        assert!(!debug.contains("ghp_secret_value"), "{debug}");
+
+        let updater = Updater::new(options).unwrap();
+        let debug = format!("{updater:?}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        assert!(!debug.contains("ghp_secret_value"), "{debug}");
     }
 
     #[test]

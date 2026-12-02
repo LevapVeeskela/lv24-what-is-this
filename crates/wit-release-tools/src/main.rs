@@ -309,6 +309,8 @@ fn parse_asset(spec: &str) -> Result<ReleaseAsset> {
     if !is_valid_sha256(&sha256) {
         bail!("asset {spec:?} has an invalid sha256");
     }
+    // Same transport rule as the updater: HTTPS, or plain HTTP to loopback.
+    wit_update::validate_url(parts[4]).map_err(|err| anyhow::anyhow!("asset {spec:?}: {err}"))?;
     Ok(ReleaseAsset {
         kind: AssetKind::parse(parts[0]).map_err(|err| anyhow::anyhow!("{err}"))?,
         os: parts[1].to_string(),
@@ -391,6 +393,20 @@ mod tests {
         assert_eq!(asset.sha256, sha);
         assert!(parse_asset("cli,windows,x86_64,x.zip,https://e.test/x.zip,short").is_err());
         assert!(parse_asset("cli,windows,x86_64,x.zip").is_err());
+    }
+
+    #[test]
+    fn asset_urls_are_https_or_loopback_http() {
+        let sha = "a".repeat(64);
+        let http = format!("cli,windows,x86_64,x.zip,http://example.com/x.zip,{sha}");
+        assert!(parse_asset(&http).is_err(), "plain HTTP to the internet");
+        let loopback = format!("cli,windows,x86_64,x.zip,http://127.0.0.1:8080/x.zip,{sha}");
+        assert!(
+            parse_asset(&loopback).is_ok(),
+            "loopback HTTP is the test seam"
+        );
+        let ftp = format!("cli,windows,x86_64,x.zip,ftp://example.test/x.zip,{sha}");
+        assert!(parse_asset(&ftp).is_err());
     }
 
     #[test]
