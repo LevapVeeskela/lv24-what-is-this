@@ -10,7 +10,7 @@
 //! parsers ([`parse_package_json`]) are pure and unit-tested; execution is
 //! Windows-only.
 
-use std::io::{Read as _, Seek as _, SeekFrom};
+use std::io::{Read, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -362,14 +362,85 @@ pub fn check_external_location(
     ExternalLocationCheck::valid(dll.to_path_buf())
 }
 
+/// Best-effort request for UTF-8 console output. Wrapped in `try/catch`:
+/// older/constrained PowerShell hosts must keep running and fall back to the
+/// tolerant decoder below.
+#[cfg(windows)]
+const POWERSHELL_UTF8_PREAMBLE: &str = "try{[Console]::OutputEncoding=[Text.UTF8Encoding]::new();\
+$OutputEncoding=[Text.UTF8Encoding]::new()}catch{};";
+
+/// Decode captured PowerShell bytes without ever failing on the encoding.
+///
+/// Windows PowerShell can emit UTF-8, UTF-16LE (BOM or an ASCII-heavy
+/// no-BOM payload) or the active ANSI codepage depending on host/redirection
+/// settings. Status and install must not fail because stderr is CP1251.
+#[must_use]
+fn decode_powershell_output(bytes: &[u8]) -> String {
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8_lossy(rest).into_owned();
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return decode_utf16le(rest);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return decode_utf16be(rest);
+    }
+    if looks_like_utf16le(bytes) {
+        return decode_utf16le(bytes);
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Even-length text with a zero high byte in most code units is ASCII-ish
+/// UTF-16LE without a BOM (PowerShell JSON leaves many such units).
+#[must_use]
+fn looks_like_utf16le(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 || !bytes.len().is_multiple_of(2) {
+        return false;
+    }
+    let units = bytes.len() / 2;
+    let zero_high = bytes.chunks_exact(2).filter(|pair| pair[1] == 0).count();
+    zero_high * 2 >= units
+}
+
+#[must_use]
+fn decode_utf16le(bytes: &[u8]) -> String {
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+#[must_use]
+fn decode_utf16be(bytes: &[u8]) -> String {
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+/// Read a pipe into raw bytes (decoding happens separately, so a non-UTF-8
+/// byte stream is never a hard error).
+#[cfg(windows)]
+fn read_pipe_bytes(pipe: &mut impl Read, what: &str) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    pipe.read_to_end(&mut bytes)
+        .map_err(|err| WitError::Provider(format!("cannot read {what}: {err}")))?;
+    Ok(bytes)
+}
+
 /// Run a fixed PowerShell script with a hard wall-clock bound.
 ///
 /// The child is spawned (not `.output()`, which can block forever), polled
 /// with `try_wait`, and killed on timeout. Output is read only after the
 /// process exits; the scripts emit at most one small JSON line (query) or
-/// short status text (mutations).
+/// short status text (mutations). Encoding is requested as UTF-8 and decoded
+/// tolerantly on the way back.
 #[cfg(windows)]
 fn run_powershell_bounded(script: &str, timeout: Duration) -> Result<String> {
+    let command = format!("{POWERSHELL_UTF8_PREAMBLE}{script}");
     let mut child = Command::new("powershell.exe")
         .args([
             "-NoProfile",
@@ -377,7 +448,7 @@ fn run_powershell_bounded(script: &str, timeout: Duration) -> Result<String> {
             "-ExecutionPolicy",
             "Bypass",
             "-Command",
-            script,
+            command.as_str(),
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -408,25 +479,21 @@ fn run_powershell_bounded(script: &str, timeout: Duration) -> Result<String> {
             }
         }
     };
-    let mut stdout = String::new();
-    let mut stderr = String::new();
-    if let Some(mut pipe) = child.stdout.take() {
-        pipe.read_to_string(&mut stdout).map_err(|err| {
-            WitError::Provider(format!("cannot read package command output: {err}"))
-        })?;
-    }
-    if let Some(mut pipe) = child.stderr.take() {
-        pipe.read_to_string(&mut stderr).map_err(|err| {
-            WitError::Provider(format!("cannot read package command error: {err}"))
-        })?;
-    }
+    let stdout = match child.stdout.take() {
+        Some(mut pipe) => read_pipe_bytes(&mut pipe, "package command output")?,
+        None => Vec::new(),
+    };
+    let stderr = match child.stderr.take() {
+        Some(mut pipe) => read_pipe_bytes(&mut pipe, "package command error")?,
+        None => Vec::new(),
+    };
     if !status.success() {
         return Err(WitError::Provider(format!(
             "package command failed: {}",
-            stderr.trim()
+            decode_powershell_output(&stderr).trim()
         )));
     }
-    Ok(stdout)
+    Ok(decode_powershell_output(&stdout))
 }
 
 /// Mutating package commands keep a generous bound; probes use
@@ -640,6 +707,43 @@ mod tests {
             "Dev Mode off is exit 3, got: {err}"
         );
         assert!(err.to_string().contains("Developer Mode"), "{err}");
+    }
+
+    fn utf16le_bytes(text: &str, bom: bool) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        if bom {
+            bytes.extend_from_slice(&[0xFF, 0xFE]);
+        }
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn captured_powershell_output_decodes_utf16_and_ansi() {
+        // UTF-8 with BOM.
+        assert_eq!(
+            decode_powershell_output(b"\xEF\xBB\xBFplain utf-8"),
+            "plain utf-8"
+        );
+        // UTF-16LE with BOM, including non-ASCII text.
+        assert_eq!(
+            decode_powershell_output(&utf16le_bytes("Ошибка пакета", true)),
+            "Ошибка пакета"
+        );
+        // ASCII-heavy UTF-16LE without a BOM (PowerShell redirected JSON).
+        assert_eq!(
+            decode_powershell_output(&utf16le_bytes(r#"{"Name":"LV24.WhatIsThis"}"#, false)),
+            r#"{"Name":"LV24.WhatIsThis"}"#
+        );
+        // ANSI/CP1251 stderr must not fail or panic; diagnostics stay ASCII.
+        let ansi = b"error: \xcf\xf0\xee\xe1\xeb\xe5\xec\xe0";
+        let decoded = decode_powershell_output(ansi);
+        assert!(decoded.starts_with("error:"), "{decoded}");
+        assert!(decoded.contains('\u{FFFD}'), "{decoded}");
+        // Plain UTF-8 stays unchanged.
+        assert_eq!(decode_powershell_output(b"plain"), "plain");
     }
 
     #[test]

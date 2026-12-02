@@ -158,6 +158,11 @@ the cache — the menu follows without an Explorer restart.
   `what-is-this.exe` (pre-launcher install or a bundle without
   `wit-menu-open.exe`); run `what-is-this menu install --no-top-level` again
   after the launcher is installed.
+- **`cannot read package command error: stream did not contain valid UTF-8`**
+  → an older build decoded PowerShell output strictly. Replace
+  `what-is-this.exe` with the current build and retry `menu install`; the
+  probe now requests UTF-8 and falls back to UTF-16LE/ANSI decoding, and an
+  unreadable stderr only affects diagnostics, never the install result.
 
 ## Versions
 
