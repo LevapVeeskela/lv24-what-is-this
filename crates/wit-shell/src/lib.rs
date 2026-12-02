@@ -4,14 +4,16 @@
 //! Two mechanisms, in priority order:
 //!
 //! 1. **Top-level menu** — the sparse-MSIX package (`LV24.WhatIsThis`)
-//!    serving `WhatIsThis.Menu.dll` (`IExplorerCommand`) for files (`*`)
-//!    and directories. The dev path registers the loose manifest with
+//!    serving `WhatIsThis.Menu.dll` (`IExplorerCommand`) for files (`*`),
+//!    directories and a folder's empty background (`Directory\Background`).
+//!    The dev path registers the loose manifest with
 //!    `Add-AppxPackage -Register` and needs Developer Mode exactly once;
-//!    the signed release path is a future build.
+//!    the signed release path is a future build (no certificate ships).
 //! 2. **Registry fallback verb** — per-user (`HKCU`, no admin, no identity)
-//!    verbs under `*\shell` and `Directory\shell` that land in the classic
-//!    "Show more options" menu; the label is the localized literal from the
-//!    secret-free menu cache.
+//!    verbs under `*\shell`, `Directory\shell` and
+//!    `Directory\Background\shell` that land in the classic "Show more
+//!    options" menu; the label is the localized literal from the secret-free
+//!    menu cache.
 //!
 //! Install validates everything first (external dir and files, manifest,
 //! Developer Mode, `--dev` support) and only then writes: DLL sync, menu
@@ -42,8 +44,25 @@ pub mod msix;
 pub mod registry;
 pub mod status;
 
+pub use wit_menu::menu_launch;
+
 /// Name of the sparse-MSIX package (`Get-AppxPackage -Name`).
 pub const PACKAGE_NAME: &str = "LV24.WhatIsThis";
+
+/// The single source of the package version.
+///
+/// Mirrored verbatim in `packaging/windows/msix/AppxManifest.xml`
+/// (`Identity/@Version`, four numeric parts); a unit test fails when the two
+/// drift. `menu status`/`doctor` compare the installed package version with
+/// this constant and report "registered but broken" on a mismatch.
+///
+/// Do not bump this unless the installer/release flow requires it: a signed
+/// package cannot be re-registered under the same identity with a lower
+/// version (`0x80073CF9`), and the dev `-Register` path has the same
+/// constraint. The workspace/Tauri app version (`0.1.0`) is a separate
+/// product version and is not the MSIX package version. `menu-cache.json`'s
+/// `version` is the cache schema version ([`wit_contract::menu`]), not this.
+pub const PACKAGE_VERSION: &str = "1.0.0.0";
 
 /// Legacy `wit_menu.dll` build output, renamed into the external location.
 pub const LEGACY_DLL_FILE: &str = "wit_menu.dll";
@@ -51,15 +70,54 @@ pub const LEGACY_DLL_FILE: &str = "wit_menu.dll";
 /// Env var disabling OS-keychain access (same test/CI seam as the CLI).
 const KEYRING_DISABLED_ENV: &str = "WIT_KEYRING_DISABLED";
 
+/// Tri-state result of the installed-package probe.
+///
+/// `menu status`/`doctor` must never collapse [`Self::Unknown`] into
+/// "not installed": a wedged or missing PowerShell is a probe failure, not
+/// proof that the package is absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum PackageProbeState {
+    /// PowerShell answered and no package matched.
+    #[default]
+    Absent,
+    /// The package is registered.
+    Present,
+    /// The probe failed or timed out; the package state is unknown.
+    Unknown,
+}
+
 /// Installation status of the Windows shell-menu integration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MenuStatus {
     /// Any menu wiring (top-level package or registry fallback) is present.
     pub installed: bool,
-    /// The sparse-MSIX top-level package is registered.
+    /// The sparse-MSIX top-level package is registered (only `true` for a
+    /// successful [`PackageProbeState::Present`] probe).
     pub top_level: bool,
-    /// The HKCU registry fallback entries are present.
+    /// Tri-state package probe result.
+    #[serde(default)]
+    pub top_level_probe: PackageProbeState,
+    /// Probe failure detail when [`Self::top_level_probe`] is
+    /// [`PackageProbeState::Unknown`].
+    #[serde(default)]
+    pub top_level_probe_error: Option<String>,
+    /// The HKCU registry fallback entries for files and directories are
+    /// complete (`*` and `Directory`, label + command) and their command
+    /// targets exist.
     pub fallback: bool,
+    /// Why the core fallback verbs are registered but unusable (e.g. the
+    /// command target file is gone), when [`Self::fallback`] is `false` but
+    /// the keys exist.
+    #[serde(default)]
+    pub fallback_broken: Option<String>,
+    /// The additive `Directory\Background` fallback verb is present and its
+    /// command target exists.
+    #[serde(default)]
+    pub fallback_background: bool,
+    /// Why the `Directory\Background` verb is registered but unusable.
+    #[serde(default)]
+    pub fallback_background_broken: Option<String>,
     /// `menu-cache.json` exists in the cache directory.
     pub cache_present: bool,
     /// Resolved GUI executable path, when known.
@@ -68,6 +126,19 @@ pub struct MenuStatus {
     pub package_name: String,
     /// Installed package version, when known.
     pub version: Option<String>,
+    /// Registered sparse-MSIX external location (`Get-AppxPackage`
+    /// `InstallLocation`), when a package is installed.
+    #[serde(default)]
+    pub external_location: Option<PathBuf>,
+    /// Health of the top-level menu payload at [`Self::external_location`]:
+    /// the menu DLL exists and matches the expected architecture and package
+    /// version. `None` when no package is registered.
+    #[serde(default)]
+    pub external_location_valid: Option<bool>,
+    /// Why the registered top-level menu is unusable ("registered but
+    /// broken"), when [`Self::external_location_valid`] is `Some(false)`.
+    #[serde(default)]
+    pub external_location_detail: Option<String>,
 }
 
 impl Default for MenuStatus {
@@ -75,11 +146,19 @@ impl Default for MenuStatus {
         Self {
             installed: false,
             top_level: false,
+            top_level_probe: PackageProbeState::Absent,
+            top_level_probe_error: None,
             fallback: false,
+            fallback_broken: None,
+            fallback_background: false,
+            fallback_background_broken: None,
             cache_present: false,
             gui_path: None,
             package_name: PACKAGE_NAME.to_string(),
             version: None,
+            external_location: None,
+            external_location_valid: None,
+            external_location_detail: None,
         }
     }
 }
@@ -128,7 +207,11 @@ pub fn install(
 ///
 /// The external dir must hold `WhatIsThis.exe` and `what-is-this.exe`, plus
 /// `WhatIsThis.Menu.dll` when `top_level`; a stale `WhatIsThis.Menu.dll` is
-/// refreshed from `wit_menu.dll` whenever the source differs.
+/// refreshed from `wit_menu.dll` whenever the source differs. When the
+/// windowed `wit-menu-open.exe` launcher is present (the shipped layout),
+/// the fallback verb targets it instead of the console CLI; without it the
+/// verb keeps the legacy `what-is-this.exe open --provider wit-menu` target
+/// so an incremental upgrade never leaves a dead menu entry.
 ///
 /// # Errors
 ///
@@ -274,11 +357,16 @@ fn verify_uninstalled(after: &MenuStatus) -> Result<()> {
             after.package_name, after.package_name
         )));
     }
-    if after.fallback {
+    if after.fallback
+        || after.fallback_background
+        || after.fallback_broken.is_some()
+        || after.fallback_background_broken.is_some()
+    {
         return Err(WitError::Provider(
             "registry fallback is still present after uninstall; remove \
-             HKCU\\Software\\Classes\\*\\shell\\LV24WhatIsThis and \
-             HKCU\\Software\\Classes\\Directory\\shell\\LV24WhatIsThis manually"
+             HKCU\\Software\\Classes\\*\\shell\\LV24WhatIsThis, \
+             HKCU\\Software\\Classes\\Directory\\shell\\LV24WhatIsThis and \
+             HKCU\\Software\\Classes\\Directory\\Background\\shell\\LV24WhatIsThis manually"
                 .to_string(),
         ));
     }
@@ -579,11 +667,42 @@ mod tests {
         let status = MenuStatus::default();
         assert!(!status.installed);
         assert!(!status.top_level);
+        assert_eq!(status.top_level_probe, PackageProbeState::Absent);
+        assert_eq!(status.top_level_probe_error, None);
         assert!(!status.fallback);
+        assert_eq!(status.fallback_broken, None);
+        assert!(!status.fallback_background);
+        assert_eq!(status.fallback_background_broken, None);
         assert!(!status.cache_present);
         assert_eq!(status.gui_path, None);
         assert_eq!(status.package_name, PACKAGE_NAME);
         assert_eq!(status.version, None);
+        assert_eq!(status.external_location, None);
+        assert_eq!(status.external_location_valid, None);
+        assert_eq!(status.external_location_detail, None);
+    }
+
+    /// The MSIX manifest `Identity/@Version` must match
+    /// [`PACKAGE_VERSION`]; this is the single-version-source guard.
+    #[test]
+    fn package_version_matches_the_msix_manifest() {
+        let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packaging/windows/msix/AppxManifest.xml");
+        let manifest = std::fs::read_to_string(&manifest_path)
+            .unwrap_or_else(|err| panic!("cannot read {}: {err}", manifest_path.display()));
+        let identity = manifest
+            .split("<Identity")
+            .nth(1)
+            .expect("an Identity element is present");
+        let version = identity
+            .split("Version=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("Identity/@Version is present");
+        assert_eq!(
+            version, PACKAGE_VERSION,
+            "AppxManifest.xml Identity/@Version and wit_shell::PACKAGE_VERSION drifted"
+        );
     }
 
     #[test]
@@ -703,6 +822,14 @@ mod tests {
         let err = verify_uninstalled(&lingering_fallback).expect_err("fallback leftover must fail");
         assert!(matches!(err, WitError::Provider(_)), "{err}");
         assert!(err.to_string().contains("still present"), "{err}");
+        let lingering_background = MenuStatus {
+            fallback_background: true,
+            installed: true,
+            ..MenuStatus::default()
+        };
+        let err =
+            verify_uninstalled(&lingering_background).expect_err("background leftover must fail");
+        assert!(err.to_string().contains("Background"), "{err}");
     }
 
     #[test]

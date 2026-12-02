@@ -10,10 +10,14 @@
 //! parsers ([`parse_package_json`]) are pure and unit-tested; execution is
 //! Windows-only.
 
-use std::path::Path;
-use std::process::Command;
+use std::io::{Read as _, Seek as _, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use wit_core::{Result, WitError};
+
+use crate::registry::MENU_DLL_FILE;
 
 /// Subkey reporting Developer Mode (under `HKEY_LOCAL_MACHINE`).
 pub const DEVELOPER_MODE_SUBKEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock";
@@ -31,6 +35,28 @@ pub fn dev_mode_error() -> WitError {
             + "/t REG_DWORD /f /v AllowDevelopmentWithoutDevLicense /d 1), "
             + "then re-run `what-is-this menu install --dev`",
     )
+}
+
+/// Upper bound for a read-only `Get-AppxPackage` probe. It runs on the
+/// `menu status`/`doctor` path, so a wedged PowerShell must not hang the
+/// command.
+pub const PACKAGE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Upper bound for a mutating package command (`Add-AppxPackage` /
+/// `Remove-AppxPackage`), which can legitimately take longer.
+pub const PACKAGE_MUTATION_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Result of probing the sparse-MSIX package: present, definitively absent,
+/// or the probe itself failed (unknown).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PackageProbe {
+    /// The package is registered; its facts are attached.
+    Present(PackageInfo),
+    /// PowerShell answered and no package matched.
+    Absent,
+    /// PowerShell could not be started, failed, or timed out: the state is
+    /// unknown, not absent.
+    Unknown(String),
 }
 
 /// Installed sparse-MSIX package facts (a subset of `Get-AppxPackage`).
@@ -117,9 +143,234 @@ pub fn parse_package_json(text: &str) -> Option<PackageInfo> {
     })
 }
 
+/// Result of resolving the top-level menu payload behind a registered sparse
+/// package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalLocationCheck {
+    /// The menu DLL was found and its architecture/version/bytes agree with
+    /// the registration.
+    pub valid: bool,
+    /// Actionable reason when [`Self::valid`] is `false`.
+    pub detail: Option<String>,
+    /// The DLL that was validated (the registered `MenuDllPath` or
+    /// `InstallLocation\WhatIsThis.Menu.dll`).
+    pub resolved_dll: Option<PathBuf>,
+}
+
+impl ExternalLocationCheck {
+    fn valid(dll: PathBuf) -> Self {
+        Self {
+            valid: true,
+            detail: None,
+            resolved_dll: Some(dll),
+        }
+    }
+
+    fn broken(detail: impl Into<String>) -> Self {
+        Self {
+            valid: false,
+            detail: Some(detail.into()),
+            resolved_dll: None,
+        }
+    }
+}
+
+/// Registry key reporting the OS-native processor architecture.
+const OS_ENV_SUBKEY: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
+/// Value name inside [`OS_ENV_SUBKEY`].
+const OS_ARCH_VALUE: &str = "PROCESSOR_ARCHITECTURE";
+
+/// Map an OS architecture label to its PE machine type.
+#[must_use]
+fn machine_for_arch_label(label: &str) -> Option<u16> {
+    match label.trim().to_ascii_uppercase().as_str() {
+        "AMD64" => Some(0x8664),
+        "ARM64" => Some(0xAA64),
+        "X86" => Some(0x014C),
+        _ => None,
+    }
+}
+
+/// Native OS architecture from the machine-wide environment, independent of
+/// any WOW64/emulation of the current process.
 #[cfg(windows)]
-fn run_powershell(script: &str) -> Result<String> {
-    let output = Command::new("powershell.exe")
+fn native_os_machine() -> Option<u16> {
+    winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
+        .open_subkey(OS_ENV_SUBKEY)
+        .ok()?
+        .get_value::<String, _>(OS_ARCH_VALUE)
+        .ok()
+        .as_deref()
+        .and_then(machine_for_arch_label)
+}
+
+#[cfg(not(windows))]
+fn native_os_machine() -> Option<u16> {
+    None
+}
+
+/// Machine type expected of the menu DLL: the **OS-native** architecture,
+/// not the CLI process architecture. The COM surrogate (`dllhost.exe`) is
+/// native, so an x64 CLI running under emulation on arm64 Windows must not
+/// validate an x64 DLL as loadable by the arm64 surrogate — the top-level
+/// menu would be dead. The process architecture is only a fallback when the
+/// machine-wide value cannot be read.
+#[must_use]
+pub fn expected_pe_machine() -> u16 {
+    if let Some(machine) = native_os_machine() {
+        return machine;
+    }
+    if cfg!(target_arch = "aarch64") {
+        0xAA64
+    } else if cfg!(target_arch = "x86") {
+        0x014C
+    } else {
+        0x8664
+    }
+}
+
+/// Human label for a PE machine type (diagnostics only).
+#[must_use]
+pub fn machine_label(machine: u16) -> &'static str {
+    match machine {
+        0x8664 => "x64",
+        0xAA64 => "arm64",
+        0x014C => "x86",
+        0x0200 => "ia64",
+        _ => "unknown",
+    }
+}
+
+/// Read the `IMAGE_FILE_HEADER.Machine` value of a PE file (pure Rust: no
+/// loader, no unsafe, no dependency on the Windows API).
+#[must_use]
+pub fn pe_machine(path: &Path) -> Option<u16> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut dos = [0u8; 0x40];
+    file.read_exact(&mut dos).ok()?;
+    if &dos[0..2] != b"MZ" {
+        return None;
+    }
+    let offset = u32::from_le_bytes(dos[0x3C..0x40].try_into().ok()?);
+    let mut header = [0u8; 6];
+    file.seek(SeekFrom::Start(u64::from(offset))).ok()?;
+    file.read_exact(&mut header).ok()?;
+    if &header[0..4] != b"PE\0\0" {
+        return None;
+    }
+    Some(u16::from_le_bytes([header[4], header[5]]))
+}
+
+/// True when both files exist with identical bytes.
+fn same_file_bytes(a: &Path, b: &Path) -> bool {
+    match (std::fs::read(a), std::fs::read(b)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
+
+/// Validate the payload behind a registered top-level package.
+///
+/// Two locations are considered, in order:
+///
+/// 1. `<InstallLocation>\WhatIsThis.Menu.dll` — the documented layout when
+///    the package root is the external location;
+/// 2. the `HKCU\Software\LV24\WhatIsThis\MenuDllPath` value written by
+///    `menu install` — for sparse `-Register`/MSIX registrations
+///    `InstallLocation` is the *manifest* directory (e.g. `…\msix`) while
+///    the COM `Path` resolves against the external location.
+///
+/// Reports "registered but broken" when neither resolves, the PE machine is
+/// wrong, the package version differs from `expected_version`, or the two
+/// copies disagree (a partially refreshed install).
+#[must_use]
+pub fn check_external_location(
+    package: &PackageInfo,
+    registered_dll: Option<&Path>,
+    expected_version: &str,
+) -> ExternalLocationCheck {
+    let install_dll = package
+        .install_location
+        .as_deref()
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .map(|dir| Path::new(dir).join(MENU_DLL_FILE));
+    let registered_existing = registered_dll.filter(|path| path.is_file());
+
+    let resolved = install_dll
+        .as_deref()
+        .filter(|path| path.is_file())
+        .or(registered_existing);
+    let Some(dll) = resolved else {
+        let mut looked = Vec::new();
+        if let Some(path) = &install_dll {
+            looked.push(path.display().to_string());
+        }
+        looked.push(format!(
+            "MenuDllPath={}",
+            registered_dll
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "(not set)".to_string())
+        ));
+        return ExternalLocationCheck::broken(format!(
+            "{MENU_DLL_FILE} not found at the registered location(s): {}; \
+             reinstall from the binary directory (`menu install --dev`)",
+            looked.join(", ")
+        ));
+    };
+
+    // A partially refreshed install leaves two different DLLs behind.
+    if let (Some(install), Some(registered)) = (install_dll.as_deref(), registered_existing)
+        && install.is_file()
+        && !same_file_bytes(install, registered)
+    {
+        return ExternalLocationCheck::broken(format!(
+            "{} and MenuDllPath differ; run `menu install` to refresh the payload",
+            install.display()
+        ));
+    }
+
+    let expected = expected_pe_machine();
+    match pe_machine(dll) {
+        Some(machine) if machine == expected => {}
+        Some(machine) => {
+            return ExternalLocationCheck::broken(format!(
+                "{} is {} (PE 0x{machine:04X}), expected {} (0x{expected:04X}); \
+                 install the build for this OS",
+                dll.display(),
+                machine_label(machine),
+                machine_label(expected)
+            ));
+        }
+        None => {
+            return ExternalLocationCheck::broken(format!(
+                "{} is not a valid PE image; rebuild `wit-menu`",
+                dll.display()
+            ));
+        }
+    }
+
+    if let Some(version) = package.version.as_deref()
+        && version != expected_version
+    {
+        return ExternalLocationCheck::broken(format!(
+            "package version {version} does not match the expected {expected_version}; \
+             re-register the current build"
+        ));
+    }
+
+    ExternalLocationCheck::valid(dll.to_path_buf())
+}
+
+/// Run a fixed PowerShell script with a hard wall-clock bound.
+///
+/// The child is spawned (not `.output()`, which can block forever), polled
+/// with `try_wait`, and killed on timeout. Output is read only after the
+/// process exits; the scripts emit at most one small JSON line (query) or
+/// short status text (mutations).
+#[cfg(windows)]
+fn run_powershell_bounded(script: &str, timeout: Duration) -> Result<String> {
+    let mut child = Command::new("powershell.exe")
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -128,16 +379,61 @@ fn run_powershell(script: &str) -> Result<String> {
             "-Command",
             script,
         ])
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|err| WitError::Provider(format!("cannot start powershell.exe: {err}")))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(WitError::Provider(format!(
+                        "package command timed out after {}s; the package state is unknown",
+                        timeout.as_secs()
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(WitError::Provider(format!(
+                    "cannot poll powershell.exe: {err}"
+                )));
+            }
+        }
+    };
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stdout.take() {
+        pipe.read_to_string(&mut stdout).map_err(|err| {
+            WitError::Provider(format!("cannot read package command output: {err}"))
+        })?;
+    }
+    if let Some(mut pipe) = child.stderr.take() {
+        pipe.read_to_string(&mut stderr).map_err(|err| {
+            WitError::Provider(format!("cannot read package command error: {err}"))
+        })?;
+    }
+    if !status.success() {
         return Err(WitError::Provider(format!(
             "package command failed: {}",
             stderr.trim()
         )));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(stdout)
+}
+
+/// Mutating package commands keep a generous bound; probes use
+/// [`PACKAGE_PROBE_TIMEOUT`].
+#[cfg(windows)]
+fn run_powershell(script: &str) -> Result<String> {
+    run_powershell_bounded(script, PACKAGE_MUTATION_TIMEOUT)
 }
 
 /// True when Developer Mode is on (non-Windows: always false).
@@ -167,29 +463,57 @@ pub fn register_dev(manifest: &Path, external_dir: &Path) -> Result<()> {
     run_powershell(&script).map(|_| ())
 }
 
-/// Best-effort package query: `None` when absent or unreadable (status path
-/// must never fail).
+/// Best-effort package query: `None` when absent or unreadable (legacy
+/// callers; status uses [`probe_package`] to keep absence and probe failure
+/// apart).
 #[must_use]
 pub fn query_package(package_name: &str) -> Option<PackageInfo> {
     query_package_result(package_name).ok().flatten()
 }
 
-/// Fallible package query: `Ok(None)` when absent, `Err` when PowerShell
-/// itself fails. Removal and uninstall verification use this so a broken
-/// query never masquerades as "not installed".
-pub fn query_package_result(package_name: &str) -> Result<Option<PackageInfo>> {
+/// Probe the package with a bounded PowerShell call and the tri-state
+/// result the status path needs. Non-Windows is a definitive [`Absent`]:
+/// the integration does not exist there, it is not a probe failure.
+///
+/// [`Absent`]: PackageProbe::Absent
+#[must_use]
+pub fn probe_package(package_name: &str) -> PackageProbe {
     #[cfg(windows)]
     {
-        let stdout = run_powershell(&query_script(package_name))?;
-        Ok(parse_package_json(&stdout))
+        match run_powershell_bounded(&query_script(package_name), PACKAGE_PROBE_TIMEOUT) {
+            Ok(stdout) => match parse_package_json(&stdout) {
+                Some(info) => PackageProbe::Present(info),
+                None => PackageProbe::Absent,
+            },
+            Err(err) => PackageProbe::Unknown(err.to_string()),
+        }
     }
     #[cfg(not(windows))]
     {
         let _ = package_name;
-        Err(WitError::Config(
-            "sparse-MSIX queries are only supported on Windows".to_string(),
-        ))
+        PackageProbe::Absent
     }
+}
+
+/// Fallible package query: `Ok(None)` when absent, `Err` when the probe is
+/// unknown. Removal and uninstall verification use this so a broken query
+/// never masquerades as "not installed".
+#[cfg(windows)]
+pub fn query_package_result(package_name: &str) -> Result<Option<PackageInfo>> {
+    match probe_package(package_name) {
+        PackageProbe::Present(info) => Ok(Some(info)),
+        PackageProbe::Absent => Ok(None),
+        PackageProbe::Unknown(err) => {
+            Err(WitError::Provider(format!("package probe failed: {err}")))
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn query_package_result(_package_name: &str) -> Result<Option<PackageInfo>> {
+    Err(WitError::Config(
+        "sparse-MSIX queries are only supported on Windows".to_string(),
+    ))
 }
 
 /// Remove the package. Returns whether one was registered.
@@ -316,5 +640,168 @@ mod tests {
             "Dev Mode off is exit 3, got: {err}"
         );
         assert!(err.to_string().contains("Developer Mode"), "{err}");
+    }
+
+    #[test]
+    fn architecture_labels_map_to_pe_machines() {
+        assert_eq!(machine_for_arch_label("AMD64"), Some(0x8664));
+        assert_eq!(machine_for_arch_label("arm64"), Some(0xAA64));
+        assert_eq!(machine_for_arch_label("x86"), Some(0x014C));
+        assert_eq!(machine_for_arch_label("ARM"), None);
+        assert!(matches!(expected_pe_machine(), 0x8664 | 0xAA64 | 0x014C));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_probe_is_time_bounded() {
+        let err = run_powershell_bounded(
+            "Start-Sleep -Seconds 30",
+            std::time::Duration::from_millis(200),
+        )
+        .expect_err("a sleeping probe must time out");
+        assert!(err.to_string().contains("timed out"), "{err}");
+    }
+
+    /// Minimal valid PE header with the given machine type.
+    fn fake_pe(machine: u16) -> Vec<u8> {
+        let mut bytes = vec![0u8; 0x80];
+        bytes[0..2].copy_from_slice(b"MZ");
+        bytes[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        bytes[0x40..0x44].copy_from_slice(b"PE\0\0");
+        bytes[0x44..0x46].copy_from_slice(&machine.to_le_bytes());
+        bytes
+    }
+
+    fn package(install_location: &Path, version: &str) -> PackageInfo {
+        PackageInfo {
+            name: "LV24.WhatIsThis".to_string(),
+            version: Some(version.to_string()),
+            install_location: Some(install_location.to_string_lossy().into_owned()),
+            development_mode: true,
+        }
+    }
+
+    #[test]
+    fn pe_machine_reads_the_coff_header() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let dll = dir.path().join("WhatIsThis.Menu.dll");
+        std::fs::write(&dll, fake_pe(expected_pe_machine())).expect("seed PE");
+        assert_eq!(pe_machine(&dll), Some(expected_pe_machine()));
+        std::fs::write(&dll, b"not a PE").expect("seed junk");
+        assert_eq!(pe_machine(&dll), None);
+        assert_eq!(pe_machine(&dir.path().join("absent.dll")), None);
+    }
+
+    #[test]
+    fn external_location_valid_when_install_location_has_the_dll() {
+        let dir = tempfile::tempdir().expect("temp install dir");
+        let dll = dir.path().join(MENU_DLL_FILE);
+        std::fs::write(&dll, fake_pe(expected_pe_machine())).expect("seed dll");
+        let check = check_external_location(&package(dir.path(), "1.0.0.0"), None, "1.0.0.0");
+        assert!(check.valid, "{:?}", check.detail);
+        assert_eq!(check.resolved_dll, Some(dll));
+    }
+
+    #[test]
+    fn external_location_accepts_the_registered_dll_for_sparse_layouts() {
+        // `-Register -ExternalLocation` commonly reports the manifest dir as
+        // InstallLocation; the payload lives where MenuDllPath points.
+        let package_dir = tempfile::tempdir().expect("temp package dir");
+        let payload_dir = tempfile::tempdir().expect("temp payload dir");
+        let dll = payload_dir.path().join(MENU_DLL_FILE);
+        std::fs::write(&dll, fake_pe(expected_pe_machine())).expect("seed dll");
+        let check = check_external_location(
+            &package(package_dir.path(), "1.0.0.0"),
+            Some(&dll),
+            "1.0.0.0",
+        );
+        assert!(check.valid, "{:?}", check.detail);
+        assert_eq!(check.resolved_dll, Some(dll));
+    }
+
+    #[test]
+    fn external_location_reports_registered_but_broken() {
+        let dir = tempfile::tempdir().expect("temp install dir");
+        // No DLL anywhere: the audit's live case, with a configured but
+        // missing MenuDllPath named in the reason.
+        let missing_registered = dir.path().join("elsewhere").join(MENU_DLL_FILE);
+        let check = check_external_location(
+            &package(dir.path(), "1.0.0.0"),
+            Some(&missing_registered),
+            "1.0.0.0",
+        );
+        assert!(!check.valid);
+        let detail = check.detail.expect("broken state carries a reason");
+        assert!(detail.contains(MENU_DLL_FILE), "{detail}");
+        assert!(
+            detail.contains(&missing_registered.display().to_string()),
+            "{detail}"
+        );
+        assert!(detail.contains("menu install"), "{detail}");
+
+        // Wrong architecture: an arm64 DLL next to an x64 CLI.
+        let wrong_machine = if expected_pe_machine() == 0x8664 {
+            0xAA64
+        } else {
+            0x8664
+        };
+        std::fs::write(dir.path().join(MENU_DLL_FILE), fake_pe(wrong_machine))
+            .expect("seed wrong-arch dll");
+        let check = check_external_location(&package(dir.path(), "1.0.0.0"), None, "1.0.0.0");
+        assert!(!check.valid);
+        assert!(
+            check
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("expected")),
+            "{:?}",
+            check.detail
+        );
+
+        // Version drift: package is older/newer than this build expects.
+        std::fs::write(
+            dir.path().join(MENU_DLL_FILE),
+            fake_pe(expected_pe_machine()),
+        )
+        .expect("seed right-arch dll");
+        let check = check_external_location(&package(dir.path(), "0.9.0.0"), None, "1.0.0.0");
+        assert!(!check.valid);
+        assert!(
+            check
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("0.9.0.0") && d.contains("1.0.0.0")),
+            "{:?}",
+            check.detail
+        );
+    }
+
+    #[test]
+    fn external_location_detects_a_partially_refreshed_payload() {
+        let install = tempfile::tempdir().expect("temp install dir");
+        let registered = tempfile::tempdir().expect("temp registered dir");
+        std::fs::write(
+            install.path().join(MENU_DLL_FILE),
+            fake_pe(expected_pe_machine()),
+        )
+        .expect("seed install dll");
+        let registered_dll = registered.path().join(MENU_DLL_FILE);
+        let mut other = fake_pe(expected_pe_machine());
+        other.push(0);
+        std::fs::write(&registered_dll, other).expect("seed registered dll");
+        let check = check_external_location(
+            &package(install.path(), "1.0.0.0"),
+            Some(&registered_dll),
+            "1.0.0.0",
+        );
+        assert!(!check.valid);
+        assert!(
+            check
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("differ")),
+            "{:?}",
+            check.detail
+        );
     }
 }

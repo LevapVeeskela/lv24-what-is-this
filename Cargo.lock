@@ -5785,6 +5785,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "wit-contract",
  "wit-core",
 ]
 
@@ -5825,6 +5826,7 @@ dependencies = [
  "thiserror 2.0.21",
  "winreg",
  "wit-core",
+ "wit-menu",
 ]
 
 [[package]]

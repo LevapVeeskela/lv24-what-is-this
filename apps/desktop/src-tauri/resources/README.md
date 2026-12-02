@@ -1,8 +1,8 @@
 # Staged bundle resources (`src-tauri/resources/`)
 
-`tauri build` bundles the CLI, MCP and menu binaries with the desktop app.
-`tauri.conf.json` (`bundle.resources`) points at this directory so a clean
-clone configures and tests without prebuilt artifacts:
+`tauri build` bundles the CLI, MCP, menu launcher and menu DLL with the
+desktop app. `tauri.conf.json` (`bundle.resources`) points at this directory
+so a clean clone configures and tests without prebuilt artifacts:
 
 - `cargo test` / `cargo build` / `cargo clippy`: `build.rs` copies real
   release binaries here when they exist, otherwise leaves empty placeholder
@@ -23,6 +23,7 @@ Staged files and their sources (`target/release/`):
 | ------------------- | --------------------- |
 | `what-is-this.exe`  | `what-is-this.exe`    |
 | `what-is-this-mcp.exe` | `what-is-this-mcp.exe` |
+| `wit-menu-open.exe` | `wit-menu-open.exe`   |
 | `WhatIsThis.Menu.dll` | `wit_menu.dll`      |
 
 Never commit real binaries here (`*.exe`/`*.dll` are git-ignored); this

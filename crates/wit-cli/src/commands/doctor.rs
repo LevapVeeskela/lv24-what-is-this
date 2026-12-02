@@ -118,11 +118,52 @@ pub async fn run(cli: &Cli, network: bool) -> wit_core::Result<()> {
     #[cfg(windows)]
     {
         let menu = wit_shell::status_for(&paths);
-        if menu.installed {
+        match menu.top_level_probe {
+            wit_shell::PackageProbeState::Unknown => println!(
+                "warn: shell menu top-level state unknown: package probe failed: {}",
+                menu.top_level_probe_error.as_deref().unwrap_or("no detail")
+            ),
+            wit_shell::PackageProbeState::Present => match menu.external_location_valid {
+                Some(false) => println!(
+                    "warn: shell menu top-level registered but broken: {}",
+                    menu.external_location_detail
+                        .as_deref()
+                        .unwrap_or("menu payload could not be validated")
+                ),
+                _ => println!("ok: shell menu top-level installed"),
+            },
+            wit_shell::PackageProbeState::Absent => {}
+        }
+        if let Some(detail) = &menu.fallback_broken {
+            println!("warn: fallback registered but broken: {detail}");
+        } else if menu.fallback && !menu.fallback_background {
             println!(
-                "ok: shell menu installed (top-level: {}, fallback: {})",
-                yes_no(menu.top_level),
+                "warn: fallback has no Directory\\Background entry (run `what-is-this menu install`)"
+            );
+        }
+        if let Some(detail) = &menu.fallback_background_broken {
+            println!("warn: fallback background registered but broken: {detail}");
+        }
+        if menu.installed {
+            let top_level = match menu.top_level_probe {
+                wit_shell::PackageProbeState::Present
+                    if menu.external_location_valid == Some(false) =>
+                {
+                    "broken"
+                }
+                wit_shell::PackageProbeState::Present => "yes",
+                wit_shell::PackageProbeState::Absent => "no",
+                wit_shell::PackageProbeState::Unknown => "unknown",
+            };
+            let fallback = if menu.fallback_broken.is_some() {
+                "broken"
+            } else {
                 yes_no(menu.fallback)
+            };
+            println!("ok: shell menu installed (top-level: {top_level}, fallback: {fallback})");
+        } else if menu.top_level_probe == wit_shell::PackageProbeState::Unknown {
+            println!(
+                "warn: shell menu state unknown (package probe failed; not treated as absent)"
             );
         } else {
             println!("warn: shell menu not installed (run `what-is-this menu install`)");

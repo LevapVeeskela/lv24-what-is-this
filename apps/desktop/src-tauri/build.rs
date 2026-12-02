@@ -1,11 +1,11 @@
 fn main() {
     // Stage bundle resources so a clean clone configures, builds and tests
-    // without prebuilt CLI/MCP/DLL artifacts: copy real release binaries
-    // when they exist, otherwise leave empty placeholders (tauri-build only
-    // checks existence at compile time). The strict staging for actual
-    // bundles lives in `apps/desktop/scripts/prepare-resources.mjs`, wired
-    // as `beforeBuildCommand`, which fails loudly when release binaries are
-    // missing — so `tauri build` can never silently ship placeholders.
+    // without prebuilt CLI/MCP/launcher/DLL artifacts: copy real release
+    // binaries when they exist, otherwise leave empty placeholders
+    // (tauri-build only checks existence at compile time). The strict staging
+    // for actual bundles lives in `apps/desktop/scripts/prepare-resources.mjs`,
+    // wired as `beforeBuildCommand`, which fails loudly when release binaries
+    // are missing — so `tauri build` can never silently ship placeholders.
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let dest_dir = manifest.join("resources");
     let _ = std::fs::create_dir_all(&dest_dir);
@@ -18,6 +18,7 @@ fn main() {
     for (src, dest) in [
         ("what-is-this.exe", "what-is-this.exe"),
         ("what-is-this-mcp.exe", "what-is-this-mcp.exe"),
+        ("wit-menu-open.exe", "wit-menu-open.exe"),
         ("wit_menu.dll", "WhatIsThis.Menu.dll"),
     ] {
         let from = release_dir.join(src);

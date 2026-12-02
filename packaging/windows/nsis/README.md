@@ -4,9 +4,11 @@ The per-user NSIS installer must wire the shell menu exactly through the
 CLI — never by reimplementing registry/package calls:
 
 - **Files to bundle** (next to the installed `WhatIsThis.exe`):
-  `what-is-this.exe`, `what-is-this-mcp.exe`, `WhatIsThis.Menu.dll`, and
-  `packaging/windows/msix/*` (manifest + scripts; Assets stay placeholders
-  until branding lands).
+  `what-is-this.exe`, `what-is-this-mcp.exe`, `wit-menu-open.exe`,
+  `WhatIsThis.Menu.dll`, and `packaging/windows/msix/*` (manifest + scripts;
+  Assets stay placeholders until branding lands). `wit-menu-open.exe` is the
+  GUI-subsystem fallback target: without it the verb still works through the
+  console CLI, but a console window flashes once per selected file.
 - **Install hook**: always run `what-is-this menu install --no-top-level`
   (HKCU fallback verb, no admin, no identity). Offer the Windows 11 top-level
   menu as one optional step that triggers a single UAC prompt and runs
@@ -32,8 +34,9 @@ spaces, from `apps/desktop/src-tauri/tauri.conf.json`) that is:
 ```
 %LOCALAPPDATA%\What is this\
     WhatIsThis.exe            <- GUI (mainBinaryName "WhatIsThis")
-    what-is-this.exe          <- CLI (fallback verb command target)
+    what-is-this.exe          <- CLI (install/status/uninstall; legacy verb target)
     what-is-this-mcp.exe      <- MCP server
+    wit-menu-open.exe         <- GUI-subsystem fallback launcher (no console)
     WhatIsThis.Menu.dll       <- COM menu DLL
     msix\AppxManifest.xml     (+ scripts, Assets)
 ```
@@ -64,10 +67,15 @@ powershell -ExecutionPolicy Bypass -File packaging\windows\nsis\verify-install.p
 powershell -ExecutionPolicy Bypass -File packaging\windows\nsis\verify-install.ps1 -InstallDir "D:\Apps\WhatIsThis"
 ```
 
-Read-only checks: layout-contract files (GUI/CLI/MCP/DLL/manifest), x64 PE
-headers, both HKCU verbs (`MUIVerb`, `Icon`, `MultiSelectModel`,
-`command = "<cli>" open --provider wit-menu "%1"`), the `GuiPath` /
-`MenuDllPath` app values and `menu status`. Nothing is installed or
-uninstalled — safe to run next to a working dev menu. The `wit-menu`
-sentinel in the expected command is the marker the CLI uses to coalesce
-per-file multi-select bursts (see `docs/windows-menu.md`).
+Read-only checks: layout-contract files (GUI/CLI/MCP/launcher/DLL/manifest),
+PE headers matching the OS-native architecture (x64 or arm64), the three
+HKCU verbs (`*`, `Directory`, `Directory\Background`;
+each with `MUIVerb`, `Icon`, `MultiSelectModel`, and
+`command = "<target>" open --provider wit-menu "<placeholder>"` — `%1` for
+files/directories, `%V` for `Directory\Background`; the target is the
+launcher when present, otherwise the CLI), the `GuiPath` / `MenuDllPath` app
+values and `menu status` (including `top-level: registered but broken` and
+`fallback: registered but broken`). Nothing is installed or uninstalled —
+safe to run next to a working dev menu. The `wit-menu` sentinel in the
+expected command is the marker the shared `wit-menu` coalescing engine uses
+to merge per-file multi-select bursts (see `docs/windows-menu.md`).

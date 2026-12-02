@@ -65,9 +65,11 @@
         </com:Extension>
 
         <!-- (b) the context menu registration. desktop5 (not desktop4:
-             desktop4:ItemType cannot express Directory) for * and Directory.
-             desktop5:Verb/@Id is an identifier, not display text — the label
-             comes from IExplorerCommand::GetTitle in WhatIsThis.Menu.dll. -->
+             desktop4:ItemType cannot express Directory or
+             Directory\Background) for * and Directory, plus the empty-space
+             background of a folder. desktop5:Verb/@Id is an identifier, not
+             display text — the label comes from IExplorerCommand::GetTitle
+             in WhatIsThis.Menu.dll. -->
         <desktop4:Extension Category="windows.fileExplorerContextMenus">
           <desktop4:FileExplorerContextMenus>
             <desktop5:ItemType Type="*">
@@ -76,6 +78,10 @@
             </desktop5:ItemType>
             <desktop5:ItemType Type="Directory">
               <desktop5:Verb Id="WhatIsThisDir"
+                             Clsid="6F1E9C2A-4B3D-4E7A-9C51-8A2B0D3E4F02" />
+            </desktop5:ItemType>
+            <desktop5:ItemType Type="Directory\Background">
+              <desktop5:Verb Id="WhatIsThisBackground"
                              Clsid="6F1E9C2A-4B3D-4E7A-9C51-8A2B0D3E4F02" />
             </desktop5:ItemType>
           </desktop4:FileExplorerContextMenus>

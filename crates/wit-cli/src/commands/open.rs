@@ -17,9 +17,11 @@
 //!
 //! [`gui_path`] resolves the GUI executable: `WIT_GUI_PATH` wins (a
 //! documented test/portable seam), then the Windows registry value
-//! `HKCU\Software\LV24\WhatIsThis\GuiPath`, then `WhatIsThis.exe` next to
-//! the CLI. Nothing is printed on success; every failure is a
-//! [`WitError::Config`] (exit 3) carrying the GUI install hint.
+//! `HKCU\Software\LV24\WhatIsThis\GuiPath` (read through `winreg` in
+//! [`wit_shell::registry`] — UTF-16, so non-ASCII install paths survive),
+//! then `WhatIsThis.exe` next to the CLI. Nothing is printed on success;
+//! every failure is a [`WitError::Config`] (exit 3) carrying the GUI install
+//! hint.
 
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
@@ -168,7 +170,7 @@ pub fn gui_path() -> wit_core::Result<PathBuf> {
         )));
     }
     #[cfg(windows)]
-    if let Some(path) = gui_path_from_registry()
+    if let Some(path) = wit_shell::registry::read_gui_path()
         && path.is_file()
     {
         return Ok(path);
@@ -195,38 +197,6 @@ fn sibling_gui_path() -> wit_core::Result<PathBuf> {
                 "GUI executable not found next to the CLI; {INSTALL_HINT}"
             ))
         })
-}
-
-/// Read `HKCU\Software\LV24\WhatIsThis\GuiPath` via `reg.exe` (no new
-/// crates): parse the `GuiPath    REG_SZ    <path>` line, if any.
-#[cfg(windows)]
-fn gui_path_from_registry() -> Option<PathBuf> {
-    let output = Command::new("reg.exe")
-        .args(["query", r"HKCU\Software\LV24\WhatIsThis", "/v", "GuiPath"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    parse_reg_output(&String::from_utf8_lossy(&output.stdout))
-}
-
-/// Parse `reg.exe query` output for the `GuiPath  REG_SZ  <path>` line.
-#[cfg(windows)]
-fn parse_reg_output(text: &str) -> Option<PathBuf> {
-    for line in text.lines() {
-        let Some(rest) = line.trim_start().strip_prefix("GuiPath") else {
-            continue;
-        };
-        let Some(value) = rest.trim_start().strip_prefix("REG_SZ") else {
-            continue;
-        };
-        let value = value.trim();
-        if !value.is_empty() {
-            return Some(PathBuf::from(value));
-        }
-    }
-    None
 }
 
 /// Spawn `<gui> --request-file <path>` detached (no console window).

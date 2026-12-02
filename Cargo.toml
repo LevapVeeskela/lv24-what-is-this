@@ -20,6 +20,7 @@ all = "warn"
 [workspace.dependencies]
 wit-core = { path = "crates/wit-core", version = "0.1.0" }
 wit-contract = { path = "crates/wit-contract", version = "0.1.0" }
+wit-menu = { path = "crates/wit-menu", version = "0.1.0" }
 wit-shell = { path = "crates/wit-shell", version = "0.1.0" }
 wit-mcp = { path = "crates/wit-mcp", version = "0.1.0" }
 wit-update = { path = "crates/wit-update", version = "0.1.0" }

@@ -1,22 +1,28 @@
 # Windows packaging (Explorer menu + NSIS installer)
 
 Two layers, one layout contract. Both install into a directory that holds the
-same three files next to each other (plus the MCP server and the `msix\`
-payload the NSIS installer bundles):
+same files next to each other (plus the MCP server and the `msix\` payload
+the NSIS installer bundles):
 
 - `WhatIsThis.exe` (desktop GUI; the manifest `Application Executable`)
-- `what-is-this.exe` (CLI; the registry fallback `command` target)
+- `what-is-this.exe` (CLI; install/status/uninstall and the legacy verb target)
+- `wit-menu-open.exe` (GUI-subsystem launcher; the registry fallback `command`
+  target when present — no console window)
 - `WhatIsThis.Menu.dll` (the COM menu DLL)
 
-`what-is-this menu install` enforces this (copying `wit_menu.dll` to
-`WhatIsThis.Menu.dll` when that is the only piece missing).
+`what-is-this menu install` enforces the GUI/CLI/DLL (copying `wit_menu.dll`
+to `WhatIsThis.Menu.dll` when that is the only piece missing) and prefers
+the launcher for the fallback command; the launcher is optional so an
+incremental upgrade without it still works through the console CLI.
 
 ## `msix/` — sparse package identity for the top-level menu
 
 `AppxManifest.xml` registers the DLL (`IExplorerCommand`, CLSID
-`6F1E9C2A-…-4F02`, surrogate AppId `…-4F01`) for `*` and `Directory`.
-The DLL and both executables live in the *external location*
-(`uap10:AllowExternalContent`); the manifest carries no payload.
+`6F1E9C2A-…-4F02`, surrogate AppId `…-4F01`) for `*`, `Directory` and
+`Directory\Background`. The DLL and the executables live in the *external
+location* (`uap10:AllowExternalContent`); the manifest carries no payload.
+`Identity/@Version` is the single package-version source
+(`wit_shell::PACKAGE_VERSION`, guarded by a unit test).
 See `msix/README.md` for the dev loop (`Install-Dev.ps1`), the signed
 release (`Build-Msix.ps1`) and uninstall.
 
@@ -38,10 +44,12 @@ in `apps/desktop/src-tauri/tauri.conf.json`:
   see `nsis/README.md`). `nsis/verify-install.ps1` verifies an install
   non-destructively (layout, verbs, app values, `menu status`).
 
-`tauri.conf.json` also bundles the payload as `bundle.resources` so the
+`tauri.conf.json` bundles the payload as `bundle.resources` so the
 installer dir satisfies the layout contract: both CLIs, the DLL (renamed to
-`WhatIsThis.Menu.dll`), and the whole `msix/` directory. The installer offers
-English/Russian/Simplified-Chinese (`languages` + language selector).
+`WhatIsThis.Menu.dll`), the `wit-menu-open.exe` launcher and the whole `msix/`
+directory; `prepare-resources.mjs` stages the launcher from
+`target\release`. The installer offers English/Russian/Simplified-Chinese
+(`languages` + language selector).
 
 Build (Windows, from the repo root):
 

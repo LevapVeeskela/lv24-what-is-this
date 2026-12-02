@@ -76,6 +76,7 @@ fn postuninstall_hook_deletes_leftover_keys_natively() {
     for fragment in [
         r#"Software\Classes\*\shell\LV24WhatIsThis""#,
         r#"Software\Classes\Directory\shell\LV24WhatIsThis""#,
+        r#"Software\Classes\Directory\Background\shell\LV24WhatIsThis""#,
         r#""GuiPath""#,
         r#""MenuDllPath""#,
     ] {
@@ -108,12 +109,74 @@ fn tauri_bundle_ships_the_layout_contract_payload() {
     for target in [
         "what-is-this.exe",
         "what-is-this-mcp.exe",
+        "wit-menu-open.exe",
         "WhatIsThis.Menu.dll",
         "msix/AppxManifest.xml",
     ] {
         assert!(
             installed.contains(&target),
             "the bundle must install {target}, got: {installed:?}"
+        );
+    }
+}
+
+/// The bundle staging script and the clean-clone placeholder list must both
+/// know the windowed launcher; otherwise the installed layout registers the
+/// console CLI target and the fallback verb flashes a console again.
+#[test]
+fn desktop_resources_stage_the_windowed_launcher() {
+    let script = fs::read_to_string(repo_root().join("apps/desktop/scripts/prepare-resources.mjs"))
+        .expect("prepare-resources.mjs exists");
+    assert!(
+        script.contains(r#"["wit-menu-open.exe", "wit-menu-open.exe"]"#),
+        "prepare-resources.mjs must stage wit-menu-open.exe next to the DLL"
+    );
+    let build = fs::read_to_string(repo_root().join("apps/desktop/src-tauri/build.rs"))
+        .expect("desktop build.rs exists");
+    assert!(
+        build.contains(r#"("wit-menu-open.exe", "wit-menu-open.exe")"#),
+        "build.rs must leave a clean-clone placeholder for the launcher"
+    );
+}
+
+/// The windowed launcher is a real bin target in `wit-menu` and is built
+/// GUI-subsystem, so the fallback verb cannot flash a console.
+#[test]
+fn wit_menu_declares_the_windowed_launcher_target() {
+    let manifest = fs::read_to_string(repo_root().join("crates/wit-menu/Cargo.toml"))
+        .expect("wit-menu Cargo.toml exists");
+    assert!(
+        manifest.contains("name = \"wit-menu-open\""),
+        "the launcher bin target is declared"
+    );
+    let source = fs::read_to_string(repo_root().join("crates/wit-menu/src/bin/wit_menu_open.rs"))
+        .expect("launcher source exists");
+    assert!(
+        source.contains(r#"windows_subsystem = "windows""#),
+        "the launcher must not create a console window"
+    );
+    assert!(
+        source.contains("menu_launch::run"),
+        "the launcher must reuse the shared coalescing engine"
+    );
+}
+
+/// The verifier must know about the GUI-subsystem launcher and the
+/// `Directory\Background` root even before the bundle config ships them:
+/// it accepts either verb target (launcher preferred, legacy CLI otherwise).
+#[test]
+fn verify_script_checks_the_launcher_and_background_root() {
+    let script = fs::read_to_string(repo_root().join("packaging/windows/nsis/verify-install.ps1"))
+        .expect("verify-install.ps1 exists");
+    for fragment in [
+        "wit-menu-open.exe",
+        "Directory\\Background",
+        "open --provider wit-menu",
+        "registered but broken",
+    ] {
+        assert!(
+            script.contains(fragment),
+            "verify-install.ps1 must check {fragment}"
         );
     }
 }

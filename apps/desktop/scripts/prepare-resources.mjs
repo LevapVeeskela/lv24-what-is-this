@@ -1,14 +1,17 @@
 // Stages release binaries for `tauri build` (NSIS bundle resources).
 //
-// Copies `target/release/{what-is-this.exe,what-is-this-mcp.exe,wit_menu.dll}`
-// into `src-tauri/resources/` (renaming the DLL to `WhatIsThis.Menu.dll`).
-// Fails loudly when a binary is missing so a bundle can never silently ship
-// the empty placeholders that `build.rs` leaves for clean-clone `cargo
-// test`/`cargo build` runs.
+// Copies `target/release/{what-is-this.exe,what-is-this-mcp.exe,wit-menu-open.exe,
+// wit_menu.dll}` into `src-tauri/resources/` (renaming the DLL to
+// `WhatIsThis.Menu.dll`). The windowed `wit-menu-open.exe` launcher is the
+// registry-fallback command target, so the shipped layout never flashes a
+// console. Fails loudly when a binary is missing so a bundle can never
+// silently ship the empty placeholders that `build.rs` leaves for clean-clone
+// `cargo test`/`cargo build` runs.
 //
 // `--check-config` (for CI, no binaries needed): verifies every
 // `resources/*` entry in `tauri.conf.json` maps to a file this script
-// stages, so config/script drift fails fast.
+// stages, and every staged file is referenced by the bundle, so
+// config/script drift fails fast.
 
 import { copyFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -23,6 +26,7 @@ const destDir = join(desktopDir, "src-tauri", "resources");
 const FILES = [
   ["what-is-this.exe", "what-is-this.exe"],
   ["what-is-this-mcp.exe", "what-is-this-mcp.exe"],
+  ["wit-menu-open.exe", "wit-menu-open.exe"],
   ["wit_menu.dll", "WhatIsThis.Menu.dll"],
 ];
 
@@ -48,6 +52,15 @@ function checkConfig() {
       console.log(`ok (config): ${from} — release binary absent, placeholder applies`);
     } else {
       console.log(`ok (config): ${from}`);
+    }
+  }
+  // Reverse drift: a staged payload that is not bundled would build fine but
+  // silently stay out of the installer (e.g. the windowed menu launcher).
+  for (const [src, dest] of FILES) {
+    const key = `resources/${dest}`;
+    if (!Object.hasOwn(resources, key)) {
+      console.error(`staged file is not in tauri.conf.json bundle.resources: ${key} (${src})`);
+      bad += 1;
     }
   }
   if (bad > 0) {

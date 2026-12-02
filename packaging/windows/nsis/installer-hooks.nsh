@@ -11,10 +11,12 @@
 ;   title from the menu cache when present (concrete locale + all three title
 ;   sets) and falls back to English, exactly like the dev install in
 ;   `packaging/windows/msix/README.md`. No duplication, no NSIS JSON parsing.
-;   The verb command it writes is
-;   `"<cli>" open --provider wit-menu "%1"` — the sentinel provider marks a
-;   shell-menu invocation so the CLI coalesces the per-file Explorer burst
-;   into one GUI launch.
+;   The verb command it writes targets the windowed `wit-menu-open.exe`
+;   launcher when the bundle has it (`"<launcher>" open --provider
+;   wit-menu "%1"`; GUI subsystem, no console flash), otherwise the legacy
+;   console CLI. Either way the sentinel provider marks a shell-menu
+;   invocation so the shared coalescing engine merges the per-file Explorer
+;   burst into one GUI launch.
 ; - The top-level sparse-MSIX registration is deliberately NOT done here: it
 ;   needs Developer Mode (dev `-Register`) or a signed package plus one UAC
 ;   prompt, so it stays an explicit first-run/wizard/Settings action
@@ -47,6 +49,7 @@ wit_menu_install_ok:
 !macro NSIS_HOOK_POSTUNINSTALL
   DeleteRegKey HKCU "Software\Classes\*\shell\LV24WhatIsThis"
   DeleteRegKey HKCU "Software\Classes\Directory\shell\LV24WhatIsThis"
+  DeleteRegKey HKCU "Software\Classes\Directory\Background\shell\LV24WhatIsThis"
   DeleteRegValue HKCU "Software\LV24\WhatIsThis" "GuiPath"
   DeleteRegValue HKCU "Software\LV24\WhatIsThis" "MenuDllPath"
 !macroend

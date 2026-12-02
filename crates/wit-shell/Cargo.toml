@@ -14,6 +14,7 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 wit-core.workspace = true
+wit-menu.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"

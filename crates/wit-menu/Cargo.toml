@@ -10,6 +10,13 @@ description = "Windows 11 top-level Explorer context-menu DLL (IExplorerCommand)
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+# Windowed (GUI-subsystem) target of the registry fallback verb. No console
+# window, unlike `what-is-this.exe open --provider wit-menu`, which stays
+# supported for verbs installed by older releases.
+[[bin]]
+name = "wit-menu-open"
+path = "src/bin/wit_menu_open.rs"
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true

@@ -148,14 +148,15 @@ pnpm --filter what-is-this-desktop tauri build            # NSIS installer (curr
 ```
 
 The installer bundles `WhatIsThis.exe`, `what-is-this.exe`,
-`what-is-this-mcp.exe`, `WhatIsThis.Menu.dll` and `packaging/windows/msix/*`,
-and writes the HKCU registry fallback (localized title) on install — no
-elevation. The top-level Windows 11 menu stays opt-in (one-time Developer
-Mode for the dev path, or a signed package):
+`what-is-this-mcp.exe`, `wit-menu-open.exe` (GUI-subsystem fallback launcher),
+`WhatIsThis.Menu.dll` and `packaging/windows/msix/*`, and writes the HKCU
+registry fallback (localized title) on install — no elevation. The top-level
+Windows 11 menu stays opt-in (one-time Developer Mode for the dev path, or a
+signed package):
 
 ```powershell
 what-is-this menu install --dev --external-dir target\release  # dev top-level
-what-is-this menu status                                       # installed/top-level/fallback/cache/gui
+what-is-this menu status                                       # installed/top-level(+probe)/fallback/cache/gui
 what-is-this menu uninstall                                    # package → verbs → cache
 ```
 

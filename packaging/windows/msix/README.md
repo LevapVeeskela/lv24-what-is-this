@@ -22,11 +22,31 @@ the taskbar and the installer automatically; no packaging change is needed.
 The external location must contain:
 
 - `WhatIsThis.exe` (desktop GUI; the manifest `Application Executable`)
-- `what-is-this.exe` (CLI; the registry fallback `command` target)
+- `what-is-this.exe` (CLI; install/status/uninstall and the legacy verb target)
+- `wit-menu-open.exe` (GUI-subsystem launcher; **optional** — the registry
+  fallback targets it when present so Explorer never flashes a console, and
+  falls back to the console CLI without it)
 - `WhatIsThis.Menu.dll` (the COM menu DLL)
 
-`what-is-this menu install` enforces this (copying `wit_menu.dll` to
-`WhatIsThis.Menu.dll` when that is the only piece missing).
+`what-is-this menu install` enforces the GUI/CLI/DLL (copying `wit_menu.dll`
+to `WhatIsThis.Menu.dll` when that is the only piece missing); the launcher
+is preferred but not required.
+
+`-ExternalLocation` must be the directory that actually holds these binaries,
+never the `msix\` manifest subdirectory. `Get-AppxPackage.InstallLocation`
+reports the package/manifest root for sparse registrations, while the COM
+`Path` resolves against the external location; `menu status` validates the
+effective payload via `InstallLocation` **or** the registered
+`HKCU\Software\LV24\WhatIsThis\MenuDllPath` and reports
+`top-level: registered but broken` when neither resolves.
+
+`Identity/@Version` (`1.0.0.0`) mirrors `wit_shell::PACKAGE_VERSION`; a unit
+test fails on drift. Do not bump it unless the installer flow requires it.
+
+The COM surrogate is **OS-native**: on arm64 Windows the menu DLL must be
+arm64 even if the CLI runs as x64 under emulation. `menu status`/`doctor`
+compare the DLL PE machine against the machine-wide OS architecture and
+report a mismatch instead of a false `top-level: yes`.
 
 ## Dev loop (one-time admin, then never elevated)
 
@@ -42,6 +62,10 @@ DLL → `Stop-Process -Name explorer -Force`; re-run install only when the
 manifest changed.
 
 ## Release (signed; needs a publicly trusted cert — no admin for end users)
+
+The repository ships **no** signing certificate; the commands below need one
+you create/obtain and keep outside the repo. Until it exists, only the dev
+`-Register` path is supported.
 
 ```
 Build-Msix.ps1

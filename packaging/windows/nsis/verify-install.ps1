@@ -5,6 +5,10 @@
 # the GUI-path app values, then runs `menu status`. READ-ONLY: nothing is
 # installed, written or uninstalled — safe to run next to a working dev menu.
 #
+# The fallback verb target is `wit-menu-open.exe` (GUI subsystem, no console
+# flash) when the bundle ships it, otherwise the legacy `what-is-this.exe`
+# command; the verb is checked against whichever target is actually present.
+#
 # Usage:
 #   powershell -ExecutionPolicy Bypass -File verify-install.ps1
 #   powershell -ExecutionPolicy Bypass -File verify-install.ps1 -InstallDir "D:\Apps\WhatIsThis"
@@ -63,12 +67,27 @@ foreach ($rel in $expectedFiles) {
   $nonEmpty = $present -and ((Get-Item -LiteralPath $full).Length -gt 0)
   Add-Check $nonEmpty $rel "missing or empty"
 }
+$launcherPath = Join-Path $InstallDir 'wit-menu-open.exe'
+$launcherPresent = Test-Path -LiteralPath $launcherPath -PathType Leaf
+if ($launcherPresent) {
+  Write-Host "  [ok]   wit-menu-open.exe (GUI-subsystem launcher)"
+} else {
+  # Incremental upgrade / bundle not yet shipping the launcher: the verb
+  # still works through the console CLI, but it flashes a console window.
+  Write-Host "  [warn] wit-menu-open.exe missing (legacy console fallback; rebuild -p wit-menu)"
+}
 
-# --- 2. x64 PE headers (this build is x64-only) ------------------------------
+# --- 2. PE headers must match the OS-native architecture ---------------------
+# The COM surrogate is native, so on arm64 Windows an x64 DLL is dead even
+# when the CLI runs as x64 under emulation. Read the machine-wide value, not
+# the current process value.
 Write-Host ""
-Write-Host "x64 PE headers:"
-function Test-X64 {
-  param([string]$Path)
+$osArch = (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment' -Name PROCESSOR_ARCHITECTURE -ErrorAction SilentlyContinue).PROCESSOR_ARCHITECTURE
+$expectedMachine = if ($osArch -eq 'ARM64') { 0xAA64 } else { 0x8664 }
+$expectedArch = if ($expectedMachine -eq 0xAA64) { 'arm64' } else { 'x64' }
+Write-Host "$expectedArch PE headers:"
+function Test-ExpectedPe {
+  param([string]$Path, [int]$ExpectedMachine)
   try {
     $stream = [IO.File]::OpenRead($Path)
     try {
@@ -78,8 +97,8 @@ function Test-X64 {
       if ($peOffset -le 0 -or ($peOffset + 6) -gt $stream.Length) { return $false }
       $stream.Position = $peOffset
       $signature = $reader.ReadBytes(4)   # "PE\0\0"
-      $machine = $reader.ReadUInt16()     # 0x8664 = x64
-      return ($signature[0] -eq 0x50 -and $signature[1] -eq 0x45 -and $machine -eq 0x8664)
+      $machine = $reader.ReadUInt16()
+      return ($signature[0] -eq 0x50 -and $signature[1] -eq 0x45 -and $machine -eq $ExpectedMachine)
     } finally {
       $stream.Dispose()
     }
@@ -87,9 +106,12 @@ function Test-X64 {
     return $false
   }
 }
-foreach ($name in @('WhatIsThis.exe', 'what-is-this.exe', 'what-is-this-mcp.exe', 'WhatIsThis.Menu.dll')) {
+foreach ($name in @('WhatIsThis.exe', 'what-is-this.exe', 'what-is-this-mcp.exe', 'WhatIsThis.Menu.dll', 'wit-menu-open.exe')) {
   $full = Join-Path $InstallDir $name
-  Add-Check (Test-X64 $full) "$name is x64" "PE header missing or not x64"
+  if ($name -eq 'wit-menu-open.exe' -and -not (Test-Path -LiteralPath $full -PathType Leaf)) {
+    continue # optional for legacy layouts, warned about above
+  }
+  Add-Check (Test-ExpectedPe $full $expectedMachine) "$name is $expectedArch" "PE header missing or not $expectedArch"
 }
 
 # --- 3. HKCU registry fallback verbs -----------------------------------------
@@ -97,8 +119,11 @@ Write-Host ""
 Write-Host "HKCU registry fallback verbs:"
 $guiPath = Join-Path $InstallDir 'WhatIsThis.exe'
 $cliPath = Join-Path $InstallDir 'what-is-this.exe'
-$expectedCommand = '"' + $cliPath + '" open --provider wit-menu "%1"'
-foreach ($root in @('*', 'Directory')) {
+$verbTarget = if ($launcherPresent) { $launcherPath } else { $cliPath }
+foreach ($root in @('*', 'Directory', 'Directory\Background')) {
+  # Directory\Background receives the folder via %V; files/directories via %1.
+  $placeholder = if ($root -eq 'Directory\Background') { '%V' } else { '%1' }
+  $expectedCommand = '"' + $verbTarget + '" open --provider wit-menu "' + $placeholder + '"'
   $key = "HKCU:\Software\Classes\$root\shell\LV24WhatIsThis"
   $verb = Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue
   Add-Check ($null -ne $verb) "$key exists" "missing (run: what-is-this menu install --no-top-level)"
@@ -130,6 +155,8 @@ $status = & $cliPath menu status 2>&1 | Out-String
 Write-Host $status.TrimEnd()
 Add-Check ($status -match '(?m)^installed: yes\b') 'menu status: installed: yes' $status.TrimEnd()
 Add-Check ($status -match '(?m)^fallback: yes\b') 'menu status: fallback: yes' $status.TrimEnd()
+Add-Check ($status -match '(?m)^fallback background: yes\b') 'menu status: fallback background: yes' $status.TrimEnd()
+Add-Check (-not ($status -match '(?m)^top-level: registered but broken')) 'menu status: top-level payload healthy' $status.TrimEnd()
 
 # --- Summary ------------------------------------------------------------------
 Write-Host ""

@@ -15,8 +15,10 @@
 //!   never unwind across the COM boundary;
 //! - every out-param string is allocated with `SHStrDupW` (`CoTaskMemAlloc`
 //!   compatible — Explorer frees it with `CoTaskMemFree`);
-//! - `Invoke` always returns `S_OK`, even when the GUI cannot start (the
-//!   failure surfaces in a message box, never as Explorer UI).
+//! - `Invoke` returns `S_OK` on every expected outcome, even when the GUI
+//!   cannot start (the failure surfaces in a message box, never as Explorer
+//!   UI); only an internal panic maps to `E_FAIL`, because a Rust unwind must
+//!   never cross the COM boundary.
 
 #![cfg_attr(windows, allow(unsafe_code))]
 // SAFETY (Windows): this module is the COM FFI boundary, which is
@@ -380,10 +382,14 @@ mod sys {
 
     impl MenuEnumerator {
         fn new(items: Vec<IExplorerCommand>) -> Self {
+            Self::with_cursor(items, 0)
+        }
+
+        fn with_cursor(items: Vec<IExplorerCommand>, cursor: usize) -> Self {
             OBJECT_COUNT.fetch_add(1, Ordering::Relaxed);
             Self {
                 items,
-                cursor: Mutex::new(0),
+                cursor: Mutex::new(cursor),
             }
         }
 
@@ -393,11 +399,18 @@ mod sys {
             out: *mut Option<IExplorerCommand>,
             fetched: *mut u32,
         ) -> HRESULT {
+            // Enum contract: a zero-count call fetches nothing, writes 0 to
+            // `*fetched` and succeeds even with a null output array.
+            if count == 0 {
+                if !fetched.is_null() {
+                    unsafe {
+                        *fetched = 0;
+                    }
+                }
+                return S_OK;
+            }
             if out.is_null() {
                 return E_POINTER;
-            }
-            if count == 0 {
-                return S_OK;
             }
             let Ok(mut cursor) = self.cursor.lock() else {
                 return E_FAIL;
@@ -421,6 +434,33 @@ mod sys {
             }
             if done == count { S_OK } else { S_FALSE }
         }
+
+        /// Advance the cursor by at most `count` remaining items. `S_FALSE`
+        /// when the enumerator ended before the requested count (the COM
+        /// enumerator contract), never a silent no-op.
+        fn skip_inner(&self, count: u32) -> Result<()> {
+            if count == 0 {
+                return Ok(());
+            }
+            let Ok(mut cursor) = self.cursor.lock() else {
+                return Err(Error::from(E_FAIL));
+            };
+            let remaining = self.items.len().saturating_sub(*cursor);
+            let skipped = (count as usize).min(remaining);
+            *cursor += skipped;
+            if skipped == count as usize {
+                Ok(())
+            } else {
+                Err(Error::from(S_FALSE))
+            }
+        }
+
+        /// Snapshot clone: the item list is immutable, only the cursor is
+        /// copied, so the clone is independent of the original.
+        fn clone_inner(&self) -> Result<IEnumExplorerCommand> {
+            let cursor = *self.cursor.lock().map_err(|_| Error::from(E_FAIL))?;
+            Ok(MenuEnumerator::with_cursor(self.items.clone(), cursor).into())
+        }
     }
 
     impl Drop for MenuEnumerator {
@@ -442,8 +482,11 @@ mod sys {
             }
         }
 
-        fn Skip(&self, _count: u32) -> Result<()> {
-            Err(Error::from(E_NOTIMPL))
+        fn Skip(&self, count: u32) -> Result<()> {
+            match catch_unwind(AssertUnwindSafe(|| self.skip_inner(count))) {
+                Ok(result) => result,
+                Err(_) => Err(Error::from(E_FAIL)),
+            }
         }
 
         fn Reset(&self) -> Result<()> {
@@ -459,7 +502,10 @@ mod sys {
         }
 
         fn Clone(&self) -> Result<IEnumExplorerCommand> {
-            Err(Error::from(E_NOTIMPL))
+            match catch_unwind(AssertUnwindSafe(|| self.clone_inner())) {
+                Ok(result) => result,
+                Err(_) => Err(Error::from(E_FAIL)),
+            }
         }
     }
 
@@ -508,7 +554,12 @@ mod sys {
             if lock != FALSE {
                 SERVER_LOCKS.fetch_add(1, Ordering::Relaxed);
             } else {
-                SERVER_LOCKS.fetch_sub(1, Ordering::Relaxed);
+                // Unbalanced unlock calls must not wrap the counter: a
+                // wrapped value would keep `DllCanUnloadNow` at S_FALSE
+                // forever and pin the surrogate.
+                let _ = SERVER_LOCKS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |locks| {
+                    Some(locks.saturating_sub(1))
+                });
             }
             Ok(())
         }
@@ -555,6 +606,85 @@ mod sys {
             S_OK
         } else {
             S_FALSE
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn command(title: &str) -> IExplorerCommand {
+            MenuCommand::new(
+                title.to_string(),
+                CommandKind::Settings,
+                NodeState::Enabled,
+                false,
+                false,
+                Vec::new(),
+            )
+            .into()
+        }
+
+        #[test]
+        fn next_with_zero_count_fetches_nothing_and_writes_zero() {
+            let enumerator = MenuEnumerator::new(vec![command("a")]);
+            let mut fetched = 99u32;
+            let status = enumerator.next_inner(0, std::ptr::null_mut(), &mut fetched);
+            assert_eq!(status, S_OK);
+            assert_eq!(fetched, 0);
+        }
+
+        #[test]
+        fn skip_advances_and_reports_an_early_end() {
+            let enumerator = MenuEnumerator::new(vec![command("a"), command("b")]);
+            enumerator.skip_inner(1).expect("skip one");
+            assert_eq!(*enumerator.cursor.lock().expect("cursor"), 1);
+            let err = enumerator.skip_inner(5).expect_err("early end");
+            assert_eq!(err.code(), S_FALSE);
+            assert_eq!(*enumerator.cursor.lock().expect("cursor"), 2);
+            enumerator.skip_inner(0).expect("zero skip is a no-op");
+            assert_eq!(*enumerator.cursor.lock().expect("cursor"), 2);
+        }
+
+        #[test]
+        fn clone_copies_the_cursor_snapshot() {
+            let enumerator = MenuEnumerator::new(vec![command("a"), command("b")]);
+            enumerator.skip_inner(1).expect("skip one");
+            let cloned: IEnumExplorerCommand = enumerator.clone_inner().expect("clone");
+            let mut out: [Option<IExplorerCommand>; 1] = [None];
+            let mut fetched = 0u32;
+            let status = unsafe { cloned.Next(&mut out, Some(&mut fetched)) };
+            assert_eq!(status, S_OK);
+            assert_eq!(fetched, 1);
+            let title =
+                unsafe { out[0].as_ref().expect("item").GetTitle(None) }.expect("title out-param");
+            assert_eq!(
+                pwstr_to_pathbuf(title),
+                Some(PathBuf::from("b")),
+                "the clone continues from the copied cursor"
+            );
+        }
+
+        #[test]
+        fn lock_server_saturates_instead_of_wrapping() {
+            let factory: IClassFactory = MenuClassFactory::new().into();
+            // Normalize any pre-existing count, then check that extra
+            // unlocks cannot wrap the u32 and pin the surrogate.
+            for _ in 0..3 {
+                unsafe { factory.LockServer(false) }.expect("unlock");
+            }
+            assert_eq!(SERVER_LOCKS.load(Ordering::Relaxed), 0);
+            unsafe { factory.LockServer(true) }.expect("lock");
+            unsafe { factory.LockServer(true) }.expect("lock");
+            assert_eq!(SERVER_LOCKS.load(Ordering::Relaxed), 2);
+            for _ in 0..4 {
+                unsafe { factory.LockServer(false) }.expect("unlock");
+            }
+            assert_eq!(
+                SERVER_LOCKS.load(Ordering::Relaxed),
+                0,
+                "saturating decrement, no wrap"
+            );
         }
     }
 }

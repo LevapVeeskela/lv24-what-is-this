@@ -43,6 +43,7 @@
     "resources": {
       "resources/what-is-this.exe": "what-is-this.exe",
       "resources/what-is-this-mcp.exe": "what-is-this-mcp.exe",
+      "resources/wit-menu-open.exe": "wit-menu-open.exe",
       "resources/WhatIsThis.Menu.dll": "WhatIsThis.Menu.dll",
       "../../../packaging/windows/msix/AppxManifest.xml": "msix/AppxManifest.xml",
       "../../../packaging/windows/msix/Install-Dev.ps1": "msix/Install-Dev.ps1",
