@@ -1,11 +1,13 @@
 //! Walk user-selected paths and classify the files found.
 //!
-//! Directories are traversed with [`ignore::WalkBuilder`] so standard ignore
-//! filters (`.ignore` files, `.gitignore` when enabled) prune ignored trees
-//! entirely. Extra-ignore and secret globs are matched against the file name
-//! and the path relative to the selected root: matching directories prune
-//! traversal, matching files are listed as [`WalkStatus::Ignored`] or
-//! [`WalkStatus::Secret`].
+//! Directories are traversed with [`ignore::WalkBuilder`]. When
+//! `use_gitignore` is enabled, `.gitignore`, `.git/info/exclude` and parent
+//! ignore files prune ignored trees entirely; when it is disabled, `.ignore`
+//! files (and parent ignore files) are disabled as well, so the only pruning
+//! left is the extra-ignore and secret classifiers. Extra-ignore and secret
+//! globs are matched against the file name and the path relative to the
+//! selected root: matching directories prune traversal, matching files are
+//! listed as [`WalkStatus::Ignored`] or [`WalkStatus::Secret`].
 
 use std::collections::HashSet;
 use std::io::Read as _;
@@ -55,6 +57,61 @@ pub struct WalkResult {
     pub roots: Vec<PathBuf>,
     /// Classified files, sorted by `(relative, absolute)`.
     pub files: Vec<WalkedFile>,
+}
+
+impl WalkResult {
+    /// Which selected root every file came from, parallel to
+    /// [`WalkResult::files`].
+    ///
+    /// Attribution is lexical, using the same paths [`walk`] recorded: a file
+    /// belongs to a root when `absolutize(root).join(relative)` equals its
+    /// absolute path, or when the absolute path lies under the root. When
+    /// several roots match (nested selections), the most specific one wins;
+    /// a direct match outranks a containment match. Synthetic results whose
+    /// files match no root get `None`.
+    pub fn root_attribution(&self) -> Vec<Option<RootAttribution>> {
+        let roots: Vec<PathBuf> = self.roots.iter().map(|root| absolutize(root)).collect();
+        self.files
+            .iter()
+            .map(|file| attribute(&roots, &file.absolute, &file.relative))
+            .collect()
+    }
+}
+
+/// The selected root a walked file came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RootAttribution {
+    /// Index into [`WalkResult::roots`].
+    pub root: usize,
+    /// True when the file *is* the selected item (a directly selected file or
+    /// symlink) rather than a file found inside a selected directory.
+    pub is_root: bool,
+}
+
+/// Attribute one file to its most specific matching root.
+fn attribute(roots: &[PathBuf], absolute: &Path, relative: &str) -> Option<RootAttribution> {
+    // (direct match, root depth, attribution)
+    let mut best: Option<(u8, usize, RootAttribution)> = None;
+    for (index, root) in roots.iter().enumerate() {
+        let is_root = root == absolute;
+        let exact = is_root || root.join(relative) == absolute;
+        let under = absolute.starts_with(root) && !is_root;
+        if !exact && !under {
+            continue;
+        }
+        let rank = (u8::from(exact), root.components().count());
+        if best.is_none_or(|(best_exact, best_depth, _)| rank > (best_exact, best_depth)) {
+            best = Some((
+                rank.0,
+                rank.1,
+                RootAttribution {
+                    root: index,
+                    is_root,
+                },
+            ));
+        }
+    }
+    best.map(|(_, _, attribution)| attribution)
 }
 
 /// File-name globs treated as secrets (matched against file name and
@@ -182,12 +239,19 @@ fn walk_dir(
     // `classifies_text_binary_large_secret_and_ignored_files` test
     // (`Ignored`, not absent). Repository `.gitignore` files are still
     // honored via `git_ignore` + `require_git(false)`.
+    //
+    // `use_gitignore = false` disables every ignore-file source, `.ignore`
+    // included: a file must not vanish from the selection with no reason
+    // when the user turned gitignore support off. The explicit
+    // `extra_ignore` and secret classifiers below stay active either way.
     builder
         .hidden(false)
         .follow_links(follow)
         .git_ignore(cfg.use_gitignore)
         .git_global(false)
         .git_exclude(cfg.use_gitignore)
+        .ignore(cfg.use_gitignore)
+        .parents(cfg.use_gitignore)
         .require_git(false)
         .filter_entry(move |entry| {
             if entry.depth() == 0 {
@@ -486,6 +550,108 @@ mod tests {
         };
         let result = walk(&[root.to_path_buf()], &disabled).unwrap();
         assert_eq!(status_of(&result, "ignored.txt"), Some(WalkStatus::Text));
+    }
+
+    #[test]
+    fn dot_ignore_is_respected_only_when_gitignore_is_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join(".ignore"), "hidden.txt\n").unwrap();
+        fs::write(root.join("hidden.txt"), "dot-ignore rules apply\n").unwrap();
+        fs::write(root.join("visible.txt"), "always visible\n").unwrap();
+
+        let enabled = ContextConfig {
+            use_gitignore: true,
+            ..ContextConfig::default()
+        };
+        let result = walk(&[root.to_path_buf()], &enabled).unwrap();
+        assert_eq!(
+            status_of(&result, "hidden.txt"),
+            None,
+            "`.ignore` must prune when gitignore handling is enabled"
+        );
+        assert_eq!(status_of(&result, "visible.txt"), Some(WalkStatus::Text));
+        // The `.ignore` file itself is still listed.
+        assert_eq!(status_of(&result, ".ignore"), Some(WalkStatus::Text));
+
+        let disabled = ContextConfig {
+            use_gitignore: false,
+            ..ContextConfig::default()
+        };
+        let result = walk(&[root.to_path_buf()], &disabled).unwrap();
+        assert_eq!(
+            status_of(&result, "hidden.txt"),
+            Some(WalkStatus::Text),
+            "`.ignore` must not prune when gitignore handling is disabled"
+        );
+        assert_eq!(status_of(&result, "visible.txt"), Some(WalkStatus::Text));
+    }
+
+    #[test]
+    fn dot_ignore_in_a_parent_directory_is_disabled_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir(&root).unwrap();
+        // Parent `.ignore` rules must not survive `use_gitignore = false`.
+        fs::write(dir.path().join(".ignore"), "parent-hidden.txt\n").unwrap();
+        fs::write(root.join("parent-hidden.txt"), "visible when disabled\n").unwrap();
+
+        let enabled = ContextConfig {
+            use_gitignore: true,
+            ..ContextConfig::default()
+        };
+        let result = walk(std::slice::from_ref(&root), &enabled).unwrap();
+        assert_eq!(status_of(&result, "parent-hidden.txt"), None);
+
+        let disabled = ContextConfig {
+            use_gitignore: false,
+            ..ContextConfig::default()
+        };
+        let result = walk(&[root], &disabled).unwrap();
+        assert_eq!(
+            status_of(&result, "parent-hidden.txt"),
+            Some(WalkStatus::Text)
+        );
+    }
+
+    #[test]
+    fn root_attribution_maps_each_file_to_its_selected_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_a = dir.path().join("a");
+        let root_b = dir.path().join("b");
+        fs::create_dir_all(&root_a).unwrap();
+        fs::create_dir_all(&root_b).unwrap();
+        fs::write(root_a.join("index.ts"), "a\n").unwrap();
+        fs::write(root_b.join("index.ts"), "b\n").unwrap();
+
+        let result = walk(&[root_a, root_b], &ContextConfig::default()).unwrap();
+        let attribution = result.root_attribution();
+        assert_eq!(attribution.len(), result.files.len());
+        assert_eq!(
+            attribution,
+            vec![
+                Some(RootAttribution {
+                    root: 0,
+                    is_root: false
+                }),
+                Some(RootAttribution {
+                    root: 1,
+                    is_root: false
+                }),
+            ]
+        );
+
+        // A directly selected file is attributed to its own root.
+        let direct = dir.path().join("solo.txt");
+        fs::write(&direct, "solo\n").unwrap();
+        let result = walk(std::slice::from_ref(&direct), &ContextConfig::default()).unwrap();
+        assert_eq!(
+            result.root_attribution(),
+            vec![Some(RootAttribution {
+                root: 0,
+                is_root: true
+            })]
+        );
     }
 
     #[test]

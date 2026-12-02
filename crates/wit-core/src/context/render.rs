@@ -1,6 +1,7 @@
 //! Prompt assembly: selection manifest, file tree and fenced file contents.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -8,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::{ContextConfig, Result, WalkResult, WalkStatus, WalkedFile, WitError};
 
 use super::budget::{effective_byte_budget, estimate_tokens};
+use super::walk::RootAttribution;
 
 /// Maximum rendered tree size; larger trees are cut with a marker.
 const TREE_CAP_BYTES: usize = 4_000;
@@ -68,11 +70,18 @@ impl std::fmt::Debug for ContextBundle {
 /// Accounting for one walked file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextFile {
-    /// `/`-separated path relative to the selected root.
+    /// `/`-separated displayed path, unique within the bundle. For one root
+    /// this is the root-relative path; for several roots it is
+    /// `<root label>/<relative>`, so the same relative path from two roots
+    /// stays distinguishable.
     pub path: String,
-    /// On-disk size in bytes (walk metadata).
+    /// Size in bytes: fresh metadata when the file was read, walk metadata
+    /// for skipped files.
     pub bytes: usize,
-    /// Bytes of this file actually present in [`ContextBundle::text`].
+    /// Raw source bytes of this file present in [`ContextBundle::text`]:
+    /// `bytes` for an included file, the kept prefix length for a truncated
+    /// one. Counted in source bytes, so it never exceeds
+    /// [`ContextFile::bytes`], even for lossily decoded files.
     pub included_bytes: usize,
     /// Inclusion outcome.
     pub status: ContextFileStatus,
@@ -116,27 +125,53 @@ pub enum SkipReason {
 ///
 /// Render order is `## Selected` (each root with a display name and type),
 /// `## Tree` (nested, sorted, skipped files annotated with
-/// ` (skipped: <reason>)`), then `## Files` (one `### <relative>
+/// ` (skipped: <reason>)`), then `## Files` (one `### <path>
 /// (<bytes> bytes)` header plus a fenced block per inlined file). The
-/// manifest and the tree count towards the [`effective_byte_budget`]; the
-/// tree itself is additionally capped at 4,000 bytes. The byte budget is
-/// derived from `context_window` minus `max_output_tokens` and the 1,024-token
-/// reserve, tightened by [`ContextConfig::max_context_tokens`] when set, and
-/// capped by `max_total_bytes`. Files are added in walk (path) order while
-/// the rendered byte count plus the file stays within the budget; a file that
-/// does not fit is truncated at the last newline with a `... [truncated]`
-/// marker, and a file that cannot fit even the marker is skipped with
-/// [`SkipReason::Budget`]. At most
-/// `cfg.max_files` text files are inlined (walk order); further text files
-/// are skipped with [`SkipReason::TooManyFiles`], stay listed in the tree,
-/// and set `truncated`. A file that grew past `max_file_bytes` between the
-/// walk and the read is reported as [`SkipReason::TooLarge`]. A zero budget
-/// still renders the tree but no file contents.
+/// displayed path is the root-relative path for a single-root selection and
+/// `<root label>/<relative>` when several roots are selected, so two roots
+/// containing the same relative path stay distinguishable in the headers,
+/// the tree and [`ContextFile::path`]. Display names are sanitized: control,
+/// bidi/zero-width formatting and line/paragraph-separator characters are
+/// escaped as `\u{..}`, so a file name cannot forge a header, tree line or
+/// fence.
 ///
-/// Returns [`WitError::NoUsableContext`] only when every selected path is a
-/// file and every one has a non-cap skip status: a selected directory, an
-/// included/truncated file, or a
-/// [`SkipReason::TooManyFiles`] cap skip always makes the bundle usable.
+/// The manifest and the tree count towards the
+/// [`effective_byte_budget`]; the tree itself is additionally capped at 4,000
+/// bytes. The byte budget is derived from `context_window` minus
+/// `max_output_tokens` and the 1,024-token reserve, tightened by
+/// [`ContextConfig::max_context_tokens`] when set, and capped by
+/// `max_total_bytes`. Files are added in walk (path) order while the rendered
+/// byte count plus the file stays within the budget; a file that does not fit
+/// is truncated at the last newline with a `... [truncated]` marker, and a
+/// file that cannot fit even the marker is skipped with
+/// [`SkipReason::Budget`]. Before a file is touched, the minimum size of a
+/// truncated block (header, fences and marker) is checked against the
+/// remaining budget: when it cannot fit, the file is skipped from its walk
+/// metadata with no `stat` and no read. Otherwise the file is read at most up
+/// to the remaining budget (plus one byte to detect more content), so an
+/// exhausted budget never reads the rest of the selection.
+///
+/// The tree is rendered from the final decisions, so assembly-time
+/// [`SkipReason::Budget`], [`SkipReason::TooLarge`] (a file that grew past
+/// `max_file_bytes` after the walk) and [`SkipReason::Unreadable`] skips are
+/// annotated there as well. The tree is re-rendered whenever an annotation
+/// makes it longer; the base used for the final decisions is never smaller
+/// than the final tree, so the assembled text stays within the budget. Any
+/// assembly-time skip, truncation, `max_files` cap or tree cut sets
+/// `truncated`. File sizes are checked from metadata before reading. Fences
+/// are one character longer than the longest run in the body, capped at
+/// [`MAX_FENCE_WIDTH`]: longer backtick runs switch to tildes, and a body
+/// where both runs exceed the bound is cut before the over-bound run so the
+/// fence cannot be spoofed. A zero budget still renders the tree but no file
+/// contents.
+///
+/// Returns [`WitError::NoUsableContext`] when nothing in the selection is
+/// usable and no selected directory contributed a listed entry. In
+/// particular an empty (or fully pruned) directory, a directory plus an
+/// only-skipped directly selected file, and a non-followed symlink to a
+/// directory all fail instead of producing an empty prompt. A directory that
+/// listed its own entries — even skipped ones — still yields a tree, and a
+/// [`SkipReason::TooManyFiles`] cap skip proves there was content.
 pub fn assemble(
     walk: &WalkResult,
     cfg: &ContextConfig,
@@ -144,10 +179,13 @@ pub fn assemble(
     max_output_tokens: u32,
 ) -> Result<ContextBundle> {
     let budget = effective_byte_budget(cfg, context_window, max_output_tokens);
+    let root_names = root_display_names(&walk.roots);
+    let attribution = walk.root_attribution();
+    let paths = display_paths(&walk.files, &root_names, &attribution);
 
     // Pre-pass: only WalkStatus::Text files count toward max_files, in walk
-    // order. Over-cap files are decided here so the tree (rendered below)
-    // can already annotate them.
+    // order. Over-cap files are decided here so the tree can already
+    // annotate them.
     let mut text_seen = 0usize;
     let mut over_cap = vec![false; walk.files.len()];
     for (index, file) in walk.files.iter().enumerate() {
@@ -160,107 +198,249 @@ pub fn assemble(
         }
     }
 
-    let manifest = render_manifest(walk);
-    let (tree_body, tree_truncated) = render_tree(&walk.files, &over_cap);
-    let tree_section = format!("## Tree\n{tree_body}");
-    let files_header = "## Files\n";
+    let manifest = render_manifest(&walk.roots, &root_names);
+
+    // One I/O pass. Immutable outcomes (walk skips, the max_files cap and
+    // assembly-time TooLarge/Unreadable) are decided once; text candidates
+    // are read here, bounded by the budget remaining at this point. The tree
+    // is provisional (walk reasons only); the final tree below only grows,
+    // so these reads are never larger than the final budget would allow.
+    let provisional_reasons: Vec<Option<SkipReason>> = walk
+        .files
+        .iter()
+        .zip(&over_cap)
+        .map(|(file, over_cap)| {
+            if *over_cap {
+                Some(SkipReason::TooManyFiles)
+            } else {
+                skip_reason_of(file.status)
+            }
+        })
+        .collect();
+    let (provisional_tree, _) = render_tree(&walk.files, &paths, &provisional_reasons);
+    let provisional_base = layout_base(&manifest, &provisional_tree);
+    let mut used = provisional_base;
+    let mut outcomes: Vec<Outcome> = Vec::with_capacity(walk.files.len());
+    let mut cap_truncated = false;
+
+    for (index, walked) in walk.files.iter().enumerate() {
+        if over_cap[index] {
+            outcomes.push(Outcome::WalkSkip(SkipReason::TooManyFiles));
+            cap_truncated = true;
+            continue;
+        }
+        if let Some(reason) = skip_reason_of(walked.status) {
+            outcomes.push(Outcome::WalkSkip(reason));
+            continue;
+        }
+        let display = paths[index].as_str();
+        // Real minimum overhead of a truncated block: header, two 3-character
+        // fences and the marker. If it cannot fit, skip from walk metadata
+        // without a stat or a read.
+        let overhead = min_truncated_overhead(
+            display,
+            walked.bytes as usize,
+            fence_language(&walked.relative),
+        );
+        let remaining = budget.saturating_sub(used);
+        if remaining < overhead {
+            outcomes.push(Outcome::AssemblySkip {
+                reason: SkipReason::Budget,
+                bytes: None,
+            });
+            continue;
+        }
+        // Check the size from metadata before reading; the read itself is
+        // bounded, so an over-cap file never lands in memory in full even if
+        // it grew after the walk.
+        let metadata = match std::fs::metadata(&walked.absolute) {
+            Ok(metadata) => metadata,
+            // The file vanished or became unreadable after the walk:
+            // report it instead of aborting the whole bundle.
+            Err(_) => {
+                outcomes.push(Outcome::AssemblySkip {
+                    reason: SkipReason::Unreadable,
+                    bytes: None,
+                });
+                continue;
+            }
+        };
+        if metadata.len() > cfg.max_file_bytes as u64 {
+            outcomes.push(Outcome::AssemblySkip {
+                reason: SkipReason::TooLarge,
+                bytes: Some(usize::try_from(metadata.len()).unwrap_or(usize::MAX)),
+            });
+            continue;
+        }
+        // Read only what the budget can still hold; the extra byte tells a
+        // capped read from a complete one (and an over-cap file from a
+        // readable one).
+        let limit = cfg.max_file_bytes.min(remaining);
+        let raw = match read_bounded(&walked.absolute, limit) {
+            Ok(raw) => raw,
+            Err(_) => {
+                outcomes.push(Outcome::AssemblySkip {
+                    reason: SkipReason::Unreadable,
+                    bytes: None,
+                });
+                continue;
+            }
+        };
+        if raw.len() > cfg.max_file_bytes {
+            outcomes.push(Outcome::AssemblySkip {
+                reason: SkipReason::TooLarge,
+                bytes: Some(raw.len()),
+            });
+            continue;
+        }
+        let complete = raw.len() <= limit;
+        // A complete read is the whole file, so its size is what we read. A
+        // capped read keeps the metadata size for the header and the skip
+        // accounting.
+        let bytes = if complete {
+            raw.len()
+        } else {
+            usize::try_from(metadata.len())
+                .unwrap_or(usize::MAX)
+                .max(raw.len())
+        };
+        let candidate = Candidate::new(display, &walked.relative, bytes, raw, complete);
+        let decision = fit(&candidate, budget.saturating_sub(used));
+        if matches!(decision, Decision::Included | Decision::Truncated(_)) {
+            used += decision_len(&candidate, decision);
+            outcomes.push(Outcome::Text(candidate));
+        } else {
+            // Content that cannot be cut at a line boundary is dropped right
+            // away: keeping it would let pathological input (no newlines)
+            // accumulate one budget-sized buffer per file.
+            outcomes.push(Outcome::AssemblySkip {
+                reason: SkipReason::Budget,
+                bytes: None,
+            });
+        }
+    }
+
+    // Fixed point over the final tree. An assembly-time skip adds a `## Tree`
+    // annotation, which makes the tree longer and can only tighten the
+    // budget. The base is a high-water mark, so it never shrinks: the final
+    // decisions are always taken against a base at least as large as the
+    // final tree, and the assembled text stays within the budget even if the
+    // last tree happens to be shorter. The tree length is capped, so the
+    // loop runs a handful of times at most.
+    let mut base = provisional_base;
+    let mut passes = 0usize;
+    let (decisions, tree_body, tree_truncated) = loop {
+        passes += 1;
+        let mut used = base;
+        let mut decisions = Vec::with_capacity(outcomes.len());
+        for outcome in &outcomes {
+            let decision = match outcome {
+                Outcome::WalkSkip(reason) => Decision::WalkSkip(*reason),
+                Outcome::AssemblySkip { reason, .. } => Decision::AssemblySkip(*reason),
+                Outcome::Text(candidate) => {
+                    let decision = fit(candidate, budget.saturating_sub(used));
+                    used += decision_len(candidate, decision);
+                    decision
+                }
+            };
+            decisions.push(decision);
+        }
+        let reasons: Vec<Option<SkipReason>> = decisions
+            .iter()
+            .map(|decision| match decision {
+                Decision::WalkSkip(reason) | Decision::AssemblySkip(reason) => Some(*reason),
+                Decision::Included | Decision::Truncated(_) => None,
+            })
+            .collect();
+        let (tree, cut) = render_tree(&walk.files, &paths, &reasons);
+        let next_base = layout_base(&manifest, &tree);
+        if next_base <= base || passes > MAX_ASSEMBLY_PASSES {
+            break (decisions, tree, cut);
+        }
+        base = next_base;
+    };
 
     let mut text = String::new();
     text.push_str(&manifest);
     text.push('\n');
-    text.push_str(&tree_section);
+    text.push_str("## Tree\n");
+    text.push_str(&tree_body);
     text.push('\n');
-    text.push_str(files_header);
-    let mut used = text.len();
+    text.push_str("## Files\n");
 
     let mut files = Vec::with_capacity(walk.files.len());
-    let mut truncated = tree_truncated;
-
     for (index, walked) in walk.files.iter().enumerate() {
-        if over_cap[index] {
-            files.push(skipped_file(walked, SkipReason::TooManyFiles));
-            truncated = true;
-            continue;
-        }
-        if let Some(reason) = skip_reason_of(walked.status) {
-            files.push(skipped_file(walked, reason));
-            continue;
-        }
-        let raw = match std::fs::read(&walked.absolute) {
-            Ok(bytes) => bytes,
-            // The file vanished or became unreadable after the walk:
-            // report it instead of aborting the whole bundle.
-            Err(_) => {
-                files.push(skipped_file(walked, SkipReason::Unreadable));
-                continue;
+        let display = paths[index].as_str();
+        let (status, bytes, included_bytes) = match (&outcomes[index], decisions[index]) {
+            (Outcome::Text(candidate), Decision::Included) => {
+                let body = candidate.body();
+                text.push_str(&candidate.header);
+                text.push_str(&candidate.open);
+                text.push_str(body);
+                if !body.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(&candidate.close);
+                (
+                    ContextFileStatus::Included,
+                    candidate.bytes,
+                    candidate.bytes,
+                )
             }
+            (Outcome::Text(candidate), Decision::Truncated(kept)) => {
+                text.push_str(&candidate.header);
+                text.push_str(&candidate.open);
+                text.push_str(&candidate.lossy[..kept]);
+                text.push_str(TRUNCATED_MARKER_LINE);
+                text.push_str(&candidate.close);
+                (
+                    ContextFileStatus::Truncated,
+                    candidate.bytes,
+                    lossy_prefix_raw_len(&candidate.raw, kept).min(candidate.bytes),
+                )
+            }
+            (_, Decision::WalkSkip(reason) | Decision::AssemblySkip(reason)) => (
+                ContextFileStatus::Skipped(reason),
+                outcome_bytes(&outcomes[index], walked.bytes),
+                0,
+            ),
+            // Included/Truncated only come from `Outcome::Text`.
+            _ => unreachable!("text decisions only pair with text outcomes"),
         };
-        let content = String::from_utf8_lossy(&raw);
-        let lossy = std::str::from_utf8(&raw).is_err();
-        // The file may have grown between the walk and this read; re-check
-        // the size cap and never inline an over-cap file.
-        if raw.len() > cfg.max_file_bytes {
-            files.push(ContextFile {
-                path: walked.relative.clone(),
-                bytes: raw.len(),
-                included_bytes: 0,
-                status: ContextFileStatus::Skipped(SkipReason::TooLarge),
-            });
-            continue;
-        }
-        let block = file_block(&walked.relative, walked.bytes as usize, lossy, &content);
-        if used + block.len() <= budget {
-            text.push_str(&block);
-            used += block.len();
-            files.push(ContextFile {
-                path: walked.relative.clone(),
-                bytes: walked.bytes as usize,
-                included_bytes: content.len(),
-                status: ContextFileStatus::Included,
-            });
-        } else {
-            let available = budget.saturating_sub(used);
-            match truncated_block(
-                &walked.relative,
-                walked.bytes as usize,
-                lossy,
-                &content,
-                available,
-            ) {
-                Some((block, included_bytes)) => {
-                    text.push_str(&block);
-                    used += block.len();
-                    truncated = true;
-                    files.push(ContextFile {
-                        path: walked.relative.clone(),
-                        bytes: walked.bytes as usize,
-                        included_bytes,
-                        status: ContextFileStatus::Truncated,
-                    });
-                }
-                None => {
-                    files.push(skipped_file(walked, SkipReason::Budget));
-                }
-            }
-        }
+        files.push(ContextFile {
+            path: display.to_string(),
+            bytes,
+            included_bytes,
+            status,
+        });
     }
 
-    let any_dir_root = walk
-        .roots
-        .iter()
-        .any(|root| std::fs::metadata(root).is_ok_and(|meta| meta.is_dir()));
-    // A cap skip alone never means "no usable context": it proves there was
-    // too much content, not none.
+    // A directory contributes context by listing entries; a directly selected
+    // file only does so by being inlined. This rejects an empty directory, a
+    // fully pruned directory, a directory plus an only-skipped file and a
+    // non-followed symlink-to-directory root without rejecting a directory
+    // whose listed files are all skipped (spec §9 says a too-large selection
+    // succeeds with a warning).
+    let dir_listed = attribution.iter().any(|attribution| match attribution {
+        Some(attribution) => !attribution.is_root,
+        None => true,
+    });
     let has_usable = files.iter().any(|file| match file.status {
         ContextFileStatus::Included
         | ContextFileStatus::Truncated
         | ContextFileStatus::Skipped(SkipReason::TooManyFiles) => true,
         ContextFileStatus::Skipped(_) => false,
     });
-    if !any_dir_root && !has_usable {
+    if !(has_usable || dir_listed) {
         return Err(WitError::NoUsableContext);
     }
 
+    let truncated = tree_truncated
+        || cap_truncated
+        || decisions.iter().any(|decision| match decision {
+            Decision::Truncated(_) | Decision::AssemblySkip(_) => true,
+            Decision::Included | Decision::WalkSkip(_) => false,
+        });
     let total_bytes = text.len();
     Ok(ContextBundle {
         text,
@@ -273,19 +453,79 @@ pub fn assemble(
 }
 
 /// `- <name> (file|directory)` lines under a `## Selected` header. Names
-/// are basenames, never absolute paths; duplicate basenames are qualified
-/// with the parent directory name (plus an index suffix on any residual
-/// collision). `WalkResult.roots` stays absolute internally.
-fn render_manifest(walk: &WalkResult) -> String {
-    let names = root_display_names(&walk.roots);
+/// are the root labels from [`root_display_names`], never absolute paths.
+/// `WalkResult.roots` stays absolute internally.
+fn render_manifest(roots: &[PathBuf], names: &[String]) -> String {
     let mut out = String::from("## Selected\n");
-    for (root, name) in walk.roots.iter().zip(names) {
+    for (root, name) in roots.iter().zip(names) {
         let kind = if std::fs::metadata(root).is_ok_and(|meta| meta.is_dir()) {
             "directory"
         } else {
             "file"
         };
         out.push_str(&format!("- {name} ({kind})\n"));
+    }
+    out
+}
+
+/// Display path for every file, parallel to [`WalkResult::files`].
+///
+/// A single-root selection keeps the root-relative path. A multi-root
+/// selection prefixes each path with the root's short label so the same
+/// relative path from two roots stays distinguishable; a directly selected
+/// file uses its label alone. Paths are sanitized (see [`sanitize_name`])
+/// before uniqueness, and residual duplicates get a ` (2)`, ` (3)` suffix so
+/// [`ContextFile::path`] is always unique.
+fn display_paths(
+    files: &[WalkedFile],
+    names: &[String],
+    attribution: &[Option<RootAttribution>],
+) -> Vec<String> {
+    let multi_root = names.len() > 1;
+    let candidates: Vec<String> = files
+        .iter()
+        .zip(attribution)
+        .map(|(file, attribution)| {
+            let relative = sanitize_name(&file.relative);
+            if !multi_root {
+                return relative;
+            }
+            match attribution {
+                Some(RootAttribution {
+                    root,
+                    is_root: true,
+                }) => names[*root].clone(),
+                Some(RootAttribution {
+                    root,
+                    is_root: false,
+                }) => format!("{}/{}", names[*root], relative),
+                None => relative,
+            }
+        })
+        .collect();
+    unique_paths(&candidates)
+}
+
+/// Append ` (2)`, ` (3)` to repeated paths so every path is unique.
+fn unique_paths(paths: &[String]) -> Vec<String> {
+    let mut used: BTreeSet<String> = BTreeSet::new();
+    let mut suffix: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut out = Vec::with_capacity(paths.len());
+    for path in paths {
+        if !used.contains(path) {
+            used.insert(path.clone());
+            out.push(path.clone());
+            continue;
+        }
+        let next = suffix.entry(path.as_str()).or_insert(1);
+        loop {
+            *next += 1;
+            let candidate = format!("{path} ({})", *next);
+            if used.insert(candidate.clone()) {
+                out.push(candidate);
+                break;
+            }
+        }
     }
     out
 }
@@ -309,7 +549,7 @@ fn root_display_names(roots: &[PathBuf]) -> Vec<String> {
     for base in &bases {
         *base_counts.entry(base.as_str()).or_default() += 1;
     }
-    let mut names: Vec<String> = bases
+    let names: Vec<String> = bases
         .iter()
         .enumerate()
         .map(|(index, base)| {
@@ -324,24 +564,25 @@ fn root_display_names(roots: &[PathBuf]) -> Vec<String> {
             }
         })
         .collect();
-    // Residual collisions (identical parent names) get an index suffix.
-    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
-    for name in &mut names {
-        let count = seen.entry(name.clone()).or_insert(0);
-        *count += 1;
-        if *count > 1 {
-            name.push_str(&format!(" ({count})"));
-        }
-    }
-    names
+    // Residual collisions (identical parent names) get an index suffix. The
+    // suffix is membership-checked, so a literal `team/p (2)` root cannot
+    // collide with a generated `team/p (2)` label.
+    let sanitized: Vec<String> = names.iter().map(|name| sanitize_name(name)).collect();
+    unique_paths(&sanitized)
 }
 
-/// Nested, sorted tree body. Skipped files carry a ` (skipped: <reason>)`
-/// annotation using the snake_case [`SkipReason`] name; `over_cap` (parallel
-/// to `files`, from the `max_files` pre-pass) overrides the walk reason.
-/// The body is capped at 4,000 bytes at a line boundary with a
-/// `... [tree truncated]` marker.
-fn render_tree(files: &[WalkedFile], over_cap: &[bool]) -> (String, bool) {
+/// Nested, sorted tree body. `reasons` (parallel to `files`) carries the
+/// final skip reason of every entry — walk classification or an
+/// assembly-time skip — and skipped files are annotated with
+/// ` (skipped: <reason>)` using the snake_case [`SkipReason`] name. `paths`
+/// (parallel to `files`) is the displayed path: with several roots the tree
+/// is grouped under each root's label. The body is capped at 4,000 bytes at
+/// a line boundary with a `... [tree truncated]` marker.
+fn render_tree(
+    files: &[WalkedFile],
+    paths: &[String],
+    reasons: &[Option<SkipReason>],
+) -> (String, bool) {
     #[derive(Default)]
     struct Node<'a> {
         dirs: BTreeMap<&'a str, Node<'a>>,
@@ -351,16 +592,15 @@ fn render_tree(files: &[WalkedFile], over_cap: &[bool]) -> (String, bool) {
     let mut root = Node::default();
     for (index, file) in files.iter().enumerate() {
         let mut node = &mut root;
-        let parts: Vec<&str> = file.relative.split('/').collect();
+        let display = paths
+            .get(index)
+            .map_or(file.relative.as_str(), String::as_str);
+        let parts: Vec<&str> = display.split('/').collect();
         if let Some((name, parents)) = parts.split_last() {
             for parent in parents {
                 node = node.dirs.entry(parent).or_default();
             }
-            let reason = if over_cap.get(index).copied().unwrap_or(false) {
-                Some(SkipReason::TooManyFiles)
-            } else {
-                skip_reason_of(file.status)
-            };
+            let reason = reasons.get(index).copied().flatten();
             node.entries.push((name, reason));
         }
     }
@@ -427,89 +667,258 @@ fn render_tree(files: &[WalkedFile], over_cap: &[bool]) -> (String, bool) {
     (capped, true)
 }
 
-/// Full fenced block for a file that fits the budget. The fence adapts to
-/// the body: one more backtick than the longest run found, at least 3,
-/// capped at 12.
-fn file_block(relative: &str, bytes: usize, lossy: bool, content: &str) -> String {
-    let (header, open, close) = block_framing(relative, bytes, lossy, content);
-    let mut block = String::with_capacity(header.len() + open.len() + content.len() + close.len());
-    block.push_str(&header);
-    block.push_str(&open);
-    block.push_str(content);
-    if !content.ends_with('\n') {
-        block.push('\n');
-    }
-    block.push_str(&close);
-    block
+/// Maximum fence width in characters. A longer run switches the fence
+/// character or cuts the body (see [`fence_for`]).
+const MAX_FENCE_WIDTH: usize = 256;
+
+/// Defensive bound for the decision/tree fixed-point loop. The tree can only
+/// grow between passes and is bounded by its cap, so the real loop runs a
+/// handful of times.
+const MAX_ASSEMBLY_PASSES: usize = TREE_CAP_BYTES + 64;
+
+/// Immutable I/O outcome of one walked file.
+enum Outcome {
+    /// Skipped by the walk classification or the `max_files` cap.
+    WalkSkip(SkipReason),
+    /// Skipped during assembly: budget exhaustion, a size grown past the cap
+    /// or a failed read. `bytes` is the measured size when one was known.
+    AssemblySkip {
+        reason: SkipReason,
+        bytes: Option<usize>,
+    },
+    /// A readable text file whose content is kept for fitting.
+    Text(Candidate),
 }
 
-/// Fenced block truncated to `available` bytes, cut at the last newline with
-/// a `... [truncated]` marker inside the fence. Returns `None` when even the
-/// framing plus the marker does not fit (the file is then budget-skipped).
-fn truncated_block(
-    relative: &str,
+/// Read content and framing for one text file.
+struct Candidate {
+    /// Full file size: the read length for a complete read,
+    /// `max(metadata, read length)` for a budget-capped one.
     bytes: usize,
-    lossy: bool,
-    content: &str,
-    available: usize,
-) -> Option<(String, usize)> {
-    // The fence is sized from the full content: the kept prefix can only
-    // contain shorter runs, so the fence always suffices.
-    let (header, open, close) = block_framing(relative, bytes, lossy, content);
-    let overhead = header.len() + open.len() + TRUNCATED_MARKER_LINE.len() + close.len();
-    if available < overhead {
-        return None;
-    }
-    let allowance = available - overhead;
-    let kept = truncate_at_line(content, allowance);
-    // No complete line fits: report a budget skip rather than a
-    // zero-byte "truncation".
-    if kept.is_empty() {
-        return None;
-    }
-    let mut block = String::with_capacity(overhead + kept.len());
-    block.push_str(&header);
-    block.push_str(&open);
-    block.push_str(kept);
-    block.push_str(TRUNCATED_MARKER_LINE);
-    block.push_str(&close);
-    Some((block, kept.len()))
+    /// Bytes read (bounded by `max_file_bytes` and the remaining budget).
+    raw: Vec<u8>,
+    /// Lossy decode of `raw`.
+    lossy: String,
+    /// True when `raw` is the whole file.
+    complete: bool,
+    /// `### ...` header including the trailing newline.
+    header: String,
+    /// Opening fence line (with the extension language).
+    open: String,
+    /// Closing fence line.
+    close: String,
+    /// `lossy[..body_len]` is the body to inline (cut for fence safety).
+    body_len: usize,
+    /// The body was cut because both fence characters ran past the bound.
+    fence_cut: bool,
 }
 
-/// `### <relative> (<bytes> bytes[, encoding: lossy])` header plus the
-/// opening and closing fences (extension language on the opening fence,
-/// backtick width adapted to the body).
-fn block_framing(
-    relative: &str,
-    bytes: usize,
-    lossy: bool,
-    content: &str,
-) -> (String, String, String) {
-    let mut header = format!("### {relative} ({bytes} bytes");
+impl Candidate {
+    fn new(display: &str, relative: &str, bytes: usize, raw: Vec<u8>, complete: bool) -> Self {
+        let lossy_flag = std::str::from_utf8(&raw).is_err();
+        let lossy = String::from_utf8_lossy(&raw).into_owned();
+        let language = fence_language(relative);
+        let mut fence = fence_for(&lossy);
+        let mut body_len = lossy.len();
+        let fence_cut = fence.cut;
+        if fence_cut {
+            body_len = safe_prefix(&lossy, fence.ch, fence.width);
+            fence = fence_for(&lossy[..body_len]);
+        }
+        Self {
+            bytes,
+            raw,
+            lossy,
+            complete,
+            header: header_for(display, bytes, lossy_flag),
+            open: fence_line(fence.ch, fence.width, language),
+            close: fence_line(fence.ch, fence.width, ""),
+            body_len,
+            fence_cut,
+        }
+    }
+
+    fn body(&self) -> &str {
+        &self.lossy[..self.body_len]
+    }
+}
+
+/// Opening (`language` non-empty) or closing fence line.
+fn fence_line(ch: char, width: usize, language: &str) -> String {
+    let run = ch.to_string().repeat(width);
+    if language.is_empty() {
+        format!("{run}\n")
+    } else {
+        format!("{run}{language}\n")
+    }
+}
+
+/// `### <display> (<bytes> bytes[, encoding: lossy])` header.
+fn header_for(display: &str, bytes: usize, lossy: bool) -> String {
+    let mut header = format!("### {display} ({bytes} bytes");
     if lossy {
         header.push_str(", encoding: lossy");
     }
     header.push_str(")\n");
-    let fence = fence_for(content);
-    let open = format!("{fence}{}\n", fence_language(relative));
-    let close = format!("{fence}\n");
-    (header, open, close)
+    header
 }
 
-/// Fence for a body: one more backtick than the longest backtick run
-/// found in it, at least 3, capped at 12.
-fn fence_for(body: &str) -> String {
+/// Per-file inclusion decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Decision {
+    WalkSkip(SkipReason),
+    AssemblySkip(SkipReason),
+    Included,
+    /// Cut at a line boundary; the value is the kept lossy byte length.
+    Truncated(usize),
+}
+
+/// Decide inclusion of `candidate` with `remaining` bytes left.
+fn fit(candidate: &Candidate, remaining: usize) -> Decision {
+    let body = candidate.body();
+    let content_len = body.len() + usize::from(!body.ends_with('\n'));
+    let full_len =
+        candidate.header.len() + candidate.open.len() + content_len + candidate.close.len();
+    if candidate.complete && !candidate.fence_cut && full_len <= remaining {
+        return Decision::Included;
+    }
+    let overhead = candidate.header.len()
+        + candidate.open.len()
+        + TRUNCATED_MARKER_LINE.len()
+        + candidate.close.len();
+    if remaining < overhead {
+        return Decision::AssemblySkip(SkipReason::Budget);
+    }
+    let kept = truncate_at_line(body, remaining - overhead).len();
+    if kept == 0 && !candidate.fence_cut {
+        return Decision::AssemblySkip(SkipReason::Budget);
+    }
+    Decision::Truncated(kept)
+}
+
+/// Bytes a decision adds to the assembled text.
+fn decision_len(candidate: &Candidate, decision: Decision) -> usize {
+    match decision {
+        Decision::Included => {
+            let body = candidate.body();
+            candidate.header.len()
+                + candidate.open.len()
+                + body.len()
+                + usize::from(!body.ends_with('\n'))
+                + candidate.close.len()
+        }
+        Decision::Truncated(kept) => {
+            candidate.header.len()
+                + candidate.open.len()
+                + kept
+                + TRUNCATED_MARKER_LINE.len()
+                + candidate.close.len()
+        }
+        Decision::WalkSkip(_) | Decision::AssemblySkip(_) => 0,
+    }
+}
+
+/// Base size of the manifest, tree and `## Files` header for a tree body.
+fn layout_base(manifest: &str, tree: &str) -> usize {
+    manifest.len() + 1 + "## Tree\n".len() + tree.len() + 1 + "## Files\n".len()
+}
+
+/// Bytes to report for a skipped file: the measured size when assembly
+/// measured one, walk metadata otherwise.
+fn outcome_bytes(outcome: &Outcome, walk_bytes: u64) -> usize {
+    match outcome {
+        Outcome::AssemblySkip {
+            bytes: Some(bytes), ..
+        } => *bytes,
+        _ => walk_bytes as usize,
+    }
+}
+
+/// Smallest possible truncated block for a file of `bytes` bytes: header,
+/// two 3-character fences and the marker.
+fn min_truncated_overhead(display: &str, bytes: usize, language: &str) -> usize {
+    let header = header_for(display, bytes, false);
+    header.len() + 3 + language.len() + 1 + TRUNCATED_MARKER_LINE.len() + 3 + 1
+}
+
+/// Longest prefix of `body` with no run of `needle` of `width` or more,
+/// ending at a line boundary (the newline is kept). `0` when the first line
+/// already contains such a run.
+fn safe_prefix(body: &str, needle: char, width: usize) -> usize {
+    let mut run_start = 0usize;
+    let mut run = 0usize;
+    for (index, ch) in body.char_indices() {
+        if ch == needle {
+            if run == 0 {
+                run_start = index;
+            }
+            run += 1;
+            if run >= width {
+                return body[..run_start]
+                    .rfind('\n')
+                    .map_or(0, |newline| newline + 1);
+            }
+        } else {
+            run = 0;
+        }
+    }
+    body.len()
+}
+
+/// Fence decision for a body.
+///
+/// Backticks are preferred: one more character than the longest backtick run,
+/// at least three. When that needs more than [`MAX_FENCE_WIDTH`] the fence
+/// switches to tildes if the tilde run fits. When both characters exceed the
+/// bound, a maximum-width fence of the shorter-running character is used and
+/// the body is cut before the first over-bound run of that character
+/// ([`safe_prefix`]), so the fence still cannot be closed early. The width
+/// never exceeds [`MAX_FENCE_WIDTH`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Fence {
+    ch: char,
+    width: usize,
+    /// The body must be cut before the first run of `ch` of `width` or more.
+    cut: bool,
+}
+
+fn fence_for(body: &str) -> Fence {
+    let backtick = longest_run(body, '`').saturating_add(1).max(3);
+    if backtick <= MAX_FENCE_WIDTH {
+        return Fence {
+            ch: '`',
+            width: backtick,
+            cut: false,
+        };
+    }
+    let tilde = longest_run(body, '~').saturating_add(1).max(3);
+    if tilde <= MAX_FENCE_WIDTH {
+        return Fence {
+            ch: '~',
+            width: tilde,
+            cut: false,
+        };
+    }
+    Fence {
+        ch: if backtick <= tilde { '`' } else { '~' },
+        width: MAX_FENCE_WIDTH,
+        cut: true,
+    }
+}
+
+/// Longest run of `needle` characters in `body`.
+fn longest_run(body: &str, needle: char) -> usize {
     let mut longest = 0usize;
     let mut run = 0usize;
     for ch in body.chars() {
-        if ch == '`' {
+        if ch == needle {
             run += 1;
             longest = longest.max(run);
         } else {
             run = 0;
         }
     }
-    "`".repeat((longest + 1).clamp(3, 12))
+    longest
 }
 
 /// Longest prefix of `content` within `allowance` bytes that ends at a line
@@ -543,13 +952,92 @@ fn fence_language(relative: &str) -> &str {
         .unwrap_or("")
 }
 
-fn skipped_file(walked: &WalkedFile, reason: SkipReason) -> ContextFile {
-    ContextFile {
-        path: walked.relative.clone(),
-        bytes: walked.bytes as usize,
-        included_bytes: 0,
-        status: ContextFileStatus::Skipped(reason),
+/// Read at most `cap + 1` bytes from `path`.
+///
+/// The extra byte is what lets the caller detect an over-cap file or more
+/// content without ever holding more than one byte above the cap in memory.
+fn read_bounded(path: &Path, cap: usize) -> std::io::Result<Vec<u8>> {
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(cap.saturating_add(1) as u64)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Raw byte length of the prefix of `raw` that lossily decodes to the first
+/// `kept_len` bytes of [`String::from_utf8_lossy`].
+///
+/// This is what keeps `ContextFile::included_bytes` in source bytes: a
+/// replacement character is three bytes in the lossy text but stands for one
+/// or more raw bytes.
+fn lossy_prefix_raw_len(raw: &[u8], kept_len: usize) -> usize {
+    let mut emitted = 0usize;
+    let mut pos = 0usize;
+    while pos < raw.len() && emitted < kept_len {
+        match std::str::from_utf8(&raw[pos..]) {
+            Ok(valid) => return pos + (kept_len - emitted).min(valid.len()),
+            Err(err) => {
+                let valid = err.valid_up_to();
+                if emitted + valid >= kept_len {
+                    return pos + (kept_len - emitted);
+                }
+                emitted += valid;
+                pos += valid;
+                let invalid = err.error_len().unwrap_or(raw.len() - pos);
+                pos = pos.saturating_add(invalid).min(raw.len());
+                emitted += '\u{FFFD}'.len_utf8();
+            }
+        }
     }
+    pos
+}
+
+/// Escape characters that could break the prompt framing: C0/C1 controls
+/// (newline, tab, carriage return, NEL), bidi and zero-width formatting
+/// characters (Cf), and the line/paragraph separators U+2028/U+2029 (Zl/Zp).
+/// The escape is an ASCII `\u{..}`, so a name can never start a new line, a
+/// `### ` header or a fence.
+fn sanitize_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if is_display_unsafe(ch) {
+            out.push_str(&format!("\\u{{{:x}}}", ch as u32));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// True for characters that must not appear verbatim in the prompt framing.
+fn is_display_unsafe(ch: char) -> bool {
+    matches!(ch,
+        '\u{0}'..='\u{1f}'
+        | '\u{7f}'..='\u{9f}'
+        | '\u{2028}'
+        | '\u{2029}'
+        | '\u{ad}'
+        | '\u{600}'..='\u{605}'
+        | '\u{61c}'
+        | '\u{6dd}'
+        | '\u{70f}'
+        | '\u{890}'..='\u{891}'
+        | '\u{8e2}'
+        | '\u{180e}'
+        | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{206f}'
+        | '\u{feff}'
+        | '\u{fff9}'..='\u{fffb}'
+        | '\u{110bd}'
+        | '\u{110cd}'
+        | '\u{13430}'..='\u{1343f}'
+        | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}'
+        | '\u{e0001}'
+        | '\u{e0020}'..='\u{e007f}'
+    )
 }
 
 impl SkipReason {
@@ -756,6 +1244,9 @@ mod tests {
             ],
         };
         let bundle = assemble(&walked, &cfg, None, 4_096).unwrap();
+        // The two directly selected files get distinct root labels.
+        assert_eq!(bundle.files[0].path, "projA/README.md");
+        assert_eq!(bundle.files[1].path, "projB/README.md");
         let annotated: Vec<&str> = bundle
             .tree
             .lines()
@@ -763,13 +1254,18 @@ mod tests {
             .collect();
         assert_eq!(annotated.len(), 2, "tree:\n{}", bundle.tree);
         assert!(
-            annotated.contains(&"README.md"),
+            annotated.contains(&"  README.md"),
             "plain copy missing in tree:\n{}",
             bundle.tree
         );
         assert!(
-            annotated.contains(&"README.md (skipped: secret)"),
+            annotated.contains(&"  README.md (skipped: secret)"),
             "secret copy must stay annotated in tree:\n{}",
+            bundle.tree
+        );
+        assert!(
+            bundle.tree.contains("projA/") && bundle.tree.contains("projB/"),
+            "tree must name each selected root:\n{}",
             bundle.tree
         );
     }
@@ -791,7 +1287,10 @@ mod tests {
             .find(|f| f.path == "oneline.txt")
             .unwrap();
         assert_eq!(entry.status, ContextFileStatus::Skipped(SkipReason::Budget));
-        assert!(!bundle.truncated);
+        assert!(
+            bundle.truncated,
+            "a budget skip means content was dropped, so the bundle is truncated"
+        );
         assert!(!bundle.text.contains("xxx"));
     }
 
@@ -1005,6 +1504,599 @@ mod tests {
         assert!(
             debug.contains("text_len"),
             "Debug must report text_len instead: {debug}"
+        );
+    }
+
+    #[test]
+    fn same_relative_path_from_two_roots_is_distinct() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_a = dir.path().join("alpha");
+        let root_b = dir.path().join("beta");
+        fs::create_dir_all(&root_a).unwrap();
+        fs::create_dir_all(&root_b).unwrap();
+        fs::write(root_a.join("index.ts"), "export const a = 1;\n").unwrap();
+        fs::write(root_b.join("index.ts"), "export const b = 2;\n").unwrap();
+        let cfg = ContextConfig::default();
+        let walked = walk(&[root_a, root_b], &cfg).unwrap();
+        let bundle = assemble(&walked, &cfg, None, 4_096).unwrap();
+
+        assert_eq!(bundle.files.len(), 2, "both files must be present");
+        let paths: Vec<&str> = bundle.files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(paths, vec!["alpha/index.ts", "beta/index.ts"]);
+        assert!(
+            bundle.text.contains("### alpha/index.ts"),
+            "header must carry the root label:\n{}",
+            bundle.text
+        );
+        assert!(
+            bundle.text.contains("### beta/index.ts"),
+            "header must carry the root label:\n{}",
+            bundle.text
+        );
+        assert!(bundle.text.contains("export const a = 1;"));
+        assert!(bundle.text.contains("export const b = 2;"));
+        assert!(
+            bundle.tree.contains("alpha/") && bundle.tree.contains("beta/"),
+            "tree must group files under their root:\n{}",
+            bundle.tree
+        );
+        assert!(
+            bundle.text.contains("- alpha (directory)")
+                && bundle.text.contains("- beta (directory)"),
+            "manifest must name both roots:\n{}",
+            bundle.text
+        );
+    }
+
+    #[test]
+    fn colliding_root_labels_get_an_index_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        // Identical basename and parent name: only the index suffix can
+        // tell the roots apart.
+        let root_a = dir.path().join("teamA").join("team").join("proj");
+        let root_b = dir.path().join("teamB").join("team").join("proj");
+        fs::create_dir_all(&root_a).unwrap();
+        fs::create_dir_all(&root_b).unwrap();
+        fs::write(root_a.join("index.ts"), "a\n").unwrap();
+        fs::write(root_b.join("index.ts"), "b\n").unwrap();
+        let cfg = ContextConfig::default();
+        let walked = walk(&[root_a, root_b], &cfg).unwrap();
+        let bundle = assemble(&walked, &cfg, None, 4_096).unwrap();
+
+        let paths: Vec<&str> = bundle.files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(paths, vec!["team/proj/index.ts", "team/proj (2)/index.ts"]);
+        assert!(
+            bundle.text.contains("- team/proj (directory)"),
+            "text:\n{}",
+            bundle.text
+        );
+        assert!(
+            bundle.text.contains("- team/proj (2) (directory)"),
+            "text:\n{}",
+            bundle.text
+        );
+        assert!(
+            bundle.text.contains("### team/proj (2)/index.ts"),
+            "text:\n{}",
+            bundle.text
+        );
+    }
+
+    #[test]
+    fn directly_selected_file_keeps_its_root_label() {
+        let dir = tempfile::tempdir().unwrap();
+        let selected = write_file(&dir, "solo.md", b"direct selection\n");
+        let folder = dir.path().join("folder");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("other.md"), b"inside a folder\n").unwrap();
+        let cfg = ContextConfig::default();
+        let walked = walk(&[selected, folder.clone()], &cfg).unwrap();
+        let bundle = assemble(&walked, &cfg, None, 4_096).unwrap();
+
+        let paths: Vec<&str> = bundle.files.iter().map(|file| file.path.as_str()).collect();
+        // Walk order is `(relative, absolute)`: `other.md` sorts first.
+        assert_eq!(paths, vec!["folder/other.md", "solo.md"]);
+        assert!(bundle.text.contains("### solo.md"));
+        assert!(bundle.text.contains("### folder/other.md"));
+    }
+
+    #[test]
+    fn empty_directory_selection_is_no_usable_context() {
+        let dir = tempfile::tempdir().unwrap();
+        // Only an extra-ignored directory: the walk lists nothing.
+        fs::create_dir_all(dir.path().join("target")).unwrap();
+        fs::write(dir.path().join("target").join("out.txt"), "built\n").unwrap();
+        let cfg = ContextConfig::default();
+        let walked = walk(&[dir.path().to_path_buf()], &cfg).unwrap();
+        assert!(walked.files.is_empty(), "precondition: nothing was listed");
+        let err = assemble(&walked, &cfg, None, 4_096).unwrap_err();
+        assert!(
+            matches!(err, WitError::NoUsableContext),
+            "expected NoUsableContext, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn exhausted_budget_skips_remaining_files_without_reading_them() {
+        fn lines(byte: u8) -> Vec<u8> {
+            let line = [byte; 10];
+            let mut out = Vec::new();
+            for _ in 0..40 {
+                out.extend_from_slice(&line);
+                out.push(b'\n');
+            }
+            out
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        write_file(&dir, "a.txt", &lines(b'a'));
+        let second = write_file(&dir, "b.txt", &lines(b'b'));
+        let third = write_file(&dir, "c.txt", &lines(b'c'));
+        let cfg = ContextConfig {
+            max_total_bytes: 300,
+            ..ContextConfig::default()
+        };
+        let walked = walk(&[dir.path().to_path_buf()], &cfg).unwrap();
+        // The budget is spent on the first file, which is cut at a line
+        // boundary. Deleting the rest proves they are skipped from walk
+        // metadata rather than read (a read would fail as unreadable).
+        fs::remove_file(&second).unwrap();
+        fs::remove_file(&third).unwrap();
+        let bundle = assemble(&walked, &cfg, None, 4_096).unwrap();
+
+        let status = |name: &str| {
+            bundle
+                .files
+                .iter()
+                .find(|file| file.path == name)
+                .unwrap()
+                .status
+        };
+        assert_eq!(status("a.txt"), ContextFileStatus::Truncated);
+        assert_eq!(
+            status("b.txt"),
+            ContextFileStatus::Skipped(SkipReason::Budget)
+        );
+        assert_eq!(
+            status("c.txt"),
+            ContextFileStatus::Skipped(SkipReason::Budget)
+        );
+        assert!(bundle.truncated, "budget skips must set truncated");
+        assert!(!bundle.text.contains("bbbb"));
+        assert!(!bundle.text.contains("cccc"));
+        assert!(
+            bundle.tree.contains("b.txt (skipped: budget)")
+                && bundle.tree.contains("c.txt (skipped: budget)"),
+            "assembly-time skips must be annotated in the tree:\n{}",
+            bundle.tree
+        );
+    }
+
+    #[test]
+    fn assembly_skips_are_annotated_in_the_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let grown = write_file(&dir, "a_grown.txt", &[b'g'; 200]);
+        let included = write_file(&dir, "b.txt", &[b'b'; 60]);
+        let budget = write_file(&dir, "c.txt", &[b'c'; 90]);
+        let cfg = ContextConfig {
+            max_file_bytes: 100,
+            max_total_bytes: 230,
+            ..ContextConfig::default()
+        };
+        // Stale walk metadata: `a_grown.txt` is classified Text but now over
+        // the cap, so the `TooLarge` only appears during assembly.
+        let walked = WalkResult {
+            roots: vec![dir.path().to_path_buf()],
+            files: vec![
+                WalkedFile {
+                    absolute: grown,
+                    relative: "a_grown.txt".to_string(),
+                    bytes: 50,
+                    status: WalkStatus::Text,
+                },
+                WalkedFile {
+                    absolute: included,
+                    relative: "b.txt".to_string(),
+                    bytes: 60,
+                    status: WalkStatus::Text,
+                },
+                WalkedFile {
+                    absolute: budget,
+                    relative: "c.txt".to_string(),
+                    bytes: 90,
+                    status: WalkStatus::Text,
+                },
+            ],
+        };
+        let bundle = assemble(&walked, &cfg, None, 4_096).unwrap();
+        let status = |name: &str| {
+            bundle
+                .files
+                .iter()
+                .find(|file| file.path == name)
+                .unwrap()
+                .status
+        };
+        assert_eq!(
+            status("a_grown.txt"),
+            ContextFileStatus::Skipped(SkipReason::TooLarge)
+        );
+        assert_eq!(status("b.txt"), ContextFileStatus::Included);
+        assert_eq!(
+            status("c.txt"),
+            ContextFileStatus::Skipped(SkipReason::Budget)
+        );
+        assert!(
+            bundle.tree.contains("a_grown.txt (skipped: too_large)"),
+            "grown TooLarge must be annotated in the tree:\n{}",
+            bundle.tree
+        );
+        assert!(
+            bundle.tree.contains("c.txt (skipped: budget)"),
+            "Budget must be annotated in the tree:\n{}",
+            bundle.tree
+        );
+        assert!(bundle.truncated, "assembly-time skips must set truncated");
+        let budget = effective_byte_budget(&cfg, None, 4_096);
+        assert!(
+            bundle.total_bytes <= budget,
+            "tree annotations must stay in the budget: {} > {budget}",
+            bundle.total_bytes
+        );
+    }
+
+    #[test]
+    fn post_walk_unreadable_is_annotated_in_the_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = write_file(&dir, "gone.txt", b"GONE-CONTENT\n");
+        write_file(&dir, "ok.txt", b"fine\n");
+        let cfg = ContextConfig::default();
+        let walked = walk(&[dir.path().to_path_buf()], &cfg).unwrap();
+        fs::remove_file(&gone).unwrap();
+        let bundle = assemble(&walked, &cfg, None, 4_096).unwrap();
+
+        let missing = bundle
+            .files
+            .iter()
+            .find(|file| file.path == "gone.txt")
+            .unwrap();
+        assert_eq!(
+            missing.status,
+            ContextFileStatus::Skipped(SkipReason::Unreadable)
+        );
+        assert!(
+            bundle.tree.contains("gone.txt (skipped: unreadable)"),
+            "post-walk Unreadable must be annotated in the tree:\n{}",
+            bundle.tree
+        );
+        assert!(!bundle.text.contains("GONE-CONTENT"));
+        assert!(bundle.text.contains("### ok.txt"));
+    }
+
+    #[test]
+    fn lossy_files_count_raw_source_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        // Every invalid byte becomes U+FFFD (3 bytes) in the lossy text, so
+        // the old lossy-length accounting exceeded the file size.
+        write_file(&dir, "small.bin", b"\xff\xff\xff");
+        let mut lines = Vec::new();
+        for _ in 0..100 {
+            lines.extend_from_slice(&[0xff, 0xff, 0xff, b'\n']);
+        }
+        write_file(&dir, "big.txt", &lines);
+
+        let cfg = ContextConfig::default();
+        let walked = walk(&[dir.path().to_path_buf()], &cfg).unwrap();
+        let bundle = assemble(&walked, &cfg, None, 4_096).unwrap();
+        let small = bundle.files.iter().find(|f| f.path == "small.bin").unwrap();
+        assert_eq!(small.status, ContextFileStatus::Included);
+        assert_eq!(small.included_bytes, small.bytes);
+        assert_eq!(small.bytes, 3);
+
+        let cfg = ContextConfig {
+            max_total_bytes: 600,
+            ..ContextConfig::default()
+        };
+        let walked = walk(&[dir.path().to_path_buf()], &cfg).unwrap();
+        let bundle = assemble(&walked, &cfg, None, 4_096).unwrap();
+        let big = bundle.files.iter().find(|f| f.path == "big.txt").unwrap();
+        assert_eq!(big.status, ContextFileStatus::Truncated);
+        assert_eq!(big.bytes, 400);
+        assert!(big.included_bytes > 0, "some raw content must be kept");
+        assert!(
+            big.included_bytes <= big.bytes,
+            "included_bytes ({}) must be counted in raw source bytes, not \
+             lossy bytes (file is {} bytes)",
+            big.included_bytes,
+            big.bytes
+        );
+        assert!(bundle.truncated);
+    }
+
+    #[test]
+    fn empty_directory_plus_skipped_file_is_no_usable_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("empty");
+        fs::create_dir(&empty).unwrap();
+        let secret = write_file(&dir, "outside/.env", b"SECRET=1\n");
+        let cfg = ContextConfig::default();
+        let walked = walk(&[empty, secret], &cfg).unwrap();
+        let err = assemble(&walked, &cfg, None, 4_096).unwrap_err();
+        assert!(
+            matches!(err, WitError::NoUsableContext),
+            "empty dir + skipped file must be NoUsableContext, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn symlink_directory_root_without_follow_is_no_usable_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("a.txt"), "a\n").unwrap();
+        let link = dir.path().join("link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_dir(&target, &link).is_err() {
+            // No Developer Mode / privilege: nothing meaningful to assert.
+            return;
+        }
+
+        let cfg = ContextConfig {
+            follow_symlinks: false,
+            ..ContextConfig::default()
+        };
+        let walked = walk(std::slice::from_ref(&link), &cfg).unwrap();
+        assert_eq!(walked.files.len(), 1);
+        assert_eq!(walked.files[0].status, WalkStatus::Symlink);
+        let err = assemble(&walked, &cfg, None, 4_096).unwrap_err();
+        assert!(
+            matches!(err, WitError::NoUsableContext),
+            "a non-followed symlink directory must not yield an empty bundle, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn display_names_cannot_forge_headers_or_tree_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = write_file(&dir, "real.txt", b"payload\n");
+        // U+2028 is legal in a Windows name; the newline and control
+        // character are the Unix/newline and Cc classes.
+        let raw_relative = "bad\u{2028}name\u{1}\nfence.txt";
+        let walked = WalkResult {
+            roots: vec![dir.path().join("root\u{2028}dir")],
+            files: vec![WalkedFile {
+                absolute: real,
+                relative: raw_relative.to_string(),
+                bytes: 8,
+                status: WalkStatus::Text,
+            }],
+        };
+        let cfg = ContextConfig::default();
+        let bundle = assemble(&walked, &cfg, None, 4_096).unwrap();
+
+        assert!(
+            !bundle.text.contains('\u{2028}') && !bundle.text.contains('\u{1}'),
+            "raw unsafe characters must be escaped:\n{}",
+            bundle.text
+        );
+        assert!(bundle.files[0].path.contains("\\u{2028}"));
+        assert!(bundle.files[0].path.contains("\\u{1}"));
+        assert!(bundle.files[0].path.contains("\\u{a}"));
+        let header = bundle
+            .text
+            .lines()
+            .find(|line| line.starts_with("### bad"))
+            .expect("the file must stay listed with a header");
+        assert!(
+            header.ends_with(" bytes)"),
+            "header must stay on one line: {header:?}"
+        );
+        assert!(bundle.text.contains("payload"));
+        assert!(
+            bundle
+                .tree
+                .lines()
+                .any(|line| line.contains("bad\\u{2028}name\\u{1}\\u{a}fence.txt")),
+            "tree must list the escaped file on one line:\n{}",
+            bundle.tree
+        );
+        assert!(
+            bundle.text.contains("root\\u{2028}dir"),
+            "manifest root labels must be escaped:\n{}",
+            bundle.text
+        );
+    }
+
+    #[test]
+    fn sanitize_name_escapes_controls_and_separators() {
+        assert_eq!(sanitize_name("a\u{1}b\nc\td"), "a\\u{1}b\\u{a}c\\u{9}d");
+        assert_eq!(sanitize_name("l\u{2028}r\u{2029}"), "l\\u{2028}r\\u{2029}");
+        assert_eq!(
+            sanitize_name("lrm\u{200e}zw\u{200b}"),
+            "lrm\\u{200e}zw\\u{200b}"
+        );
+        assert_eq!(sanitize_name("plain.txt"), "plain.txt");
+    }
+
+    #[test]
+    fn residual_root_labels_are_membership_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        // Two roots collide on `x/p`; two more collide on the literal
+        // `x/p (2)`, which used to duplicate the generated `x/p (2)` label.
+        let roots: Vec<PathBuf> = [("t", "p"), ("u", "p"), ("v", "p (2)"), ("w", "p (2)")]
+            .into_iter()
+            .map(|(top, name)| dir.path().join(top).join("x").join(name))
+            .collect();
+        for root in &roots {
+            fs::create_dir_all(root).unwrap();
+            fs::write(root.join("index.ts"), "x\n").unwrap();
+        }
+        let cfg = ContextConfig::default();
+        let walked = walk(&roots, &cfg).unwrap();
+        let bundle = assemble(&walked, &cfg, None, 4_096).unwrap();
+        let paths: Vec<&str> = bundle.files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(paths.len(), 4);
+        assert_eq!(
+            paths.iter().copied().collect::<BTreeSet<_>>().len(),
+            4,
+            "root labels and paths must stay unique: {paths:?}"
+        );
+        for path in [
+            "x/p/index.ts",
+            "x/p (2)/index.ts",
+            "x/p (2) (2)/index.ts",
+            "x/p (2) (3)/index.ts",
+        ] {
+            assert!(paths.contains(&path), "missing {path}: {paths:?}");
+        }
+    }
+
+    #[test]
+    fn fence_width_is_capped_and_pathological_runs_are_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        // Only backticks are pathological: switch to a short tilde fence.
+        let backticks = format!("before\n{}\nafter\n", "`".repeat(300));
+        write_file(&dir, "backticks.md", backticks.as_bytes());
+        // Both characters are pathological: cut before the over-bound run of
+        // the shorter-running character (backticks here) and fence the rest.
+        let both = format!("before\n{}\n{}\nafter\n", "~".repeat(300), "`".repeat(300));
+        write_file(&dir, "both.md", both.as_bytes());
+        let cfg = ContextConfig::default();
+        let walked = walk(&[dir.path().to_path_buf()], &cfg).unwrap();
+        let bundle = assemble(&walked, &cfg, None, 4_096).unwrap();
+
+        assert!(
+            bundle.text.contains("~~~md"),
+            "an over-bound backtick run must use a short tilde fence:\n{}",
+            bundle.text
+        );
+        // `both.md` is cut: the 300-backtick run is gone, the tilde run (not
+        // the fence character) is kept.
+        let entry = bundle
+            .files
+            .iter()
+            .find(|file| file.path == "both.md")
+            .unwrap();
+        assert_eq!(entry.status, ContextFileStatus::Truncated);
+        assert!(bundle.truncated);
+        // Scope the run checks to the cut block: `backticks.md` legitimately
+        // inlines its own 300-backtick run inside a tilde fence.
+        let both_block = &bundle.text[bundle.text.find("### both.md").unwrap()..];
+        assert!(
+            !both_block.contains(&"`".repeat(300)),
+            "the over-bound backtick run must not be inlined:\n{both_block}"
+        );
+        assert!(
+            both_block.contains(&"~".repeat(300)),
+            "only the over-bound fence character is cut:\n{both_block}"
+        );
+        assert!(bundle.text.contains("... [truncated]"));
+        for line in bundle
+            .text
+            .lines()
+            .filter(|line| line.ends_with("md") && !line.starts_with('#'))
+        {
+            let width = line
+                .chars()
+                .take_while(|ch| *ch == '`' || *ch == '~')
+                .count();
+            assert!(
+                width <= MAX_FENCE_WIDTH,
+                "fence line exceeds the cap: {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_file_is_too_large_without_inlining() {
+        let dir = tempfile::tempdir().unwrap();
+        let sentinel = format!("OVERSIZED-SENTINEL-{}\n", "x".repeat(200));
+        let grown = write_file(&dir, "grown.txt", sentinel.as_bytes());
+        let cfg = ContextConfig {
+            max_file_bytes: 100,
+            ..ContextConfig::default()
+        };
+        // Walk metadata is stale (small), so assembly must re-check the size
+        // before reading.
+        let walked = WalkResult {
+            roots: vec![dir.path().to_path_buf()],
+            files: vec![WalkedFile {
+                absolute: grown,
+                relative: "grown.txt".to_string(),
+                bytes: 10,
+                status: WalkStatus::Text,
+            }],
+        };
+        let bundle = assemble(&walked, &cfg, None, 4_096).unwrap();
+        let entry = bundle.files.first().unwrap();
+        assert_eq!(
+            entry.status,
+            ContextFileStatus::Skipped(SkipReason::TooLarge)
+        );
+        assert_eq!(entry.bytes, sentinel.len());
+        assert_eq!(entry.included_bytes, 0);
+        assert!(
+            !bundle.text.contains("OVERSIZED-SENTINEL"),
+            "an over-cap file must never be inlined:\n{}",
+            bundle.text
+        );
+    }
+
+    #[test]
+    fn fence_grows_past_twelve_backticks() {
+        let dir = tempfile::tempdir().unwrap();
+        let content = format!("before\n{}\nafter\n", "`".repeat(13));
+        write_file(&dir, "ticks.md", content.as_bytes());
+        let cfg = ContextConfig::default();
+        let walked = walk(&[dir.path().to_path_buf()], &cfg).unwrap();
+        let bundle = assemble(&walked, &cfg, None, 4_096).unwrap();
+
+        let fence = "`".repeat(14);
+        let open = format!("{fence}md");
+        let close = fence.as_str();
+        let lines: Vec<&str> = bundle.text.lines().collect();
+        let open_index = lines
+            .iter()
+            .position(|line| *line == open)
+            .unwrap_or_else(|| panic!("expected a 14-backtick fence, got:\n{}", bundle.text));
+        let close_index = lines
+            .iter()
+            .rposition(|line| *line == close)
+            .expect("block must close with the same fence");
+        assert!(close_index > open_index, "fence must close after it opens");
+        assert!(
+            lines[open_index + 1..close_index]
+                .iter()
+                .any(|line| *line == "`".repeat(13)),
+            "the 13-backtick content must stay inside the fence"
+        );
+        // The content ends with the closing fence, so nothing escapes.
+        assert!(bundle.text.trim_end().ends_with(fence.as_str()));
+    }
+
+    #[test]
+    fn long_backtick_runs_below_the_cap_keep_backtick_fences() {
+        let dir = tempfile::tempdir().unwrap();
+        let content = format!("before\n{}\nafter\n", "`".repeat(70));
+        write_file(&dir, "seventy.md", content.as_bytes());
+        let cfg = ContextConfig::default();
+        let walked = walk(&[dir.path().to_path_buf()], &cfg).unwrap();
+        let bundle = assemble(&walked, &cfg, None, 4_096).unwrap();
+
+        // 70 backticks need 71: within the cap, so backticks stay.
+        let fence = "`".repeat(71);
+        let lines: Vec<&str> = bundle.text.lines().collect();
+        assert!(
+            lines.contains(&format!("{fence}md").as_str()),
+            "expected a 71-backtick fence:\n{}",
+            bundle.text
+        );
+        assert!(
+            lines.contains(&fence.as_str()),
+            "the fence must close the block:\n{}",
+            bundle.text
         );
     }
 }

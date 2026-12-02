@@ -458,7 +458,7 @@ fn ask_partial_output_is_kept_but_the_command_still_fails() {
 }
 
 #[test]
-fn ask_nonexistent_path_exits_1_and_names_it() {
+fn ask_nonexistent_path_exits_3_and_names_it() {
     let mock = MockProvider::start();
     let home = TestHome::new();
     mock_openai(&home, &mock);
@@ -477,8 +477,8 @@ fn ask_nonexistent_path_exits_1_and_names_it() {
     );
     assert_eq!(
         output.status.code(),
-        Some(1),
-        "unreadable path must exit 1, got {:?}: {}",
+        Some(3),
+        "a missing selection is a config error (exit 3, symmetric with `open`), got {:?}: {}",
         output.status.code(),
         String::from_utf8_lossy(&output.stderr)
     );
@@ -492,4 +492,315 @@ fn ask_nonexistent_path_exits_1_and_names_it() {
         stderr.contains("nope.txt"),
         "stderr must name the missing path, got: {stderr}"
     );
+    assert!(
+        stderr.contains("does not exist"),
+        "stderr must say the path does not exist, got: {stderr}"
+    );
+}
+
+#[test]
+fn ask_plain_warns_when_context_is_truncated() {
+    let mock = MockProvider::start();
+    let home = TestHome::new();
+    // A tiny total byte budget forces the file block to be cut at a line
+    // boundary; the provider still runs and the answer is unaffected.
+    home.write_config(&format!(
+        "default_provider = \"openai\"\n\
+         \n\
+         [context]\n\
+         max_file_bytes = 131072\n\
+         max_total_bytes = 400\n\
+         max_files = 500\n\
+         use_gitignore = true\n\
+         follow_symlinks = false\n\
+         skip_secret_files = true\n\
+         extra_ignore = [\".git\", \"node_modules\", \".venv\", \"target\", \"dist\", \"build\"]\n\
+         \n\
+         [providers.openai]\n\
+         kind = \"openai_compat\"\n\
+         label = \"Mock\"\n\
+         base_url = \"{}/v1\"\n\
+         model = \"gpt-x\"\n\
+         api_key = \"env:{KEY_ENV}\"\n",
+        mock.base_uri()
+    ));
+    let target = home.work_file(
+        "big.txt",
+        &"a line of text that will not fit the tiny budget\n".repeat(200),
+    );
+    mock.mount(
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(chat_sse(&["Hello"], None)),
+            ),
+    );
+
+    let output = home
+        .cmd()
+        .env(KEY_ENV, KEY_VALUE)
+        .args(ask_args(&target, &[]))
+        .output()
+        .expect("run ask with a truncated context");
+    assert!(
+        output.status.success(),
+        "a truncated selection succeeds with a warning: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // stdout stays pure answer text: exactly the answer plus one newline.
+    assert_eq!(
+        output.stdout,
+        b"Hello\n",
+        "stdout must stay pure answer text, got: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        stderr.lines().count(),
+        1,
+        "plain ask must print exactly one summary line, got:\n{stderr}"
+    );
+    assert!(
+        stderr.starts_with("warn: context: "),
+        "the summary must name the context outcome, got: {stderr}"
+    );
+    assert!(
+        stderr.contains("1 truncated"),
+        "the summary must count the truncated file, got: {stderr}"
+    );
+    assert!(
+        stderr.contains("--json"),
+        "the warning must point at --json for per-file details, got: {stderr}"
+    );
+    assert!(
+        !stderr.contains("model budget"),
+        "no misleading model-budget wording, got: {stderr}"
+    );
+
+    // `--json` carries the same accounting but never the stderr warning.
+    let json = home
+        .cmd()
+        .env(KEY_ENV, KEY_VALUE)
+        .args(ask_args(&target, &["--json"]))
+        .output()
+        .expect("run ask --json with a truncated context");
+    assert!(
+        json.status.success(),
+        "ask --json must succeed: {}",
+        String::from_utf8_lossy(&json.stderr)
+    );
+    assert!(
+        json.stderr.is_empty(),
+        "--json must not print the summary, got: {}",
+        String::from_utf8_lossy(&json.stderr)
+    );
+    let value: Value = serde_json::from_str(String::from_utf8_lossy(&json.stdout).trim())
+        .expect("stdout must parse as one JSON object");
+    assert_eq!(value["context"]["truncated"], true);
+}
+
+#[test]
+fn ask_plain_summary_reports_skip_only_context() {
+    let mock = MockProvider::start();
+    let home = TestHome::new();
+    // `max_files = 1` drops the other two text files (TooManyFiles) without
+    // truncating any file body: the summary must name the cap, not a budget.
+    home.write_config(&format!(
+        "default_provider = \"openai\"\n\
+         \n\
+         [context]\n\
+         max_file_bytes = 131072\n\
+         max_total_bytes = 1048576\n\
+         max_files = 1\n\
+         use_gitignore = true\n\
+         follow_symlinks = false\n\
+         skip_secret_files = true\n\
+         extra_ignore = [\".git\", \"node_modules\", \".venv\", \"target\", \"dist\", \"build\"]\n\
+         \n\
+         [providers.openai]\n\
+         kind = \"openai_compat\"\n\
+         label = \"Mock\"\n\
+         base_url = \"{}/v1\"\n\
+         model = \"gpt-x\"\n\
+         api_key = \"env:{KEY_ENV}\"\n",
+        mock.base_uri()
+    ));
+    let a = home.work_file("a.txt", "first");
+    let b = home.work_file("b.txt", "second");
+    let c = home.work_file("c.txt", "third");
+    mock.mount(
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(chat_sse(&["Hello"], None)),
+            ),
+    );
+
+    let mut args = ask_args(&a, &[]);
+    args.push(b.to_string_lossy().into_owned());
+    args.push(c.to_string_lossy().into_owned());
+    let output = home
+        .cmd()
+        .env(KEY_ENV, KEY_VALUE)
+        .args(args)
+        .output()
+        .expect("run ask with a skip-only context");
+    assert!(
+        output.status.success(),
+        "a skip-only selection succeeds: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"Hello\n");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(stderr.contains("1 included"), "{stderr}");
+    assert!(stderr.contains("2 skipped (too_many_files 2)"), "{stderr}");
+    assert!(!stderr.contains("model budget"), "{stderr}");
+}
+
+#[test]
+fn ask_plain_summary_groups_skip_reasons() {
+    let mock = MockProvider::start();
+    let home = TestHome::new();
+    mock_openai(&home, &mock);
+    let included = home.work_file("a.txt", "visible");
+    let secret = home.work_file(".env", "TOKEN=topsecret\n");
+    let binary = home.work_file("blob.bin", "before\0after");
+    mock.mount(
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(chat_sse(&["Hello"], None)),
+            ),
+    );
+
+    let mut args = ask_args(&included, &[]);
+    args.push(secret.to_string_lossy().into_owned());
+    args.push(binary.to_string_lossy().into_owned());
+    let output = home
+        .cmd()
+        .env(KEY_ENV, KEY_VALUE)
+        .args(args)
+        .output()
+        .expect("run ask with grouped skip reasons");
+    assert!(
+        output.status.success(),
+        "a mixed selection with one included file succeeds: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"Hello\n");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(stderr.contains("1 included"), "{stderr}");
+    assert!(
+        stderr.contains("2 skipped (binary 1, secret 1)"),
+        "reasons must be grouped in label order, got: {stderr}"
+    );
+}
+
+#[test]
+fn ask_invalid_extra_ignore_glob_exits_3() {
+    let home = TestHome::new();
+    home.write_config(
+        "default_provider = \"local\"\n\
+         \n\
+         [context]\n\
+         max_file_bytes = 131072\n\
+         max_total_bytes = 1048576\n\
+         max_files = 500\n\
+         use_gitignore = true\n\
+         follow_symlinks = false\n\
+         skip_secret_files = true\n\
+         extra_ignore = [\"[bad\"]\n\
+         \n\
+         [providers.local]\n\
+         kind = \"openai_compat\"\n\
+         label = \"Local\"\n\
+         base_url = \"http://127.0.0.1:11434/v1\"\n\
+         model = \"m\"\n\
+         api_key = \"none\"\n",
+    );
+    let target = home.work_file("a.txt", "hello");
+
+    let output = home
+        .cmd()
+        .args(ask_args_for("local", &target, &[]))
+        .output()
+        .expect("run ask with an invalid extra_ignore glob");
+    assert!(!output.status.success(), "invalid glob must fail");
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "an invalid config glob is a config error, got {:?}: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "errors go to stderr, stdout must be empty, got: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("extra_ignore"), "{stderr}");
+}
+
+#[test]
+fn ask_missing_path_matrix_exits_3() {
+    let home = TestHome::new();
+    home.write_local_provider("local");
+    let existing = home.work_file("ok.txt", "hello");
+    let missing_abs = home.root().join("nope-absolute.txt");
+    let mut multi = ask_args_for("local", &existing, &[]);
+    multi.push(missing_abs.to_string_lossy().into_owned());
+    let cases: Vec<(Vec<String>, &str)> = vec![
+        (
+            ask_args_for("local", std::path::Path::new("nope-relative.txt"), &[]),
+            "nope-relative.txt",
+        ),
+        (
+            ask_args_for("local", &missing_abs, &[]),
+            "nope-absolute.txt",
+        ),
+        (multi, "nope-absolute.txt"),
+        (
+            ask_args_for("local", &missing_abs, &["--json"]),
+            "nope-absolute.txt",
+        ),
+    ];
+
+    for (args, name) in cases {
+        let output = home
+            .cmd()
+            .current_dir(home.root())
+            .args(&args)
+            .output()
+            .expect("run ask with a missing path");
+        assert_eq!(
+            output.status.code(),
+            Some(3),
+            "missing path {name} must exit 3, got {:?}: {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.stdout.is_empty(),
+            "errors go to stderr, stdout must be empty, got: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(name),
+            "stderr must name {name}, got: {stderr}"
+        );
+        assert!(
+            stderr.contains("does not exist"),
+            "stderr must say the path does not exist, got: {stderr}"
+        );
+    }
 }

@@ -5,7 +5,9 @@
 //! Prints `ok:`/`warn:`/`fail:` lines to stdout. Exit 0 when the config
 //! and keys are usable, 3 on invalid config or failed checks, 4 when
 //! `--network` finds an unreachable provider. A broken keychain is a
-//! warning (with an env-key hint), never a failure.
+//! warning (with an env-key hint), never a failure. The active project
+//! overlay (if any) and, on Windows, the shell-menu state are reported
+//! informationally; neither changes the exit code.
 
 use wit_core::{
     ApiKeySource, KEYRING_SERVICE, KeyringStore, ProviderClient, SecretStore, WitError,
@@ -32,7 +34,18 @@ pub async fn run(cli: &Cli, network: bool) -> wit_core::Result<()> {
         );
     }
 
-    // (b) At least one provider.
+    // (b) Project overlay disclosure: merged values may come from a
+    // `.what-is-this.toml`; name it so a changed provider/context setting
+    // has a visible cause.
+    match &loaded.project_path {
+        Some(path) => println!(
+            "ok: project overlay active: {}",
+            common::path_on_one_line(path)
+        ),
+        None => println!("ok: no project overlay"),
+    }
+
+    // (c) At least one provider.
     if loaded.config.providers.is_empty() {
         println!("fail: no providers configured");
         failures += 1;
@@ -43,7 +56,7 @@ pub async fn run(cli: &Cli, network: bool) -> wit_core::Result<()> {
         );
     }
 
-    // (c) The default provider resolves.
+    // (d) The default provider resolves.
     match &loaded.config.default_provider {
         Some(default) => println!("ok: default provider {default:?}"),
         None if loaded.config.providers.len() == 1 => {
@@ -61,7 +74,7 @@ pub async fn run(cli: &Cli, network: bool) -> wit_core::Result<()> {
         }
     }
 
-    // (d) Each provider's key resolves (cloud without a key fails, local
+    // (e) Each provider's key resolves (cloud without a key fails, local
     // passes, an unreachable keychain warns).
     for (id, cfg) in &loaded.config.providers {
         let state = common::key_state(cfg, id);
@@ -85,7 +98,7 @@ pub async fn run(cli: &Cli, network: bool) -> wit_core::Result<()> {
         }
     }
 
-    // (e) Keychain reachability: read an account that is never stored.
+    // (f) Keychain reachability: read an account that is never stored.
     // Under the test seam the probe is skipped entirely: the keychain
     // counts as unavailable without touching the OS.
     if common::keyring_disabled() {
@@ -99,18 +112,44 @@ pub async fn run(cli: &Cli, network: bool) -> wit_core::Result<()> {
         }
     }
 
-    // (f) With --network, every provider's model list must fetch in time.
+    // (g) Shell-menu integration state (Windows only): report it, never
+    // fail the whole doctor when the menu is absent. `wit_shell::status_for`
+    // never fails and reuses the exact `menu status` readings.
+    #[cfg(windows)]
+    {
+        let menu = wit_shell::status_for(&paths);
+        if menu.installed {
+            println!(
+                "ok: shell menu installed (top-level: {}, fallback: {})",
+                yes_no(menu.top_level),
+                yes_no(menu.fallback)
+            );
+        } else {
+            println!("warn: shell menu not installed (run `what-is-this menu install`)");
+        }
+        if menu.cache_present {
+            println!("ok: menu cache present");
+        } else {
+            println!("warn: menu cache missing (run `what-is-this setup` or `config set`)");
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        println!("ok: shell menu not applicable on this platform");
+    }
+
+    // (h) With --network, every provider's model list must fetch in time.
     let mut network_failures = 0u32;
     if network {
         for (id, cfg) in &loaded.config.providers {
             // A cloud provider known to have no key — or whose key cannot
             // be verified (broken/disabled keychain) — must not hit the
-            // network: the key state is already reported in (d) (warn for
+            // network: the key state is already reported in (e) (warn for
             // an unreachable keychain, fail for a missing key); fetching
             // would only mislabel a 401 as "unreachable" (and flip the
-            // pinned exit 3 to 4). The skip itself follows the (d) level:
+            // pinned exit 3 to 4). The skip itself follows the (e) level:
             // `warn:` when the keychain is unavailable (exit stays 0),
-            // `fail:` when the key is missing (already counted in (d),
+            // `fail:` when the key is missing (already counted in (e),
             // exit 3). Local providers still attempt the fetch: they never
             // need a key.
             let state = common::key_state(cfg, id);
@@ -164,4 +203,10 @@ pub async fn run(cli: &Cli, network: bool) -> wit_core::Result<()> {
         )));
     }
     Ok(())
+}
+
+/// `yes`/`no` for the human-oriented menu-status line (Windows only).
+#[cfg(windows)]
+fn yes_no(value: bool) -> &'static str {
+    if value { "yes" } else { "no" }
 }

@@ -32,7 +32,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead as _, ErrorKind};
+use std::io::BufRead as _;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dialoguer::{Input, Password, Select};
@@ -400,6 +400,13 @@ fn save_and_finish(
     let cwd = std::env::current_dir()
         .map_err(|e| WitError::Config(format!("cannot determine working directory: {e}")))?;
     let user_path = paths.config_file();
+    // User layer only: `load_user` is the shared capped, pre-screened
+    // loader, so a raw `api_key` in an existing file cannot surface in a
+    // TOML error snippet. A missing file means defaults; the project
+    // overlay is never loaded or promoted here.
+    let mut config = Config::load_user(paths)?;
+    // Keep the previous bytes for the post-save rollback. The loader above
+    // has already capped the file, so this read is bounded too.
     let existed = user_path.is_file();
     let previous: Option<Vec<u8>> =
         if existed {
@@ -409,20 +416,6 @@ fn save_and_finish(
         } else {
             None
         };
-    // User layer only: a missing file means defaults. A project overlay is
-    // never promoted into the user file.
-    let mut config: Config = match fs::read_to_string(&user_path) {
-        Ok(raw) => toml::from_str(&raw).map_err(|e| {
-            WitError::Config(format!("failed to parse {}: {e}", user_path.display()))
-        })?,
-        Err(e) if e.kind() == ErrorKind::NotFound => Config::default(),
-        Err(e) => {
-            return Err(WitError::Config(format!(
-                "cannot read {}: {e}",
-                user_path.display()
-            )));
-        }
-    };
     config
         .providers
         .insert(provider_id.to_string(), provider_cfg);

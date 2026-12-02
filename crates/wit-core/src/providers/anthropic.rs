@@ -173,6 +173,7 @@ impl AnthropicProvider {
             return Err(http::provider_http_error(status, &body, self.key.as_ref()));
         }
         let mut decoder = SseDecoder::default();
+        let mut budget = http::StreamBudget::new(http::MAX_STREAM_BODY_BYTES);
         let mut usage: Option<Usage> = None;
         let mut done_sent = false;
         loop {
@@ -181,6 +182,7 @@ impl AnthropicProvider {
                 .await
                 .map_err(|error| http::transport_error(error, self.key.as_ref()))?;
             let Some(bytes) = chunk else { break };
+            budget.record(bytes.len())?;
             for event in decoder.push(&bytes)? {
                 if handle_stream_event(&event, &tx, &mut usage, &mut done_sent, self.key.as_ref())
                     .await?
@@ -819,6 +821,47 @@ mod tests {
         assert_eq!(
             models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
             ["a", "b"]
+        );
+    }
+
+    #[tokio::test]
+    async fn cross_origin_redirect_never_forwards_the_api_key() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let origin = MockServer::start().await;
+        let target = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("{}/v1/models", target.uri())),
+            )
+            .mount(&origin)
+            .await;
+
+        let provider =
+            AnthropicProvider::new(&cfg(&origin.uri()), Some(SecretString::new("SENTINEL")))
+                .unwrap();
+        let err = provider.list_models().await.unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("redirect"), "must name the redirect: {text}");
+        assert!(
+            text.contains("cross-origin"),
+            "must say why the redirect was refused: {text}"
+        );
+        assert!(
+            !text.contains("SENTINEL"),
+            "must never forward or echo the key: {text}"
+        );
+        let requests = target
+            .received_requests()
+            .await
+            .expect("request recording is enabled");
+        assert!(
+            requests.is_empty(),
+            "the redirect target must receive no request, got {}",
+            requests.len()
         );
     }
 }

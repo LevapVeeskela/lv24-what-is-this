@@ -328,6 +328,47 @@ fn doctor_with_valid_local_provider_exits_0() {
 }
 
 #[test]
+fn doctor_reports_the_project_overlay_and_menu_state() {
+    let home = TestHome::new();
+    home.write_local_provider("ollama");
+    let project = home.root().join("project");
+    std::fs::create_dir_all(&project).expect("create project dir");
+    let overlay = project.join(".what-is-this.toml");
+    std::fs::write(&overlay, "[context]\nmax_files = 7\n").expect("write overlay");
+
+    let output = home
+        .cmd()
+        .current_dir(&project)
+        .env("WIT_KEYRING_DISABLED", "1")
+        .args(["doctor"])
+        .output()
+        .expect("run doctor from an overlaid project");
+    assert!(
+        output.status.success(),
+        "an overlay and an absent menu must not fail doctor: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("project overlay active"),
+        "doctor must report the active overlay, got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(&overlay.display().to_string()),
+        "doctor must name the overlay file, got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("shell menu"),
+        "doctor must report the shell-menu state, got:\n{stdout}"
+    );
+    #[cfg(windows)]
+    assert!(
+        stdout.contains("menu cache"),
+        "doctor must report the menu cache state on Windows, got:\n{stdout}"
+    );
+}
+
+#[test]
 fn doctor_network_failure_exits_4() {
     let home = TestHome::new();
     // Local provider, but nothing serves its models endpoint.

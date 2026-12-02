@@ -16,10 +16,10 @@
 //! - `--key-env VAR` records `api_key = "env:VAR"`; `--api-key-stdin`
 //!   conflicts with it at the clap level (exit 2).
 //! - `setup` reads the merged (user + project overlay) config but writes
-//!   only the user layer: project overrides (context values, project-only
-//!   providers, project `default_provider`) must never leak into the user
-//!   `config.toml`. The menu cache is built from the reloaded merged
-//!   config, so it reflects project providers/defaults.
+//!   only the user layer: project overrides (context values, an existing
+//!   provider's model, project `default_provider`) must never leak into the
+//!   user `config.toml`. The menu cache is built from the reloaded merged
+//!   config, so it reflects the project overrides.
 //! - `default_provider` is set only when empty (`None` or `""`): a
 //!   pre-existing default survives `setup` for another provider.
 //! - The menu cache lives at `<WIT_CONFIG_DIR>/cache/menu-cache.json` and
@@ -336,27 +336,44 @@ fn setup_with_key_env_needs_no_prompt_and_touches_no_keychain() {
 /// Review fix 1: `setup` writes only the user layer, while the menu cache
 /// reflects the merged (user + project overlay) config.
 ///
-/// A temp project carries `context.max_files = 7`, a project-only provider
-/// and `default_provider = "project"`. `setup` runs with cwd inside that
-/// project: the user `config.toml` must NOT absorb the overlay (no project
-/// provider, no `max_files = 7`, no project default), while the menu cache
-/// — built from the reloaded merged config — carries both providers and
-/// the merged view (`config get default_provider`, also merged) still
-/// resolves to the project default.
+/// The user config already has two providers (`existing`, `keep`) and a
+/// user default. A temp project overlay lowers `context.max_files`, retunes
+/// the existing `existing` provider's model and switches
+/// `default_provider` to `keep` (an overlay may only tune existing
+/// providers; it may not define new ones). `setup` runs with cwd inside
+/// that project: the user `config.toml` must NOT absorb the overlay (no
+/// project model, no `max_files = 7`, no project default), while the menu
+/// cache — built from the reloaded merged config — carries all three
+/// providers and the merged values.
 #[test]
 fn setup_writes_user_layer_only_while_menu_cache_uses_merged_config() {
     let home = TestHome::new();
+    home.write_config(
+        "default_provider = \"existing\"\n\
+         \n\
+         [providers.existing]\n\
+         kind = \"openai_compat\"\n\
+         label = \"Existing\"\n\
+         base_url = \"http://127.0.0.1:11434/v1\"\n\
+         model = \"user-model\"\n\
+         api_key = \"none\"\n\
+         \n\
+         [providers.keep]\n\
+         kind = \"openai_compat\"\n\
+         label = \"Keep\"\n\
+         base_url = \"http://127.0.0.1:11435/v1\"\n\
+         model = \"keep-model\"\n\
+         api_key = \"none\"\n",
+    );
     let project = tempfile::tempdir().expect("project dir works");
     fs::write(
         project.path().join(".what-is-this.toml"),
-        "default_provider = \"project\"\n\
+        "default_provider = \"keep\"\n\
          \n\
          [context]\n\
          max_files = 7\n\
          \n\
-         [providers.project]\n\
-         kind = \"openai_compat\"\n\
-         base_url = \"https://project.example.com/v1\"\n\
+         [providers.existing]\n\
          model = \"project-model\"\n",
     )
     .expect("project overlay works");
@@ -376,7 +393,8 @@ fn setup_writes_user_layer_only_while_menu_cache_uses_merged_config() {
         .assert()
         .success();
 
-    // User layer: the freshly set-up provider with the user default ...
+    // User layer: the freshly set-up provider, the pre-existing providers
+    // and the pre-existing user default ...
     let raw = fs::read_to_string(home.config_file()).expect("config.toml was written");
     assert!(
         raw.contains("[providers.local]"),
@@ -387,15 +405,21 @@ fn setup_writes_user_layer_only_while_menu_cache_uses_merged_config() {
         "user config must carry the new model, got:\n{raw}"
     );
     assert!(
-        raw.contains("default_provider = \"local\""),
-        "fresh user layer has no default, so setup sets it to local, got:\n{raw}"
+        raw.contains("[providers.existing]"),
+        "user config must keep the pre-existing provider, got:\n{raw}"
+    );
+    assert!(
+        raw.contains("model = \"user-model\""),
+        "user config must keep the user-layer model, got:\n{raw}"
+    );
+    assert!(
+        raw.contains("default_provider = \"existing\""),
+        "pre-existing user default must survive, got:\n{raw}"
     );
     // ... and none of the project overlay leaks into it.
     for needle in [
-        "[providers.project]",
         "project-model",
-        "project.example.com",
-        "default_provider = \"project\"",
+        "default_provider = \"keep\"",
         "max_files = 7",
     ] {
         assert!(
@@ -410,20 +434,41 @@ fn setup_writes_user_layer_only_while_menu_cache_uses_merged_config() {
         .args(["config", "get", "default_provider"])
         .assert()
         .success()
-        .stdout(predicates::str::diff("project\n"));
+        .stdout(predicates::str::diff("keep\n"));
+    home.cmd()
+        .current_dir(project.path())
+        .args(["config", "get", "providers.existing.model"])
+        .assert()
+        .success()
+        .stdout(predicates::str::diff("project-model\n"));
+    home.cmd()
+        .current_dir(project.path())
+        .args(["config", "get", "context.max_files"])
+        .assert()
+        .success()
+        .stdout(predicates::str::diff("7\n"));
 
     // Menu cache: built from the reloaded merged config, so it carries the
-    // project provider (with its overlay model) alongside the new one.
+    // overlay values alongside the new provider.
     let menu = fs::read_to_string(menu_cache_file(&home)).expect("menu cache was written");
     assert_eq!(
         menu_provider_ids(&menu),
-        vec!["local".to_string(), "project".to_string()],
+        vec![
+            "existing".to_string(),
+            "keep".to_string(),
+            "local".to_string()
+        ],
         "menu cache must reflect the merged provider set, got:\n{menu}"
     );
     assert_eq!(
-        menu_provider(&menu, "project")["model"],
+        menu_provider(&menu, "existing")["model"],
         "project-model",
         "menu cache must carry the overlay provider model, got:\n{menu}"
+    );
+    assert_eq!(
+        menu_provider(&menu, "keep")["model"],
+        "keep-model",
+        "menu cache must keep the untouched provider model, got:\n{menu}"
     );
     assert_eq!(
         menu_provider(&menu, "local")["model"],
@@ -694,5 +739,114 @@ fn setup_allow_insecure_http_gates_plain_http_gateway() {
     assert!(
         !bare.config_file().exists(),
         "no config may be written when validation rejects the URL"
+    );
+}
+
+#[test]
+fn setup_key_env_raw_key_is_rejected_without_echoing_it() {
+    let home = TestHome::new();
+    let sentinel = "sk-live-SENTINEL-env-abc123";
+    let output = home
+        .cmd()
+        .args([
+            "setup",
+            "--preset",
+            "openai",
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-4o",
+            "--skip-verify",
+            "--no-menu",
+            "--key-env",
+            sentinel,
+        ])
+        .output()
+        .expect("run setup with a raw key as --key-env");
+    assert!(
+        !output.status.success(),
+        "a raw key is not a valid env name"
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "invalid --key-env must be a config error, got {:?}: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stdout.contains(sentinel),
+        "stdout must never echo the key, got: {stdout}"
+    );
+    assert!(
+        !stderr.contains(sentinel),
+        "stderr must never echo the key, got: {stderr}"
+    );
+    assert!(!stderr.is_empty(), "stderr must explain the failure");
+    assert!(
+        !home.config_file().exists(),
+        "a rejected setup must not write a config"
+    );
+}
+
+#[test]
+fn setup_existing_raw_key_parse_error_does_not_echo_it() {
+    let home = TestHome::new();
+    let sentinel = "sk-live-SENTINEL-parse-xyz";
+    home.write_config(&format!(
+        "version = 1\n\
+         \n\
+         [providers.openai]\n\
+         kind = \"openai_compat\"\n\
+         label = \"OpenAI\"\n\
+         base_url = \"https://api.openai.com/v1\"\n\
+         model = \"gpt-4o\"\n\
+         api_key = \"{sentinel}\"\n"
+    ));
+    let before = fs::read(home.config_file()).expect("read raw-key config fixture");
+
+    let output = home
+        .cmd()
+        .args([
+            "setup",
+            "--preset",
+            "ollama",
+            "--provider",
+            "local",
+            "--model",
+            "qwen",
+            "--skip-verify",
+            "--no-menu",
+        ])
+        .output()
+        .expect("run setup over a raw-key config");
+    assert!(
+        !output.status.success(),
+        "the raw-key config must be rejected"
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "a rejected user config is a config error, got {:?}: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stdout.contains(sentinel),
+        "stdout must never echo the key, got: {stdout}"
+    );
+    assert!(
+        !stderr.contains(sentinel),
+        "stderr must never echo the key, got: {stderr}"
+    );
+    assert!(!stderr.is_empty(), "stderr must explain the failure");
+    let after = fs::read(home.config_file()).expect("read config after rejected setup");
+    assert_eq!(
+        before, after,
+        "a rejected setup must leave the user config byte-identical"
     );
 }

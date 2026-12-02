@@ -184,6 +184,7 @@ impl GeminiProvider {
             return Err(http::provider_http_error(status, &body, self.key.as_ref()));
         }
         let mut decoder = SseDecoder::default();
+        let mut budget = http::StreamBudget::new(http::MAX_STREAM_BODY_BYTES);
         let mut usage: Option<Usage> = None;
         loop {
             let chunk = response
@@ -191,6 +192,7 @@ impl GeminiProvider {
                 .await
                 .map_err(|error| http::transport_error(error, self.key.as_ref()))?;
             let Some(bytes) = chunk else { break };
+            budget.record(bytes.len())?;
             for event in decoder.push(&bytes)? {
                 if handle_stream_event(&event, &tx, &mut usage, self.key.as_ref()).await? {
                     return Ok(());

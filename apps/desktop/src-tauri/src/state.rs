@@ -1385,16 +1385,23 @@ mod tests {
         );
         user.context.max_file_bytes = 111;
         persist_user_config(&paths, &user).unwrap();
-        // Project overlay overrides the budget and adds provider "b".
+        // Project overlay tightens the budget and tunes the existing
+        // provider "a" (model/budgets only: endpoints and keys are
+        // user-level, and a project may not define new providers).
         let work = tempfile::tempdir().unwrap();
         std::fs::write(
             work.path().join(".what-is-this.toml"),
-            "[context]\nmax_file_bytes = 222\n[providers.b]\nkind = \"openai_compat\"\nbase_url = \"https://b.example.com/v1\"\nmodel = \"model-b\"\n",
+            "[context]\nmax_file_bytes = 99\n[providers.a]\nmodel = \"model-overlay\"\ncontext_window = 64000\n",
         )
         .unwrap();
         let loaded = Config::load(&paths, work.path()).unwrap();
-        assert_eq!(loaded.config.context.max_file_bytes, 222);
-        assert!(loaded.config.providers.contains_key("b"));
+        assert_eq!(loaded.config.context.max_file_bytes, 99);
+        let a = &loaded.config.providers["a"];
+        assert_eq!(a.model, "model-overlay");
+        assert_eq!(a.context_window, Some(64_000));
+        // The endpoint and key stay user-level.
+        assert_eq!(a.base_url, "http://127.0.0.1:11434/v1");
+        assert_eq!(a.api_key, wit_core::ApiKeySource::None);
         let expected_overlay = work.path().join(".what-is-this.toml");
         assert_eq!(
             loaded.project_path.as_deref(),
@@ -1409,7 +1416,7 @@ mod tests {
             before.project_overlay.as_deref(),
             Some(expected_overlay.as_path()),
         );
-        assert_eq!(before.max_file_bytes, 222);
+        assert_eq!(before.max_file_bytes, 99);
         mutate_user_config(&state, |cfg| {
             cfg.ui.theme = "dark".to_string();
             Ok(())
@@ -1418,11 +1425,12 @@ mod tests {
         let raw = std::fs::read_to_string(paths.config_file()).unwrap();
         let back: Config = toml::from_str(&raw).unwrap();
         assert_eq!(back.context.max_file_bytes, 111);
-        assert!(!back.providers.contains_key("b"));
+        assert_eq!(back.providers["a"].model, "model");
+        assert_eq!(back.providers["a"].context_window, None);
         assert_eq!(back.ui.theme, "dark");
         // ... while the theme change landed in the user layer (asserted
         // above) and the pre-save merged config honored the overlay
-        // (max_file_bytes 222 asserted above).
+        // (max_file_bytes 99 asserted above).
     }
 
     #[test]

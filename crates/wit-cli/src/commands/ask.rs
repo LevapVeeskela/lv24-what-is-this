@@ -2,14 +2,22 @@
 
 //! The `ask` command: one-shot question over selected paths.
 //!
-//! Plain mode prints deltas immediately (flushed) and a final newline.
-//! `--json` prints exactly one JSON object and never deltas. Errors after
+//! Plain mode prints deltas immediately (flushed) and a final newline; when
+//! files were skipped or truncated it prints one `warn:` summary line to
+//! stderr before streaming (stdout stays pure answer text). `--json` prints
+//! exactly one JSON object and never deltas or warnings. Errors after
 //! partial output go to stderr; the exit code still maps through `main`
-//! (config/`NoProvider` 3, secret/provider 4, `NoUsableContext` 5).
+//! (config/context/`NoProvider` 3, secret/provider 4, `NoUsableContext` 5).
+//! A missing selected path is rejected before the walk as a config error
+//! (exit 3).
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use wit_core::{ChatRequest, ContextBundle, ProviderClient, Usage, assemble, build_messages, walk};
+use wit_core::{
+    ChatRequest, ContextBundle, ContextFileStatus, ProviderClient, SkipReason, Usage, assemble,
+    build_messages, walk,
+};
 
 use super::common;
 use crate::cli::Cli;
@@ -25,6 +33,9 @@ pub async fn run(
 ) -> wit_core::Result<()> {
     let (_, loaded) = common::load_config(cli)?;
     loaded.config.validate()?;
+    // Reject a missing selection before the walk so it is a config-class
+    // error (exit 3), symmetric with `open`, instead of a context error.
+    common::validate_selections(paths)?;
 
     let (provider_id, pcfg) = match provider {
         Some(id) => common::lookup_provider(&loaded, id)?,
@@ -61,10 +72,79 @@ pub async fn run(
             answer_json(&provider_id, &model, &answer, &usage, &bundle)
         );
     } else {
+        // A truncated/skipped context succeeds with a warning (spec §9).
+        // The machine contract carries per-file detail, so point at
+        // `--json` instead of printing a report here. stdout stays pure
+        // answer text and stderr gets exactly one line.
+        if let Some(summary) = context_summary(&bundle) {
+            eprintln!("{summary}");
+        }
         common::collect_stream(client, req, true).await?;
         println!();
     }
     Ok(())
+}
+
+/// One-line stderr summary of the assembled context's per-file outcomes.
+///
+/// Counts included, truncated and skipped files and groups skips by
+/// [`SkipReason`], so a `max_files` cap or a tree cap is never misreported
+/// as a model-budget cut. Returns `None` when nothing was skipped or
+/// truncated. A tree-only truncation (the file statuses are all
+/// `Included`) is reported explicitly instead of pretending nothing was
+/// cut.
+pub fn context_summary(bundle: &ContextBundle) -> Option<String> {
+    let mut included = 0usize;
+    let mut truncated = 0usize;
+    let mut skipped = 0usize;
+    let mut reasons: BTreeMap<&'static str, usize> = BTreeMap::new();
+    for file in &bundle.files {
+        match file.status {
+            ContextFileStatus::Included => included += 1,
+            ContextFileStatus::Truncated => truncated += 1,
+            ContextFileStatus::Skipped(reason) => {
+                skipped += 1;
+                *reasons.entry(skip_reason_label(reason)).or_insert(0) += 1;
+            }
+        }
+    }
+    // `bundle.truncated` also covers a tree cap, which touches no file
+    // status. With no file-level cut or skip it can only be that tree cap.
+    let tree_truncated = bundle.truncated && truncated == 0 && skipped == 0;
+    if truncated == 0 && skipped == 0 && !tree_truncated {
+        return None;
+    }
+    let mut line =
+        format!("warn: context: {included} included, {truncated} truncated, {skipped} skipped");
+    if !reasons.is_empty() {
+        line.push_str(" (");
+        for (index, (label, count)) in reasons.iter().enumerate() {
+            if index > 0 {
+                line.push_str(", ");
+            }
+            line.push_str(&format!("{label} {count}"));
+        }
+        line.push(')');
+    }
+    if tree_truncated {
+        line.push_str("; tree truncated");
+    }
+    line.push_str("; use --json for per-file details");
+    Some(line)
+}
+
+/// Stable human label for a [`SkipReason`] (matches its JSON snake_case name).
+fn skip_reason_label(reason: SkipReason) -> &'static str {
+    match reason {
+        SkipReason::Binary => "binary",
+        SkipReason::TooLarge => "too_large",
+        SkipReason::Secret => "secret",
+        SkipReason::Ignored => "ignored",
+        SkipReason::Symlink => "symlink",
+        SkipReason::Unreadable => "unreadable",
+        SkipReason::Budget => "budget",
+        SkipReason::TooManyFiles => "too_many_files",
+    }
 }
 
 /// Exactly one JSON object for `--json`: identity, answer, usage and the
@@ -124,6 +204,78 @@ mod tests {
             estimated_tokens: 3,
             truncated: false,
         }
+    }
+
+    fn context_file(path: &str, status: ContextFileStatus) -> wit_core::ContextFile {
+        wit_core::ContextFile {
+            path: path.to_string(),
+            bytes: 10,
+            included_bytes: 0,
+            status,
+        }
+    }
+
+    #[test]
+    fn context_summary_is_none_without_skips_or_truncation() {
+        assert!(context_summary(&bundle()).is_none());
+    }
+
+    #[test]
+    fn context_summary_counts_included_truncated_and_skip_reasons() {
+        let bundle = ContextBundle {
+            text: String::new(),
+            files: vec![
+                context_file("a.txt", ContextFileStatus::Included),
+                context_file("b.txt", ContextFileStatus::Truncated),
+                context_file(".env", ContextFileStatus::Skipped(SkipReason::Secret)),
+                context_file("big.bin", ContextFileStatus::Skipped(SkipReason::TooLarge)),
+            ],
+            tree: String::new(),
+            total_bytes: 0,
+            estimated_tokens: 0,
+            truncated: true,
+        };
+        assert_eq!(
+            context_summary(&bundle).as_deref(),
+            Some(
+                "warn: context: 1 included, 1 truncated, 2 skipped (secret 1, too_large 1); \
+                 use --json for per-file details"
+            )
+        );
+    }
+
+    #[test]
+    fn context_summary_reports_a_tree_only_truncation() {
+        let mut bundle = bundle();
+        bundle.truncated = true;
+        assert_eq!(
+            context_summary(&bundle).as_deref(),
+            Some(
+                "warn: context: 1 included, 0 truncated, 0 skipped; tree truncated; \
+                 use --json for per-file details"
+            )
+        );
+    }
+
+    #[test]
+    fn context_summary_names_the_max_files_cap_instead_of_a_budget() {
+        let bundle = ContextBundle {
+            text: String::new(),
+            files: vec![
+                context_file("a.txt", ContextFileStatus::Included),
+                context_file(
+                    "b.txt",
+                    ContextFileStatus::Skipped(SkipReason::TooManyFiles),
+                ),
+            ],
+            tree: String::new(),
+            total_bytes: 0,
+            estimated_tokens: 0,
+            truncated: true,
+        };
+        let summary = context_summary(&bundle).expect("a skip is reported");
+        assert!(summary.contains("too_many_files 1"), "{summary}");
+        assert!(!summary.contains("budget"), "{summary}");
     }
 
     #[test]

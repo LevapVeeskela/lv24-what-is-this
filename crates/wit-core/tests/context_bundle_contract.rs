@@ -760,6 +760,11 @@ fn duplicate_relative_paths_keep_their_own_reason() {
         bundle.files[1].status,
         ContextFileStatus::Skipped(SkipReason::Secret)
     ));
+    // Root attribution: the two same-named files must stay distinguishable.
+    assert_ne!(
+        bundle.files[0].path, bundle.files[1].path,
+        "ContextFile.path must be unique across roots"
+    );
     let annotated: Vec<&str> = bundle
         .tree
         .lines()
@@ -779,7 +784,9 @@ fn duplicate_relative_paths_keep_their_own_reason() {
         bundle.tree
     );
     assert!(
-        annotated.contains(&"README.md"),
+        annotated
+            .iter()
+            .any(|line| line.trim_start() == "README.md"),
         "the text entry must stay unannotated; got:\n{}",
         bundle.tree
     );

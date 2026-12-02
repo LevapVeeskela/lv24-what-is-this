@@ -152,6 +152,7 @@ fn open_missing_path_is_a_config_error() {
         .assert()
         .failure()
         .code(3)
+        .stdout(predicate::str::is_empty())
         .stderr(predicate::str::contains("does not exist"));
     assert!(
         request_files(&tmp).is_empty(),

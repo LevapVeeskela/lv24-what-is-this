@@ -9,13 +9,20 @@
 //!   config (e.g. a dangling `default_provider`) can still be inspected
 //!   (TOML parse errors still fail); `set`/`validate` validate, and `get`
 //!   prints scalars unquoted (strings without quotes) and tables/arrays as
-//!   a TOML fragment, with no extra lines on stdout.
+//!   a TOML fragment, with no extra lines on stdout. `show` additionally
+//!   prints a sanitized `# project overlay: <path>` comment when a project
+//!   file was merged in, so the user can see why a value differs.
 //! - `set` edits the user file with `toml_edit` (comments and formatting are
 //!   preserved), parses the value as a TOML scalar when possible and falls
 //!   back to a quoted string, validates before writing, and writes atomically.
 //!   When a project overlay is in effect the merged config is re-verified
 //!   after the write and rolled back on failure (the overlay merge lives in
-//!   `wit-core`, so the true merged result can only be observed post-write).
+//!   `wit-core`, so the true merged result can only be observed post-write);
+//!   on success a warning says the overlay may shadow the edited key, but
+//!   only for keys the overlay schema can actually carry. A serialized
+//!   result larger than `wit_core::config::MAX_CONFIG_BYTES` is rejected
+//!   before `atomic_write`, so the tool never writes a config its own
+//!   loader would refuse.
 //! - After a successful write the secret-free menu cache is refreshed
 //!   from the freshly reloaded merged config (`wit_core::menu`),
 //!   so project overlays are reflected; a cache failure warns on stderr
@@ -54,8 +61,15 @@ fn cmd_path(cli: &Cli) -> wit_core::Result<()> {
 
 /// Print the resolved (merged) config as TOML, without validating so a
 /// broken config can still be inspected (parse errors still fail).
+///
+/// When a project overlay was applied, a sanitized TOML comment naming it
+/// is printed first: the merged values alone cannot explain why a provider
+/// or context setting differs from the user file.
 fn cmd_show(cli: &Cli) -> wit_core::Result<()> {
     let (_, loaded) = common::load_config(cli)?;
+    if let Some(path) = &loaded.project_path {
+        println!("# project overlay: {}", common::path_on_one_line(path));
+    }
     let json = serde_json::to_value(&loaded.config)?;
     let doc = json_to_doc(&json)?;
     print!("{doc}");
@@ -119,6 +133,18 @@ fn cmd_set(cli: &Cli, key: &str, value: &str) -> wit_core::Result<()> {
         candidate.validate()?;
         doc.to_string().into_bytes()
     };
+    // Refuse to write a config the capped loader would then reject: the
+    // user would be locked out of every command until a manual edit. The
+    // check runs before `atomic_write`, so a rejected edit never touches
+    // the file.
+    if bytes_to_write.len() > wit_core::config::MAX_CONFIG_BYTES {
+        return Err(WitError::Config(format!(
+            "refusing to write {}: {} bytes exceeds the {} byte config limit",
+            user_path.display(),
+            bytes_to_write.len(),
+            wit_core::config::MAX_CONFIG_BYTES
+        )));
+    }
     let previous = existed.then(|| raw.into_bytes());
     atomic_write(&user_path, &bytes_to_write)?;
     // Reload the merged config once: verify it when a project overlay is in
@@ -142,6 +168,18 @@ fn cmd_set(cli: &Cli, key: &str, value: &str) -> wit_core::Result<()> {
         }
         return Err(err);
     }
+    // The overlay wins over the user file, but only keys the overlay schema
+    // can carry can actually be shadowed. Warn (exit stays 0) instead of
+    // silently reporting success; stay quiet for user-only keys (`ui.*`,
+    // `menu.*`, `update.*`, provider endpoints/keys).
+    if overlay_can_shadow(key)
+        && let Some(overlay) = &merged.project_path
+    {
+        eprintln!(
+            "warn: project overlay {} may shadow the edited key {key}",
+            common::path_on_one_line(overlay)
+        );
+    }
     // Refresh the secret-free menu cache from the freshly reloaded
     // merged config, so project overlays are reflected. A stale cache is
     // worse than a warning, so a cache failure warns instead of failing.
@@ -153,6 +191,33 @@ fn cmd_set(cli: &Cli, key: &str, value: &str) -> wit_core::Result<()> {
         eprintln!("warn: could not refresh the menu cache: {err}");
     }
     Ok(())
+}
+
+/// True when a project overlay can shadow `key`.
+///
+/// The overlay schema carries only `default_provider`, `[context]`, and
+/// `[providers.<id>]` `label`/`model`/`context_window`/`max_output_tokens`.
+/// Everything else (`ui.*`, `menu.*`, `update.*`, provider endpoints, keys
+/// and headers, `version`, ...) is user-layer only, so editing it cannot be
+/// shadowed by a project file.
+fn overlay_can_shadow(key: &str) -> bool {
+    if key == "default_provider" {
+        return true;
+    }
+    if let Some(rest) = key.strip_prefix("context.") {
+        return !rest.is_empty();
+    }
+    let mut segments = key.split('.');
+    let (Some("providers"), Some(_id), Some(field)) =
+        (segments.next(), segments.next(), segments.next())
+    else {
+        return false;
+    };
+    segments.next().is_none()
+        && matches!(
+            field,
+            "label" | "model" | "context_window" | "max_output_tokens"
+        )
 }
 
 /// Validate the resolved config.
@@ -705,6 +770,37 @@ mod tests {
         )
         .expect_err("descending into a scalar must fail");
         assert!(err.to_string().contains("is not a table"), "{err}");
+    }
+
+    #[test]
+    fn overlay_shadow_warning_is_limited_to_overlay_keys() {
+        for key in [
+            "default_provider",
+            "context.max_files",
+            "context.max_context_tokens",
+            "providers.openai.label",
+            "providers.openai.model",
+            "providers.openai.context_window",
+            "providers.openai.max_output_tokens",
+        ] {
+            assert!(overlay_can_shadow(key), "{key} must be shadowable");
+        }
+        for key in [
+            "ui.theme",
+            "ui.locale",
+            "menu.enabled",
+            "update.channel",
+            "providers.openai.base_url",
+            "providers.openai.api_key",
+            "providers.openai.kind",
+            "providers.openai.headers",
+            "providers.openai.model.extra",
+            "version",
+            "context",
+            "default_provider.extra",
+        ] {
+            assert!(!overlay_can_shadow(key), "{key} must not warn");
+        }
     }
 
     #[test]

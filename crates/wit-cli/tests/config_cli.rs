@@ -259,6 +259,149 @@ fn config_show_prints_resolved_toml() {
 }
 
 #[test]
+fn config_show_discloses_the_project_overlay() {
+    let home = TestHome::new();
+    home.write_valid_provider("openai", "gpt-x");
+    let project = home.root().join("project");
+    std::fs::create_dir_all(&project).expect("create project dir");
+    let overlay = project.join(".what-is-this.toml");
+    std::fs::write(&overlay, "[context]\nmax_files = 7\n").expect("write overlay");
+
+    let output = home
+        .cmd()
+        .current_dir(&project)
+        .args(["config", "show"])
+        .output()
+        .expect("run config show from an overlaid project");
+    assert!(output.status.success(), "config show must succeed");
+    assert!(
+        output.stderr.is_empty(),
+        "show must not log to stderr, got: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let first = stdout.lines().next().expect("show output is not empty");
+    assert_eq!(
+        first,
+        format!("# project overlay: {}", overlay.display()),
+        "show must name the applied project overlay, got:\n{stdout}"
+    );
+    // The comment is valid TOML, and the merged value comes from the overlay.
+    let doc = parse_toml(&stdout, "config show output with overlay");
+    assert_eq!(
+        doc["context"]["max_files"].as_integer(),
+        Some(7),
+        "show must reflect the overlay value, got:\n{stdout}"
+    );
+}
+
+#[test]
+fn config_set_warns_when_a_project_overlay_is_active() {
+    let home = TestHome::new();
+    let project = home.root().join("project");
+    std::fs::create_dir_all(&project).expect("create project dir");
+    std::fs::write(
+        project.join(".what-is-this.toml"),
+        "[context]\nmax_files = 7\n",
+    )
+    .expect("write overlay");
+
+    home.cmd()
+        .current_dir(&project)
+        .args(["config", "set", "context.max_files", "900"])
+        .assert()
+        .success()
+        .stdout(predicate::str::is_empty())
+        .stderr(
+            predicate::str::contains("project overlay").and(predicate::str::contains("may shadow")),
+        );
+
+    // The write landed in the user file ...
+    let raw = std::fs::read_to_string(home.config_file()).expect("read config.toml");
+    let doc = parse_toml(&raw, "config.toml after shadowed set");
+    assert_eq!(
+        doc["context"]["max_files"].as_integer(),
+        Some(900),
+        "set must still write the user file, got:\n{raw}"
+    );
+
+    // ... but the merged value still comes from the overlay (exit 0).
+    home.cmd()
+        .current_dir(&project)
+        .args(["config", "get", "context.max_files"])
+        .assert()
+        .success()
+        .stdout(predicate::str::diff("7\n"));
+}
+
+#[test]
+fn config_set_warns_only_for_overlay_shadowable_keys() {
+    let home = TestHome::new();
+    home.write_valid_provider("openai", "gpt-4o");
+    let project = home.root().join("project");
+    std::fs::create_dir_all(&project).expect("create project dir");
+    std::fs::write(
+        project.join(".what-is-this.toml"),
+        "[context]\nmax_files = 7\n",
+    )
+    .expect("write overlay");
+
+    // User-layer-only keys cannot be shadowed by an overlay: no warning.
+    for (key, value) in [
+        ("ui.theme", "dark"),
+        ("update.channel", "beta"),
+        ("providers.openai.base_url", "https://api.example.com/v2"),
+    ] {
+        home.cmd()
+            .current_dir(&project)
+            .args(["config", "set", key, value])
+            .assert()
+            .success()
+            .stdout(predicate::str::is_empty())
+            .stderr(predicate::str::is_empty());
+    }
+
+    // Keys the overlay schema can carry do warn.
+    for (key, value) in [
+        ("providers.openai.model", "gpt-y"),
+        ("context.max_files", "900"),
+    ] {
+        home.cmd()
+            .current_dir(&project)
+            .args(["config", "set", key, value])
+            .assert()
+            .success()
+            .stdout(predicate::str::is_empty())
+            .stderr(predicate::str::contains("may shadow").and(predicate::str::contains(key)));
+    }
+}
+
+#[test]
+fn config_validate_rejects_invalid_extra_ignore_glob() {
+    let home = TestHome::new();
+    home.write_config(
+        "version = 1\n\
+         \n\
+         [context]\n\
+         max_file_bytes = 131072\n\
+         max_total_bytes = 1048576\n\
+         max_files = 500\n\
+         use_gitignore = true\n\
+         follow_symlinks = false\n\
+         skip_secret_files = true\n\
+         extra_ignore = [\"[bad\"]\n",
+    );
+
+    home.cmd()
+        .args(["config", "validate"])
+        .assert()
+        .failure()
+        .code(3)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("extra_ignore"));
+}
+
+#[test]
 fn config_get_missing_key_fails_with_clear_error() {
     let home = TestHome::new();
 
@@ -555,4 +698,42 @@ fn set_into_existing_section_preserves_comments() {
     );
 
     home.cmd().args(["config", "validate"]).assert().success();
+}
+
+#[test]
+fn config_set_refuses_to_write_past_the_config_size_cap() {
+    let home = TestHome::new();
+    // Just under the loader cap; adding the `[ui]` section pushes the
+    // serialized result past it.
+    let padding = wit_core::config::MAX_CONFIG_BYTES - 30;
+    home.write_config(&format!("# {}\nversion = 1\n", "x".repeat(padding)));
+    let before = std::fs::read(home.config_file()).expect("read near-cap config");
+
+    home.cmd()
+        .args(["config", "set", "ui.theme", "dark"])
+        .assert()
+        .failure()
+        .code(3)
+        .stdout(predicate::str::is_empty())
+        .stderr(
+            predicate::str::contains("config limit").and(predicate::str::contains(
+                wit_core::config::MAX_CONFIG_BYTES.to_string(),
+            )),
+        );
+
+    let after = std::fs::read(home.config_file()).expect("read config after rejected set");
+    assert_eq!(
+        before, after,
+        "an over-cap set must not touch the config file"
+    );
+    // No atomic-write temp leftovers either.
+    let leftovers: Vec<_> = std::fs::read_dir(home.root())
+        .expect("read config dir")
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path() != home.config_file())
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "no temp files may remain after a rejected set, found: {leftovers:?}"
+    );
 }

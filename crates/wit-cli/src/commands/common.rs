@@ -15,6 +15,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::future::Future;
+use std::path::{Path, PathBuf};
 
 use tokio::sync::mpsc;
 use wit_core::resolve_api_key as core_resolve_api_key;
@@ -66,6 +67,73 @@ pub fn load_config(cli: &Cli) -> wit_core::Result<(AppPaths, LoadedConfig)> {
         .map_err(|e| WitError::Config(format!("cannot determine working directory: {e}")))?;
     let loaded = Config::load(&paths, &cwd)?;
     Ok((paths, loaded))
+}
+
+/// Pre-validate selected paths before walking them.
+///
+/// `walk` also rejects a missing path, but as a context error; the CLI
+/// checks first so a missing selection is a config-class error (exit 3),
+/// symmetric with `open` (`commands/open.rs::absolutize_existing`). The
+/// check is `symlink_metadata`, so a dangling symlink still reaches the
+/// walker and is classified (and skipped) there. A missing path and an
+/// inaccessible one get distinct messages: `NotFound` is "does not exist",
+/// every other I/O failure is "cannot access path …: <os error>".
+pub fn validate_selections(paths: &[PathBuf]) -> wit_core::Result<()> {
+    for path in paths {
+        if let Err(err) = std::fs::symlink_metadata(path) {
+            return Err(selection_error(path, &err));
+        }
+    }
+    Ok(())
+}
+
+/// Map a failed selection stat to a config error with a precise message.
+fn selection_error(path: &Path, err: &std::io::Error) -> WitError {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        WitError::Config(format!("path does not exist: {}", path.display()))
+    } else {
+        WitError::Config(format!("cannot access path {}: {err}", path.display()))
+    }
+}
+
+/// Render a path on one line for human-facing output.
+///
+/// Every ASCII control character is escaped (`\n`, `\r`, `\t`, otherwise
+/// `\xNN`) so a crafted path cannot inject extra lines, terminal escapes or
+/// invalid TOML into `config show`/`doctor` output. The common Unicode
+/// bidi/format controls (LRM/RLM, LRE…RLO, isolates, BOM, line/paragraph
+/// separators) are escaped as `\u{NNNN}` for the same reason.
+pub fn path_on_one_line(path: &Path) -> String {
+    let mut out = String::new();
+    for ch in path.display().to_string().chars() {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if ch.is_ascii_control() => {
+                out.push_str(&format!("\\x{:02x}", ch as u32));
+            }
+            ch if is_bidi_or_format_control(ch) => {
+                out.push_str(&format!("\\u{{{:04x}}}", ch as u32));
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// True for the Unicode bidi/format controls that can reorder or hide the
+/// rendered path. Deliberately a small explicit set (not all of category
+/// `Cf`), so no table or extra dependency is needed.
+fn is_bidi_or_format_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061c}'                  // Arabic letter mark
+            | '\u{200b}'..='\u{200f}' // zero-width space/joiners, LRM/RLM
+            | '\u{2028}'..='\u{202e}' // line/paragraph separators, LRE…RLO
+            | '\u{2066}'..='\u{2069}' // LRI, RLI, FSI, PDI
+            | '\u{feff}'              // zero-width no-break space / BOM
+    )
 }
 
 /// Pick the active provider: `default_provider`, else the single configured one.
@@ -252,13 +320,20 @@ pub async fn with_timeout<T>(
     }
 }
 
+/// Total wall-clock cap for one collected chat stream.
+///
+/// Provider read/idle timeouts live in `wit-core`; this outer backstop makes
+/// sure a stalled or endlessly slow stream cannot hold the CLI forever.
+const STREAM_TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
 /// Stream a chat completion, collecting the full text and final usage.
 ///
 /// When `echo` is true each delta is printed to stdout and flushed
 /// immediately (plain `ask` mode); otherwise nothing is printed and the
 /// caller renders the collected result (`--json`, `providers test --chat`).
 /// Stream errors surface after any partial output; callers send them to
-/// stderr and keep the mapped exit code.
+/// stderr and keep the mapped exit code. A stream that runs longer than
+/// [`STREAM_TOTAL_TIMEOUT`] is aborted with a provider error.
 pub async fn collect_stream(
     client: ProviderClient,
     req: ChatRequest,
@@ -268,22 +343,36 @@ pub async fn collect_stream(
     let task = tokio::spawn(async move { client.stream_chat(req, tx).await });
     let mut text = String::new();
     let mut usage = None;
-    while let Some(event) = rx.recv().await {
-        match event? {
-            ChatEvent::Delta(piece) => {
-                if echo {
-                    use std::io::Write as _;
-                    print!("{piece}");
-                    std::io::stdout().flush()?;
-                }
-                text.push_str(&piece);
+    let deadline = tokio::time::sleep(STREAM_TOTAL_TIMEOUT);
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            _ = &mut deadline => {
+                task.abort();
+                return Err(WitError::Provider(format!(
+                    "chat stream exceeded the {} minute total limit",
+                    STREAM_TOTAL_TIMEOUT.as_secs() / 60
+                )));
             }
-            // Reasoning is the model's scratch output, never the answer:
-            // drop it so it cannot reach stdout (plain or `--json`) and is
-            // never stored as the collected answer.
-            ChatEvent::Reasoning(_) => {}
-            ChatEvent::Done { usage: done_usage } => {
-                usage = done_usage;
+            event = rx.recv() => {
+                let Some(event) = event else { break };
+                match event? {
+                    ChatEvent::Delta(piece) => {
+                        if echo {
+                            use std::io::Write as _;
+                            print!("{piece}");
+                            std::io::stdout().flush()?;
+                        }
+                        text.push_str(&piece);
+                    }
+                    // Reasoning is the model's scratch output, never the answer:
+                    // drop it so it cannot reach stdout (plain or `--json`) and is
+                    // never stored as the collected answer.
+                    ChatEvent::Reasoning(_) => {}
+                    ChatEvent::Done { usage: done_usage } => {
+                        usage = done_usage;
+                    }
+                }
             }
         }
     }
@@ -368,6 +457,46 @@ mod tests {
             matches!(err, WitError::Secret(_)),
             "missing cloud key is a secret error (exit 4), got: {err}"
         );
+    }
+
+    #[test]
+    fn path_on_one_line_escapes_control_characters() {
+        assert_eq!(path_on_one_line(Path::new("a\nb\rc\td")), r"a\nb\rc\td");
+        assert_eq!(
+            path_on_one_line(Path::new("bell\x07esc\x1bdel\x7f")),
+            r"bell\x07esc\x1bdel\x7f"
+        );
+        // Bidi overrides / isolates cannot reorder the rendered path.
+        assert_eq!(
+            path_on_one_line(Path::new("x\u{202e}y\u{2066}z\u{feff}")),
+            r"x\u{202e}y\u{2066}z\u{feff}"
+        );
+        assert_eq!(
+            path_on_one_line(Path::new("plain/path.toml")),
+            "plain/path.toml"
+        );
+    }
+
+    #[test]
+    fn validate_selections_distinguishes_missing_from_inaccessible() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let missing = dir.path().join("missing.txt");
+        let err = validate_selections(&[missing]).expect_err("missing path must fail");
+        assert!(matches!(err, WitError::Config(_)), "exit 3, got: {err}");
+        assert!(err.to_string().contains("does not exist"), "{err}");
+
+        // Non-NotFound failures (permission denied, invalid name, ...) must
+        // not claim the path is missing.
+        let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied");
+        let err = selection_error(Path::new("locked/file.txt"), &denied);
+        assert!(matches!(err, WitError::Config(_)), "exit 3, got: {err}");
+        assert!(err.to_string().contains("cannot access path"), "{err}");
+        assert!(err.to_string().contains("permission denied"), "{err}");
+        assert!(!err.to_string().contains("does not exist"), "{err}");
+
+        let missing_err = std::io::Error::new(std::io::ErrorKind::NotFound, "not found");
+        let err = selection_error(Path::new("gone.txt"), &missing_err);
+        assert!(err.to_string().contains("does not exist"), "{err}");
     }
 
     #[test]

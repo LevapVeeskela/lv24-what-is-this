@@ -103,9 +103,10 @@ fn parse_kind(raw: &str) -> wit_core::Result<wit_core::ProviderKind> {
 
 fn parse_api_key(raw: &str) -> wit_core::Result<wit_core::ApiKeySource> {
     serde_json::from_str::<wit_core::ApiKeySource>(&format!("\"{raw}\"")).map_err(|_| {
-        wit_core::WitError::Config(format!(
-            "invalid api_key source {raw:?}: expected \"none\", \"keyring\" or \"env:NAME\""
-        ))
+        // Never echo `raw`: the input is usually a mistyped raw key.
+        wit_core::WitError::Config(
+            "invalid api_key source: expected \"none\", \"keyring\" or \"env:NAME\"".to_string(),
+        )
     })
 }
 

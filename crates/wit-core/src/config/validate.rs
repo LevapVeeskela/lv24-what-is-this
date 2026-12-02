@@ -16,6 +16,12 @@ const RESERVED_HEADERS: &[&str] = &[
     "content-length",
 ];
 
+/// Update channels accepted by the updater (`Channel::parse`).
+const UPDATE_CHANNELS: &[&str] = &["stable", "beta"];
+
+/// UI themes accepted by the desktop settings command.
+const THEMES: &[&str] = &["system", "light", "dark"];
+
 fn invalid_id(id: &str) -> bool {
     id.is_empty()
         || !id
@@ -112,8 +118,9 @@ impl Config {
             if let ApiKeySource::Env(var) = &provider.api_key
                 && !is_valid_env_name(var)
             {
+                // Never echo `var`: `--key-env` may carry a pasted raw key.
                 return Err(WitError::Config(format!(
-                    "provider {id:?}: invalid env var name {var:?}"
+                    "provider {id:?}: invalid env var name: expected [A-Za-z_][A-Za-z0-9_]*"
                 )));
             }
         }
@@ -138,6 +145,31 @@ impl Config {
             return Err(WitError::Config(
                 "context.max_context_tokens must be positive when set".to_string(),
             ));
+        }
+        // Compile every extra-ignore glob here so `config validate`/`doctor`
+        // fail fast (exit 3) instead of `ask` failing later as a context
+        // error. `globset` is the crate the walker uses, so the verdicts match.
+        for pattern in &self.context.extra_ignore {
+            globset::Glob::new(pattern).map_err(|e| {
+                WitError::Config(format!(
+                    "context.extra_ignore: invalid ignore pattern {pattern:?}: {e}"
+                ))
+            })?;
+        }
+        if !UPDATE_CHANNELS
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(self.update.channel.trim()))
+        {
+            return Err(WitError::Config(format!(
+                "update.channel must be stable or beta, got {:?}",
+                self.update.channel
+            )));
+        }
+        if !THEMES.contains(&self.ui.theme.as_str()) {
+            return Err(WitError::Config(format!(
+                "ui.theme must be system, light or dark, got {:?}",
+                self.ui.theme
+            )));
         }
         if self.ui.locale != "system" && !SUPPORTED_LOCALES.contains(&self.ui.locale.as_str()) {
             return Err(WitError::Config(format!(
@@ -493,5 +525,73 @@ model = "m"
 "#;
         let cfg: Config = toml::from_str(plain).expect("minimal provider must parse");
         assert!(!cfg.providers["x"].allow_insecure_http);
+    }
+
+    #[test]
+    fn validation_rejects_invalid_extra_ignore_globs() {
+        let cfg = config_with(|c| c.context.extra_ignore = vec!["[bad".to_string()]);
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("extra_ignore"), "{err}");
+        assert!(err.contains("[bad"), "message must name the pattern: {err}");
+        assert!(err.contains("invalid ignore pattern"), "{err}");
+
+        // Real globs, including recursive and character-class forms, pass.
+        let ok = [
+            "**/*.log",
+            "node_modules",
+            "*.{tmp,bak}",
+            "build/**",
+            "vendor?",
+            "[Bb]in",
+        ];
+        for pattern in ok {
+            let cfg = config_with(|c| {
+                c.context.extra_ignore = vec![pattern.to_string()];
+            });
+            assert!(cfg.validate().is_ok(), "pattern {pattern:?} must validate");
+        }
+    }
+
+    #[test]
+    fn validation_rejects_unknown_update_channel() {
+        let cfg = config_with(|c| c.update.channel = "nightly".to_string());
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("update.channel"), "{err}");
+        assert!(err.contains("stable or beta"), "{err}");
+        assert!(err.contains("nightly"), "{err}");
+
+        // Both documented channels pass; the updater parses case-insensitively
+        // and trims, so validation must not be stricter than it.
+        for channel in ["stable", "beta", "Beta", " beta "] {
+            let cfg = config_with(|c| c.update.channel = channel.to_string());
+            assert!(cfg.validate().is_ok(), "channel {channel:?} must validate");
+        }
+    }
+
+    #[test]
+    fn validation_rejects_unknown_theme() {
+        let cfg = config_with(|c| c.ui.theme = "neon".to_string());
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("ui.theme"), "{err}");
+        assert!(err.contains("system, light or dark"), "{err}");
+        assert!(err.contains("neon"), "{err}");
+
+        for theme in ["system", "light", "dark"] {
+            let cfg = config_with(|c| c.ui.theme = theme.to_string());
+            assert!(cfg.validate().is_ok(), "theme {theme:?} must validate");
+        }
+    }
+
+    #[test]
+    fn invalid_env_var_name_never_echoes_the_value() {
+        // `--key-env` may carry a pasted raw key; the error must not repeat it.
+        let cfg = config_with(|c| {
+            c.providers.get_mut("good").unwrap().api_key =
+                ApiKeySource::Env("sk-live-SENTINEL-abc123".to_string());
+        });
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(!err.contains("SENTINEL"), "env var error leaked: {err}");
+        assert!(err.contains("invalid env var name"), "{err}");
+        assert!(err.contains("[A-Za-z_][A-Za-z0-9_]*"), "{err}");
     }
 }

@@ -47,6 +47,18 @@ pub(crate) fn is_valid_env_name(name: &str) -> bool {
     name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// True when `raw` is a documented `api_key` source literal: exactly `none`,
+/// `keyring` or `env:NAME` with a valid env name.
+///
+/// Used by the config loader to screen `api_key` values before
+/// deserialization, so a raw key never reaches a serde error message.
+pub(crate) fn is_valid_api_key_source(raw: &str) -> bool {
+    match raw {
+        "none" | "keyring" => true,
+        _ => raw.strip_prefix("env:").is_some_and(is_valid_env_name),
+    }
+}
+
 /// Root user configuration.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -223,9 +235,11 @@ impl<'de> Deserialize<'de> for ApiKeySource {
             "keyring" => Ok(Self::Keyring),
             _ => match raw.strip_prefix("env:") {
                 Some(name) if is_valid_env_name(name) => Ok(Self::Env(name.to_string())),
-                _ => Err(de::Error::custom(format!(
-                    "invalid api_key source {raw:?}: expected \"none\", \"keyring\" or \"env:NAME\""
-                ))),
+                // Never echo `raw`: a mistyped source is usually a raw API key
+                // and this message reaches logs, terminals and the GUI.
+                _ => Err(de::Error::custom(
+                    "invalid api_key source: expected \"none\", \"keyring\" or \"env:NAME\"",
+                )),
             },
         }
     }
@@ -312,5 +326,20 @@ mod tests {
         assert!(serde_json::from_str::<ApiKeySource>("\"env:\"").is_err());
         assert!(serde_json::from_str::<ApiKeySource>("\"env:9BAD\"").is_err());
         assert!(serde_json::from_str::<ApiKeySource>("\"bogus\"").is_err());
+    }
+
+    #[test]
+    fn invalid_api_key_source_never_echoes_the_value() {
+        // A pasted raw key is the common mistake; the error reaches logs and
+        // the GUI, so it must name the expected forms only.
+        let err = serde_json::from_str::<ApiKeySource>("\"sk-live-SENTINEL-abc123\"")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !err.contains("SENTINEL"),
+            "api_key error leaked the value: {err}"
+        );
+        assert!(err.contains("invalid api_key source"), "{err}");
+        assert!(err.contains("env:NAME"), "{err}");
     }
 }
