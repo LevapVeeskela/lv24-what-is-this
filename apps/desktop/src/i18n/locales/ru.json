@@ -163,5 +163,18 @@
   "wizard.finish": "Готово",
   "wizard.needsPreset": "Выберите шаблон провайдера, чтобы продолжить.",
   "wizard.needsBaseUrl": "Для своего провайдера нужен базовый URL.",
-  "wizard.needsModel": "Нужен id модели."
+  "wizard.needsModel": "Нужен id модели.",
+  "update.section": "Обновления",
+  "update.current": "Версия {version}",
+  "update.check": "Проверить обновления",
+  "update.checking": "Проверка…",
+  "update.title": "Доступно обновление",
+  "update.available": "Доступна версия {version} ({channel}).",
+  "update.install": "Установить и перезапустить",
+  "update.later": "Позже",
+  "update.applying": "Скачивание и установка…",
+  "update.restarting": "Перезапуск для завершения обновления…",
+  "update.applyFailed": "Не удалось обновить: {message}",
+  "update.checkFailed": "Не удалось проверить обновления: {message}",
+  "update.upToDate": "У вас последняя версия ({version})."
 }

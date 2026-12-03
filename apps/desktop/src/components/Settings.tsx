@@ -18,6 +18,8 @@ import {
   uninstallMenu,
 } from "../api/settings";
 import type { ProviderInput } from "../api/settings";
+import { applyUpdate, checkForUpdates } from "../api/update";
+import type { UpdateCheckDto } from "../api/update";
 import {
   formatHeaders,
   isValidBaseUrl,
@@ -131,6 +133,11 @@ export function Settings({ t, dto, onState, onClose }: SettingsProps) {
   const [keychainIssue, setKeychainIssue] = useState<"write" | "clear" | null>(null);
   // Post-delete note about the keychain entry that is not removed.
   const [providerNote, setProviderNote] = useState<string | null>(null);
+  // Explicit update check (Settings action); the result is local to this view.
+  const [updateCheck, setUpdateCheck] = useState<UpdateCheckDto | null>(null);
+  const [updateBusy, setUpdateBusy] = useState(false);
+  const [updateApply, setUpdateApply] = useState<"idle" | "applying" | "restarting">("idle");
+  const [updateError, setUpdateError] = useState<string | null>(null);
 
   useEffect(() => {
     setForm(settingsForm(dto));
@@ -218,6 +225,32 @@ export function Settings({ t, dto, onState, onClose }: SettingsProps) {
     setFormError(null);
     setKeychainIssue(null);
     setProviderNote(null);
+  }
+
+  /** Explicit "Check for updates": bounded in the backend, failures are
+   * rendered inline and never close Settings. */
+  function runUpdateCheck(): void {
+    setUpdateBusy(true);
+    setUpdateCheck(null);
+    setUpdateError(null);
+    void checkForUpdates()
+      .then((result) => setUpdateCheck(result))
+      .catch((err: unknown) =>
+        setUpdateError(err instanceof Error ? err.message : String(err)),
+      )
+      .finally(() => setUpdateBusy(false));
+  }
+
+  /** Stage the GUI archive and hand off to the helper; the app then exits. */
+  function runUpdateApply(): void {
+    setUpdateApply("applying");
+    setUpdateError(null);
+    void applyUpdate()
+      .then(() => setUpdateApply("restarting"))
+      .catch((err: unknown) => {
+        setUpdateApply("idle");
+        setUpdateError(err instanceof Error ? err.message : String(err));
+      });
   }
 
   function editorInput(): ProviderInput | null {
@@ -794,6 +827,67 @@ export function Settings({ t, dto, onState, onClose }: SettingsProps) {
         >
           {t("settings.uninstallMenu")}
         </button>
+      </div>
+      <h3>{t("update.section")}</h3>
+      <p className="update-current" data-testid="settings-update-current">
+        {t("update.current", { version: dto.version })}
+      </p>
+      {updateCheck !== null && updateCheck.available !== null && (
+        <p className="update-result" role="status" data-testid="settings-update-status">
+          {t("update.available", {
+            version: updateCheck.available.version,
+            channel: updateCheck.available.channel,
+          })}
+        </p>
+      )}
+      {updateCheck !== null &&
+        updateCheck.available === null &&
+        updateCheck.error !== null && (
+          <p className="inline-error" role="alert" data-testid="settings-update-status">
+            {t("update.checkFailed", { message: updateCheck.error })}
+          </p>
+        )}
+      {updateCheck !== null &&
+        updateCheck.available === null &&
+        updateCheck.error === null && (
+          <p className="update-result" role="status" data-testid="settings-update-status">
+            {t("update.upToDate", { version: updateCheck.current })}
+          </p>
+        )}
+      {updateApply === "applying" && (
+        <p className="update-result" role="status" data-testid="settings-update-status">
+          {t("update.applying")}
+        </p>
+      )}
+      {updateApply === "restarting" && (
+        <p className="update-result" role="status" data-testid="settings-update-status">
+          {t("update.restarting")}
+        </p>
+      )}
+      {updateError !== null && (
+        <p className="inline-error" role="alert" data-testid="settings-update-status">
+          {t("update.applyFailed", { message: updateError })}
+        </p>
+      )}
+      <div className="form-row">
+        <button
+          type="button"
+          disabled={updateBusy || updateApply !== "idle"}
+          onClick={runUpdateCheck}
+          data-testid="settings-update-check"
+        >
+          {updateBusy ? t("update.checking") : t("update.check")}
+        </button>
+        {updateCheck !== null && updateCheck.available !== null && (
+          <button
+            type="button"
+            disabled={updateApply !== "idle"}
+            onClick={runUpdateApply}
+            data-testid="settings-update-install"
+          >
+            {t("update.install")}
+          </button>
+        )}
       </div>
       {formError !== null && (
         <p className="inline-error" role="alert">

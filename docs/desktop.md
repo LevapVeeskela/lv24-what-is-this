@@ -88,13 +88,51 @@ launched (see `docs/windows-menu.md`).
   with no prebuilt binaries: `build.rs` copies real release artifacts into
   `src-tauri/resources/` when they exist, otherwise leaves empty placeholders
   (with a build-script warning).
-- `pnpm --filter what-is-this-desktop tauri build` bundles the CLI, MCP and
-  menu binaries via `bundle.resources` → `src-tauri/resources/`.
+- `pnpm --filter what-is-this-desktop tauri build` bundles the CLI, MCP, update
+  helper and menu binaries via `bundle.resources` → `src-tauri/resources/`.
   `beforeBuildCommand` runs `pnpm bundle:resources`
   (`scripts/prepare-resources.mjs`), which fails loudly when a release binary
   is missing — build them first:
-  `cargo build --release -p wit-cli -p wit-mcp -p wit-menu`.
+  `cargo build --release -p wit-cli -p wit-mcp -p wit-menu -p wit-update`
+  (the last crate produces `wit-update-helper.exe`).
   Never commit real binaries into `resources/` (git-ignored).
+
+## Updates
+
+The app checks for updates shortly after the window loads: at most one GitHub
+lookup per 24 h under the same single-flight lock and `last-check.json` state
+as the CLI (10 s timeout, 30 min backoff after a failure). The check is
+suppressed by `[update] check = false` or truthy `WIT_NO_UPDATE` (`1`, `true`,
+`yes`, `on`); an explicit `what-is-this update` still runs. The channel comes
+from `[update] channel` (`stable` skips prereleases, `beta` accepts them).
+
+A newer signed release shows a banner with the version and **Install and
+restart**. Install re-checks, downloads the Windows `gui` asset, verifies its
+SHA-256 against the signed manifest and stages it; the app then exits and the
+detached `wit-update-helper.exe` replaces the desktop bundle
+(`WhatIsThis.exe`, `WhatIsThis.Menu.dll`, `what-is-this.exe`,
+`what-is-this-mcp.exe`, `wit-menu-open.exe`, `wit-update-helper.exe`),
+refreshes the registry-fallback Explorer menu (`menu install --no-top-level`)
+and relaunches the app on success. A desktop install updates from `gui`, not
+from the CLI-only `cli` asset, so the GUI, the menu DLL and the CLI binaries
+stay on one version.
+`what-is-this update --yes` remains the CLI path and applies only the `cli`
+asset; on a desktop install use the banner.
+
+On Windows a running image can be renamed but not overwritten. The helper
+retries the apply while the app exits and for up to 120 s while another process
+(an MCP server, the Explorer surrogate) still holds a file. If the replacement
+cannot complete, the apply is rolled back: the current build stays in place, no
+file from the new release is left installed, and the `.previous` copies remain
+for `what-is-this update --rollback`. A helper timeout or a fatal apply error
+is written to `apply.log` next to the installed binaries; the app is not
+relaunched, so start it again. A missing helper or a failed staging step is
+reported in the app, which keeps running on the current build.
+
+A signed sparse MSIX is not re-registered after an update in this build: that
+step waits on the owner's code-signing certificate (see
+`docs/windows-menu.md`). The binaries and the registry fallback are updated;
+the package identity and its `msix/` payload are not part of the update.
 
 ## Localization
 

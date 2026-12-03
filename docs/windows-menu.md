@@ -164,6 +164,17 @@ the cache — the menu follows without an Explorer restart.
   probe now requests UTF-8 and falls back to UTF-16LE/ANSI decoding, and an
   unreadable stderr only affects diagnostics, never the install result.
 
+## Updates
+
+An update replaces the binaries in the install directory; the sparse package
+registration (`LV24.WhatIsThis`) is left untouched. The updater does not publish
+or re-register a signed MSIX yet — that waits on the owner's code-signing
+certificate — so the package identity and its `msix/` payload keep the version
+they had. If Explorer or the COM surrogate holds `WhatIsThis.Menu.dll`, the
+detached `wit-update-helper.exe` retries the replacement for up to 120 s; if it
+still cannot replace the DLL, the apply is rolled back and the current binaries
+stay. Restart Explorer after an update if the menu still serves the old DLL.
+
 ## Versions
 
 `wit_shell::PACKAGE_VERSION` (`1.0.0.0`) is the single package-version
@@ -171,7 +182,8 @@ source: `packaging/windows/msix/AppxManifest.xml` `Identity/@Version` mirrors
 it and a unit test fails on drift, and `menu status`/`doctor` compare the
 installed package version with it. Payload identity is the package version
 plus the PE architecture and the registered `MenuDllPath` bytes — there is no
-separate DLL file-version check. `menu-cache.json.version` is the cache
-schema version, not the package version. Do not bump `PACKAGE_VERSION` unless
-the installer flow requires it — a signed package cannot be re-registered
-under the same identity with a lower version.
+separate DLL file-version check. `menu-cache.json.version` is the cache schema
+version, not the package version; the product release version (0.1.1) is
+independent of both. Do not bump `PACKAGE_VERSION` unless the installer flow
+requires it — a signed package cannot be re-registered under the same identity
+with a lower version.

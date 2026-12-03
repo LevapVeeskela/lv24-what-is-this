@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{Result, UpdateError};
 use crate::manifest::{is_safe_file_name, is_valid_sha256, normalize_sha256};
+use crate::state::{APPLY_LOCK_FILE, STALE_APPLY_LOCK_SECS, now_unix, try_lock_file};
 
 /// Environment override for the staging directory.
 pub const ENV_UPDATE_DIR: &str = "WIT_UPDATE_DIR";
@@ -24,6 +25,24 @@ pub const ENV_UPDATE_DIR: &str = "WIT_UPDATE_DIR";
 pub const MAX_UNPACKED_BYTES: u64 = 512 << 20;
 /// Maximum number of entries in one release archive.
 pub const MAX_ARCHIVE_ENTRIES: usize = 256;
+
+/// Files the Windows `gui` asset must publish (spec §12).
+///
+/// Required in the published GUI archive: the desktop executable, the menu DLL,
+/// the Explorer helper, the detached update helper and both CLI binaries, so
+/// one update keeps every component on the same version. The release pipeline
+/// fails the build when one of them is missing.
+///
+/// The list documents the published payload; it is not an apply-time gate —
+/// apply is driven by the flat files the signed archive actually contains.
+pub const GUI_ASSET_FILES: &[&str] = &[
+    "WhatIsThis.exe",
+    "what-is-this.exe",
+    "what-is-this-mcp.exe",
+    "wit-menu-open.exe",
+    "wit-update-helper.exe",
+    "WhatIsThis.Menu.dll",
+];
 
 /// Platform staging directory (`.../updates`), honouring `WIT_UPDATE_DIR`.
 pub fn default_update_dir() -> Result<PathBuf> {
@@ -317,6 +336,84 @@ fn revert_one(target: &Path, record: &Applied) -> std::io::Result<()> {
         fs::rename(displaced, &previous)?;
     }
     Ok(())
+}
+
+/// Apply a signed, already-staged release archive to `install_dir`.
+///
+/// The digest from the signed manifest is re-verified here, immediately before
+/// unpacking, so a staged archive that changed on disk after download is
+/// refused. The archive must be a flat zip (no nested entries); its files are
+/// replaced atomically with `.previous` backups, exactly like
+/// [`crate::Updater::install`], and a failed apply restores the directory.
+///
+/// The payload is unpacked into a private directory next to the archive and
+/// removed again on success and on failure. Only that directory is pruned:
+/// other staged versions are left alone (unlike [`crate::Updater::install`],
+/// which prunes the versions it owns).
+///
+/// The same per-install `apply.lock` as [`crate::Updater::install`] serialises
+/// appliers, so the detached helper and an in-process apply cannot interleave.
+/// A caller that holds that lock must release it before spawning the helper.
+///
+/// `min_config_version` cannot be checked here because an archive carries no
+/// manifest; [`crate::Updater::install`] enforces that gate before staging.
+pub fn apply_archive(archive: &Path, sha256: &str, install_dir: &Path) -> Result<ApplyReport> {
+    let _lock = try_lock_file(
+        install_dir,
+        APPLY_LOCK_FILE,
+        now_unix(),
+        STALE_APPLY_LOCK_SECS,
+    )?
+    .ok_or_else(|| UpdateError::ApplyInProgress(install_dir.display().to_string()))?;
+    verify_file(archive, sha256)?;
+    apply_archive_payload(archive, &payload_dir_for(archive), install_dir)
+}
+
+/// Unpack `archive` into `payload` and apply it, removing the payload after.
+///
+/// The caller owns the apply lock and has already verified the digest; this is
+/// the shared core of [`apply_archive`] and [`crate::Updater::install`], which
+/// differ only in where the payload lives and whether staged versions are
+/// pruned afterwards.
+pub(crate) fn apply_archive_payload(
+    archive: &Path,
+    payload: &Path,
+    install_dir: &Path,
+) -> Result<ApplyReport> {
+    let _cleanup = PayloadCleanup(payload.to_path_buf());
+    if payload.exists() {
+        fs::remove_dir_all(payload)?;
+    }
+    let unpacked = unpack_zip(archive, payload)?;
+    if unpacked.is_empty() {
+        return Err(UpdateError::Archive(
+            "release archive contains no files".to_string(),
+        ));
+    }
+    apply_payload(payload, install_dir)
+}
+
+/// Private payload directory for one archive: `.<name>.payload-<pid>` next to
+/// it, so a concurrent applier can never share or delete it.
+fn payload_dir_for(archive: &Path) -> PathBuf {
+    let parent = match archive.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let name = archive
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "archive".to_string());
+    parent.join(format!(".{name}.payload-{}", std::process::id()))
+}
+
+/// Removes the private payload directory however the apply ends.
+struct PayloadCleanup(PathBuf);
+
+impl Drop for PayloadCleanup {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 /// Restore every `<name>.previous` file over its current counterpart.
@@ -813,7 +910,13 @@ mod tests {
 
     fn zip_with(entries: &[(&str, &[u8])]) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("release.zip");
+        let path = zip_at(dir.path(), "release.zip", entries);
+        (dir, path)
+    }
+
+    /// Write a flat zip called `name` into `dir`.
+    fn zip_at(dir: &Path, name: &str, entries: &[(&str, &[u8])]) -> PathBuf {
+        let path = dir.join(name);
         let file = fs::File::create(&path).unwrap();
         let mut writer = zip::ZipWriter::new(file);
         let options = zip::write::SimpleFileOptions::default()
@@ -824,7 +927,7 @@ mod tests {
             writer.write_all(contents).unwrap();
         }
         writer.finish().unwrap();
-        (dir, path)
+        path
     }
 
     #[test]
@@ -857,6 +960,133 @@ mod tests {
             unpack_zip(&archive, target.path()),
             Err(UpdateError::Archive(_))
         ));
+    }
+
+    #[test]
+    fn the_published_gui_asset_includes_the_update_helper() {
+        assert!(
+            GUI_ASSET_FILES.contains(&crate::HELPER_BIN),
+            "{GUI_ASSET_FILES:?} must publish {}",
+            crate::HELPER_BIN
+        );
+    }
+
+    #[test]
+    fn apply_archive_applies_the_flat_gui_asset_and_cleans_up() {
+        let root = tempfile::tempdir().unwrap();
+        let staging = root.path().join("updates").join("0.2.0");
+        fs::create_dir_all(&staging).unwrap();
+        // A sibling staged version belongs to another applier: never pruned.
+        write(
+            &staging.parent().unwrap().join("0.0.9").join("staged.zip"),
+            b"keep",
+        );
+        let entries: Vec<(&str, &[u8])> = GUI_ASSET_FILES
+            .iter()
+            .map(|name| (*name, name.as_bytes()))
+            .collect();
+        let archive = zip_at(&staging, "what-is-this-gui-windows-x86_64.zip", &entries);
+        let sha = sha256_file(&archive).unwrap();
+
+        let install = root.path().join("install");
+        write(&install.join("WhatIsThis.exe"), b"old-gui");
+        write(&install.join("WhatIsThis.Menu.dll"), b"old-dll");
+
+        let report = apply_archive(&archive, &sha, &install).unwrap();
+        assert_eq!(
+            report.applied,
+            vec![
+                "WhatIsThis.Menu.dll",
+                "WhatIsThis.exe",
+                "what-is-this-mcp.exe",
+                "what-is-this.exe",
+                "wit-menu-open.exe",
+                "wit-update-helper.exe",
+            ]
+        );
+        assert_eq!(
+            report.previous,
+            vec!["WhatIsThis.Menu.dll", "WhatIsThis.exe"]
+        );
+        for name in GUI_ASSET_FILES.iter().copied() {
+            assert_eq!(
+                fs::read(install.join(name)).unwrap(),
+                name.as_bytes(),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            fs::read(install.join("WhatIsThis.exe.previous")).unwrap(),
+            b"old-gui"
+        );
+        // The private payload and the lock are gone; the archive and the other
+        // applier's staging survive.
+        assert_eq!(
+            fs::read_dir(&staging).unwrap().count(),
+            1,
+            "only the staged archive stays"
+        );
+        assert!(!install.join(APPLY_LOCK_FILE).exists());
+        assert!(
+            staging
+                .parent()
+                .unwrap()
+                .join("0.0.9")
+                .join("staged.zip")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn apply_archive_refuses_a_changed_archive() {
+        let root = tempfile::tempdir().unwrap();
+        let archive = zip_at(root.path(), "gui.zip", &[("WhatIsThis.exe", b"gui")]);
+        let install = root.path().join("install");
+        write(&install.join("WhatIsThis.exe"), b"old");
+
+        let err = apply_archive(&archive, &"b".repeat(64), &install).unwrap_err();
+        assert!(matches!(err, UpdateError::Checksum { .. }), "{err}");
+        assert_eq!(fs::read(install.join("WhatIsThis.exe")).unwrap(), b"old");
+        assert_eq!(
+            fs::read_dir(&install).unwrap().count(),
+            1,
+            "nothing but the old file and no lock"
+        );
+    }
+
+    #[test]
+    fn apply_archive_rejects_a_nested_archive_and_applies_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let archive = zip_at(root.path(), "gui.zip", &[("sub/WhatIsThis.exe", b"gui")]);
+        let sha = sha256_file(&archive).unwrap();
+        let install = root.path().join("install");
+
+        let err = apply_archive(&archive, &sha, &install).unwrap_err();
+        assert!(matches!(err, UpdateError::Archive(_)), "{err}");
+        assert!(!install.join("WhatIsThis.exe").exists());
+        let leftovers: Vec<String> = fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .filter(|name| name.starts_with('.'))
+            .collect();
+        assert!(leftovers.is_empty(), "payload cleaned: {leftovers:?}");
+    }
+
+    #[test]
+    fn apply_archive_is_refused_while_another_applier_holds_the_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let archive = zip_at(root.path(), "gui.zip", &[("WhatIsThis.exe", b"gui")]);
+        let sha = sha256_file(&archive).unwrap();
+        let install = root.path().join("install");
+        write(&install.join(APPLY_LOCK_FILE), b"held 0\n");
+
+        let err = apply_archive(&archive, &sha, &install).unwrap_err();
+        assert!(matches!(err, UpdateError::ApplyInProgress(_)), "{err}");
+        assert!(!install.join("WhatIsThis.exe").exists());
+        assert!(
+            install.join(APPLY_LOCK_FILE).exists(),
+            "another applier's lock is left alone"
+        );
     }
 
     #[test]

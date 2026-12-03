@@ -8,11 +8,11 @@ or any OpenAI-compatible endpoint). The same engine is also exposed as an MCP se
 (`wit_ask`, `wit_list_providers`, `wit_list_models`, `wit_context_preview`) for
 Claude, Codex, OpenCode and other MCP clients.
 
-> Status: this build includes the core CLI + MCP server (v0.1.0), the Windows
+> Status: this build includes the core CLI + MCP server (v0.1.1), the Windows
 > desktop chat window (`WhatIsThis.exe`, Tauri 2), the Windows 11 Explorer
 > context menu (`WhatIsThis.Menu.dll` + dev-mode sparse MSIX + registry fallback)
-> and the CLI updater (`what-is-this update`; signed public releases still need an
-> embedded release key). macOS/Linux integrations are separate plans. See
+> and signed auto-update for the CLI and the desktop app (`what-is-this update`,
+> the in-app banner). macOS/Linux integrations are separate plans. See
 > [Not yet included](#not-yet-included).
 
 ## Requirements
@@ -143,14 +143,15 @@ desktop app is missing.
 ## Desktop and Explorer menu (Windows)
 
 ```sh
-cargo build --release -p wit-cli -p wit-mcp -p wit-menu   # GUI payload first
+cargo build --release -p wit-cli -p wit-mcp -p wit-menu -p wit-update   # GUI payload first
 pnpm --filter what-is-this-desktop tauri build            # NSIS installer (current user)
 ```
 
 The installer bundles `WhatIsThis.exe`, `what-is-this.exe`,
 `what-is-this-mcp.exe`, `wit-menu-open.exe` (GUI-subsystem fallback launcher),
-`WhatIsThis.Menu.dll` and `packaging/windows/msix/*`, and writes the HKCU
-registry fallback (localized title) on install — no elevation. The top-level
+`wit-update-helper.exe` (detached apply helper), `WhatIsThis.Menu.dll` and
+`packaging/windows/msix/*`, and writes the HKCU registry fallback (localized
+title) on install — no elevation. The top-level
 Windows 11 menu stays opt-in (one-time Developer Mode for the dev path, or a
 signed package):
 
@@ -223,13 +224,21 @@ trusted, and every artifact's SHA-256 is verified before it is staged. Ordinary
 commands run a notify-only check at most once per 24 h (3 s timeout, 30 min
 backoff after a failure); `WIT_NO_UPDATE=1` disables it.
 
-This build embeds the release public key in `TRUSTED_RELEASE_KEYS`. Until the
-first signed release is published, `update --check` reports no release; the
-private seed stays in the Actions secret and never in the repository - see
+The release public key is embedded in `TRUSTED_RELEASE_KEYS`; the private seed
+stays in the Actions secret and never in the repository - see
 `docs/release-signing.md`.
 
-Only the CLI updates itself; the desktop app has no update check, banner or
-apply path yet (see [Not yet included](#not-yet-included)).
+The desktop app checks for updates at launch under the same 24 h lock and shows
+a banner when a newer signed release is available. **Install and restart**
+downloads and verifies the `gui` asset, applies the desktop bundle and
+relaunches the app. `[update] check = false` or truthy `WIT_NO_UPDATE` also
+suppress the launch check; an explicit `what-is-this update` still runs. If a
+file is held by a running process (an MCP server, the Explorer surrogate or the
+app itself), the detached `wit-update-helper.exe` retries for up to 120 s; a
+failed apply leaves the current build in place and keeps the `.previous` copies
+for `update --rollback`. `what-is-this update --yes` applies the `cli` asset
+in-process: if an MCP server holds a CLI binary, that apply fails and restores
+the current build, so use the app's banner on a desktop install.
 
 ## API keys
 
@@ -304,16 +313,12 @@ enough for an MCP-only machine — no GUI install needed.
 
 ## Not yet included
 
-- **Desktop auto-update** — only the CLI (`what-is-this update`) checks, applies
-  and rolls back releases; the desktop app has no update check, banner or apply
-  path yet.
-- **MSIX re-registration and the detached apply retry helper** — the CLI updater
-  checks, stages, applies and rolls back signed releases, but a file locked by a
-  long-lived process still fails the apply (a failed apply can also leave newly
-  added files in place), and a signed sparse package is not re-registered after an
-  update.
-- **Code signing** — the Windows installers and binaries are unsigned in this
-  build; SmartScreen warnings are expected until a certificate is in place.
+- **MSIX and code signing** — the Windows installers and binaries are unsigned in
+  this build; SmartScreen warnings are expected until a certificate is in place.
+  The top-level Explorer menu still needs a signed sparse package, and the
+  updater does not publish or re-register a signed MSIX after an update: that
+  step waits on the owner's certificate. Until then an update replaces the
+  binaries; the package identity and its `msix/` payload are not part of it.
 - **macOS / Linux integrations** — Quick Action / file-manager scripts, and the
   macOS release runner (deferred to phase 2 by the CI cost policy).
 
@@ -323,7 +328,7 @@ Details live in `docs/superpowers/specs/2026-11-29-what-is-this-design.md`.
 
 - `docs/cli.md` — every command, flag and exit code.
 - `docs/mcp.md` — MCP tool schemas and client config.
-- `docs/desktop.md` — chat, settings, wizard, localization, request-file/single-instance, privacy.
+- `docs/desktop.md` — chat, settings, wizard, updates, localization, request-file/single-instance, privacy.
 - `docs/windows-menu.md` — top-level vs fallback, Developer Mode/UAC, install/status/uninstall, localization, troubleshooting.
 - `docs/release-signing.md` — release keys, `release.json`, the GitHub release workflow and updater policy.
 - `docs/architecture.md` — crates, layering, data flow.

@@ -11,20 +11,24 @@ crates/
   wit-core/                   # config, secrets, context, providers, chat, menu cache
   wit-cli/                    # bin: what-is-this (setup/config/providers/doctor/ask/mcp/update)
   wit-mcp/                    # lib + bin: what-is-this-mcp (same tools as `what-is-this mcp`)
-  wit-update/                 # signed release.json, channels, staging, apply/rollback, daily check
+  wit-update/                 # signed release.json, channels, staging, apply/rollback, daily check,
+                              #   wit-update-helper bin (detached Windows apply retry)
   wit-release-tools/          # maintainer bin: keygen, manifest, sign, verify
 ```
 
-The updater (`wit-update`) is shared by the CLI and (later) the desktop app and
-is independent of `wit-core`: it only needs the staged directory and the
-directory holding the running executable. The macOS/Linux integrations remain
-separate plans — the integration surface is the CLI itself.
+The updater (`wit-update`) is shared by the CLI and the desktop backend and is
+independent of `wit-core`: it only needs the staged directory and the directory
+holding the running executable. The macOS/Linux integrations remain separate
+plans — the integration surface is the CLI itself.
 
 ## Layering
 
 ```
-CLI (wit-cli) ──────┐
-MCP server (wit-mcp) ├─► wit-core (config · secrets · context · providers · chat · menu)
+CLI (wit-cli) ────────┐
+MCP server (wit-mcp)  ├─► wit-core (config · secrets · context · providers · chat · menu)
+GUI (apps/desktop) ───┘
+
+CLI + GUI ──► wit-update (signed release.json, staging, apply/rollback, shared check lock)
 ```
 
 `wit-core` owns the logic; `wit-cli` and `wit-mcp` are clients over it. Both currently
@@ -63,6 +67,23 @@ becomes a third copy. `#![forbid(unsafe_code)]` holds workspace-wide.
   and one `{id, label, model, has_key}` entry per provider sorted by id
   (`has_key` means usable: a key is present or the provider is a keyless local server).
   No base URLs, key sources, secrets or paths ever enter it.
+
+## Updates
+
+`wit-update` is shared by the CLI and the desktop backend. It verifies the
+signed `release.json`, selects the asset kind for the running build (`cli` for a
+CLI-only install, `gui` for the desktop bundle via
+`Updater::with_asset_kind` with `AssetKind::Gui`), stages the archive, checks its
+SHA-256 again before unpacking, and applies or rolls back under one per-install
+`apply.lock`. On Windows the desktop path hands the staged archive to a
+detached `wit-update-helper.exe`, which retries files held by a running process
+for up to 120 s and relaunches the GUI on success; the CLI path applies
+in-process. An apply that returns an error restores the pre-apply directory. The
+CLI daily check and the GUI launch check share `last-check.json` and the
+single-flight lock;
+`[update] check = false` or truthy `WIT_NO_UPDATE` suppresses both, while an
+explicit `update` still runs. A signed MSIX is not part of the update yet (see
+`docs/release-signing.md`).
 
 ## Provider adapters
 

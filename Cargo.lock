@@ -3199,9 +3199,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.18"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "piper"
@@ -5330,8 +5330,10 @@ dependencies = [
 
 [[package]]
 name = "what-is-this-desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
+ "base64 0.23.1",
+ "ed25519-dalek",
  "serde",
  "serde_json",
  "tauri",
@@ -5340,9 +5342,11 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+ "wiremock",
  "wit-contract",
  "wit-core",
  "wit-shell",
+ "wit-update",
 ]
 
 [[package]]
@@ -5722,7 +5726,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "wit-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "assert_cmd",
  "clap",
@@ -5743,7 +5747,7 @@ dependencies = [
 
 [[package]]
 name = "wit-contract"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -5753,7 +5757,7 @@ dependencies = [
 
 [[package]]
 name = "wit-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "directories",
  "globset",
@@ -5775,7 +5779,7 @@ dependencies = [
 
 [[package]]
 name = "wit-mcp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "rmcp",
@@ -5791,7 +5795,7 @@ dependencies = [
 
 [[package]]
 name = "wit-menu"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -5804,7 +5808,7 @@ dependencies = [
 
 [[package]]
 name = "wit-release-tools"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -5818,7 +5822,7 @@ dependencies = [
 
 [[package]]
 name = "wit-shell"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -5831,7 +5835,7 @@ dependencies = [
 
 [[package]]
 name = "wit-update"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.23.1",
  "directories",

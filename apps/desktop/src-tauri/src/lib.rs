@@ -136,6 +136,20 @@ fn apply_startup_title(app: &AppHandle) {
     }
 }
 
+/// Restrict navigation to the bundled UI and the exact configured Vite
+/// development origin. Model-generated links cannot replace the WebView.
+fn allowed_navigation(url: &tauri::Url, dev: bool) -> bool {
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    match (url.scheme(), url.host_str(), url.port()) {
+        ("tauri", Some("localhost"), None) => true,
+        ("http" | "https", Some("tauri.localhost"), None) => true,
+        ("http", Some("localhost"), Some(1420)) if dev => true,
+        _ => false,
+    }
+}
+
 /// Entry point for the desktop binary.
 pub fn run() {
     // Startup request first: `--request-file <path>` is applied after the
@@ -166,12 +180,21 @@ pub fn run() {
     }
 
     builder
+        .plugin(
+            tauri::plugin::Builder::<_, ()>::new("navigation-guard")
+                .on_navigation(|_, url| allowed_navigation(url, tauri::is_dev()))
+                .build(),
+        )
         .manage(app_state)
+        .manage(commands::update::UpdateRuntime::default())
         .setup(move |app| {
             apply_startup_title(app.handle());
             if let Some(path) = startup_request {
                 handle_request_file(app.handle(), &path);
             }
+            // Notify-only check after the window exists; it never blocks
+            // startup and stays silent when updates are disabled or fresh.
+            commands::update::spawn_launch_check(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -193,7 +216,44 @@ pub fn run() {
             commands::chat::set_session_provider,
             commands::turn::chat_pop_turn,
             commands::providers::preview_models,
+            commands::update::update_check,
+            commands::update::update_status,
+            commands::update::update_apply,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::allowed_navigation;
+    use tauri::Url;
+
+    #[test]
+    fn only_bundled_and_exact_dev_origins_are_allowed() {
+        for local in [
+            "tauri://localhost/",
+            "http://tauri.localhost/index.html",
+            "https://tauri.localhost/",
+        ] {
+            assert!(allowed_navigation(&Url::parse(local).unwrap(), false));
+        }
+        let dev = Url::parse("http://localhost:1420/").unwrap();
+        assert!(allowed_navigation(&dev, true));
+        assert!(!allowed_navigation(&dev, false));
+        for remote in [
+            "https://example.com",
+            "http://localhost:1421",
+            "http://tauri.localhost.example.com",
+            "http://tauri.localhost:8080",
+            "file:///C:/Windows",
+            "javascript:alert(1)",
+            "http://user@tauri.localhost/",
+        ] {
+            assert!(
+                !allowed_navigation(&Url::parse(remote).unwrap(), true),
+                "{remote}"
+            );
+        }
+    }
 }

@@ -1,7 +1,7 @@
 # MCP reference (`what-is-this mcp`, `what-is-this-mcp`)
 
 Source of truth: `crates/wit-mcp/src/server.rs` and `crates/wit-mcp/src/tools.rs`.
-Verified against the code at v0.1.0.
+Verified against the code at v0.1.1.
 
 Two entry points serve the same four tools:
 

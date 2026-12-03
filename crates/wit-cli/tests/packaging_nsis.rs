@@ -87,6 +87,49 @@ fn postuninstall_hook_deletes_leftover_keys_natively() {
     }
 }
 
+/// A sparse package registered with `-ExternalLocation "$INSTDIR"` makes AppX
+/// create `msix\microsoft.system.package.metadata`; Tauri's own cleanup runs
+/// before POSTUNINSTALL and leaves that tree behind (observed on a live
+/// install). The hook must remove the bundled `msix\` payload recursively
+/// after `menu uninstall` deregistered the package.
+#[test]
+fn postuninstall_hook_removes_the_msix_payload_recursively() {
+    let body = hook_body(&hooks_source(), "NSIS_HOOK_POSTUNINSTALL");
+    assert!(
+        body.contains(r#"RMDir /r "$INSTDIR\msix""#),
+        "POSTUNINSTALL must remove $INSTDIR\\msix recursively (AppX metadata \
+         residue), got: {body}"
+    );
+    // The CLI still runs `menu uninstall` first, in PREUNINSTALL.
+    let pre = hook_body(&hooks_source(), "NSIS_HOOK_PREUNINSTALL");
+    assert!(
+        pre.contains("menu uninstall"),
+        "the package must be deregistered before the msix tree is removed, got: {pre}"
+    );
+}
+
+/// The default installer path is fallback-only: it registers the HKCU verbs
+/// with `--no-top-level` and never requires Developer Mode. The top-level
+/// sparse menu stays an explicit user action (wizard/Settings/`--dev`).
+#[test]
+fn default_install_is_fallback_only_without_developer_mode() {
+    let body = hook_body(&hooks_source(), "NSIS_HOOK_POSTINSTALL");
+    assert!(
+        body.contains("--no-top-level"),
+        "POSTINSTALL must install the fallback only, got: {body}"
+    );
+    for forbidden in [
+        "--dev",
+        "Add-AppxPackage",
+        "AllowDevelopmentWithoutDevLicense",
+    ] {
+        assert!(
+            !body.contains(forbidden),
+            "the default install must not require Developer Mode ({forbidden}), got: {body}"
+        );
+    }
+}
+
 #[test]
 fn tauri_bundle_ships_the_layout_contract_payload() {
     let conf = tauri_conf();
@@ -109,6 +152,7 @@ fn tauri_bundle_ships_the_layout_contract_payload() {
     for target in [
         "what-is-this.exe",
         "what-is-this-mcp.exe",
+        "wit-update-helper.exe",
         "wit-menu-open.exe",
         "WhatIsThis.Menu.dll",
         "msix/AppxManifest.xml",
@@ -136,6 +180,72 @@ fn desktop_resources_stage_the_windowed_launcher() {
     assert!(
         build.contains(r#"("wit-menu-open.exe", "wit-menu-open.exe")"#),
         "build.rs must leave a clean-clone placeholder for the launcher"
+    );
+}
+
+/// The detached Windows locked-file retry helper (`wit-update-helper`) must
+/// ship next to the GUI/CLI/MCP binaries: the updater spawns it from the
+/// install dir to finish an apply after long-lived processes exit.
+#[test]
+fn desktop_resources_stage_the_update_helper() {
+    let script = fs::read_to_string(repo_root().join("apps/desktop/scripts/prepare-resources.mjs"))
+        .expect("prepare-resources.mjs exists");
+    assert!(
+        script.contains(r#"["wit-update-helper.exe", "wit-update-helper.exe"]"#),
+        "prepare-resources.mjs must stage wit-update-helper.exe"
+    );
+    let build = fs::read_to_string(repo_root().join("apps/desktop/src-tauri/build.rs"))
+        .expect("desktop build.rs exists");
+    assert!(
+        build.contains(r#"("wit-update-helper.exe", "wit-update-helper.exe")"#),
+        "build.rs must leave a clean-clone placeholder for the update helper"
+    );
+    let conf = tauri_conf();
+    let resources = conf["bundle"]["resources"]
+        .as_object()
+        .expect("resources object");
+    assert_eq!(
+        resources
+            .get("resources/wit-update-helper.exe")
+            .and_then(Value::as_str),
+        Some("wit-update-helper.exe"),
+        "tauri.conf.json must bundle the update helper next to the GUI"
+    );
+    let readme = fs::read_to_string(repo_root().join("apps/desktop/src-tauri/resources/README.md"))
+        .expect("resources README exists");
+    assert!(
+        readme.contains("wit-update-helper.exe"),
+        "the resources README must list the update helper"
+    );
+}
+
+/// One product version across the workspace crate, the desktop package and
+/// the Tauri bundle; the MSIX identity version (`PACKAGE_VERSION`) is a
+/// separate, deliberately stable package version.
+#[test]
+fn desktop_and_workspace_versions_agree() {
+    let cargo: toml::Value = toml::from_str(
+        &fs::read_to_string(repo_root().join("Cargo.toml")).expect("workspace Cargo.toml exists"),
+    )
+    .expect("workspace Cargo.toml parses");
+    let workspace_version = cargo["workspace"]["package"]["version"]
+        .as_str()
+        .expect("workspace version");
+    let package: Value = serde_json::from_str(
+        &fs::read_to_string(repo_root().join("apps/desktop/package.json"))
+            .expect("package.json exists"),
+    )
+    .expect("package.json parses");
+    let conf = tauri_conf();
+    assert_eq!(
+        package["version"].as_str().expect("package.json version"),
+        workspace_version,
+        "apps/desktop/package.json and the workspace Cargo.toml drifted"
+    );
+    assert_eq!(
+        conf["version"].as_str().expect("tauri version"),
+        workspace_version,
+        "tauri.conf.json and the workspace Cargo.toml drifted"
     );
 }
 
@@ -170,6 +280,7 @@ fn verify_script_checks_the_launcher_and_background_root() {
         .expect("verify-install.ps1 exists");
     for fragment in [
         "wit-menu-open.exe",
+        "wit-update-helper.exe",
         "Directory\\Background",
         "open --provider wit-menu",
         "registered but broken",

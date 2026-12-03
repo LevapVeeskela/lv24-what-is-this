@@ -926,6 +926,71 @@ select {
   color: var(--warning);
 }
 
+/* ---------- update banner ---------- */
+
+.update-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  margin: 0 24px 8px;
+  padding: 8px 14px;
+  font-size: 0.85rem;
+  color: var(--text);
+  background: var(--bg-bubble);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.update-banner-text {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  min-width: 0;
+}
+
+.update-progress {
+  color: var(--text-secondary);
+}
+
+.update-banner .inline-error {
+  flex-basis: 100%;
+}
+
+.update-banner-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.update-install {
+  padding: 4px 14px;
+  font-size: 0.8rem;
+  color: var(--accent-contrast);
+  background: var(--accent);
+  border-color: var(--accent);
+  border-radius: 999px;
+}
+
+.update-install:hover:not(:disabled) {
+  background: var(--accent);
+  opacity: 0.9;
+}
+
+.update-banner-actions .ghost-button {
+  padding: 4px 14px;
+  font-size: 0.8rem;
+}
+
+.update-current,
+.update-result {
+  margin: 0;
+  font-size: 0.85rem;
+  color: var(--text-secondary);
+}
+
 /* ---------- scrollbars ---------- */
 
 ::-webkit-scrollbar {

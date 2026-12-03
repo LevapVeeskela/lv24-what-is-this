@@ -163,5 +163,18 @@
   "wizard.finish": "Finish",
   "wizard.needsPreset": "Pick a provider preset to continue.",
   "wizard.needsBaseUrl": "A base URL is required for custom providers.",
-  "wizard.needsModel": "A model id is required."
+  "wizard.needsModel": "A model id is required.",
+  "update.section": "Updates",
+  "update.current": "Version {version}",
+  "update.check": "Check for updates",
+  "update.checking": "Checking…",
+  "update.title": "Update available",
+  "update.available": "Version {version} ({channel}) is available.",
+  "update.install": "Install and restart",
+  "update.later": "Later",
+  "update.applying": "Downloading and installing…",
+  "update.restarting": "Restarting to finish the update…",
+  "update.applyFailed": "Update failed: {message}",
+  "update.checkFailed": "Update check failed: {message}",
+  "update.upToDate": "You are up to date ({version})."
 }

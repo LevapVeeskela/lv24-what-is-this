@@ -429,11 +429,15 @@ No tray in v1.
 - If the selected provider has no key, the chat opens with an inline error and a Settings
   shortcut instead of failing silently; the menu item stays disabled for that provider.
 - Settings: providers (add/edit/remove/test/key state), default provider and model, context
-  budgets, ignore list, locale, theme, menu registration status, updates (channel, check now,
-  install, rollback).
-- An update banner appears when a newer signed release is available (checked at most once per
-  24 h, shared state with the CLI); Install downloads, verifies, applies and restarts. Locale
-  changes apply live to the UI and the context menu.
+  budgets, ignore list, locale, theme, menu registration status, updates (channel, status,
+  check now, install).
+- An update banner appears when a newer signed release is available (checked at launch, at
+  most once per 24 h, shared state with the CLI; `[update] check = false` and truthy
+  `WIT_NO_UPDATE` suppress it). **Install and restart** downloads the `gui` asset, verifies it,
+  hands the staged archive to the detached helper and exits; on success the helper applies the
+  bundle and relaunches the app. A failed apply leaves the current build in place; failures
+  before handoff are reported in the app, and a helper failure is written to `apply.log` next to
+  the installed binaries. Locale changes apply live to the UI and the context menu.
 - First run: wizard (preset → base URL → key → fetch models → default model → menu install).
 - Errors are shown inline with the provider's HTTP status and message; no secrets in errors.
 
@@ -467,53 +471,75 @@ No privileged components.
 ## 12. Auto-update
 
 The updater mirrors `lv24-brain`'s (`internal/update`): the same signed-manifest, staging,
-atomic-apply and rollback model, ported to Rust and shared by the CLI, the MCP binary and the GUI.
+atomic-apply and rollback model, ported to Rust and shared by the CLI and the GUI (the MCP
+binary ships inside both archives).
 
 - **Channels:** `stable` (default) and `beta`; `[update] channel`, `update --channel beta`.
   Release selection is by semantic version, never upload time.
 - **Source:** GitHub Releases of the public repository. Each release carries `release.json` and
   `release.json.sig` next to the assets.
 - **Assets:** each manifest entry is `{kind, os, arch, name, url, sha256}` with `kind` one of
-  `cli` (CLI + MCP archive), `gui` (zip with `WhatIsThis.exe`, `WhatIsThis.Menu.dll` and the CLI
-  binaries) or `msix` (signed sparse identity package; Windows only, optional until a certificate
-  exists). Only `https://` URLs; manifest and response sizes capped; downloads capped at 256 MiB.
+  `cli` (CLI + MCP archive), `gui` (flat Windows zip with `WhatIsThis.exe`,
+  `WhatIsThis.Menu.dll`, `what-is-this.exe`, `what-is-this-mcp.exe`,
+  `wit-menu-open.exe` and `wit-update-helper.exe`; `GUI_ASSET_FILES` is the required set) or
+  `msix` (signed sparse identity package; Windows only, optional until a certificate exists).
+  The updater selects `gui` for the desktop app (`Updater::with_asset_kind` with
+  `AssetKind::Gui`) and `cli` for a CLI-only install. Only `https://` URLs; manifest and
+  response sizes capped; downloads capped at 256 MiB.
 - **Manifest:** `version`, `channel`, `min_config_version`, `published_at`, `assets`. The
   version must equal the Git tag and the channel must match the GitHub prerelease flag.
 - **Signature:** Ed25519 over `lv24-what-is-this release manifest v1\n` + the exact
   `release.json` bytes. Public keys are embedded in the binary (`trustedReleaseKeys`); several
-  keys allow rotation. Unsigned, untrusted-key or tampered releases are skipped; a build with no
-  embedded key refuses to update. Verification is a `cargo run -p wit-release-tools -- sign`
+  keys allow rotation. Unsigned, untrusted-key or tampered releases are never applied; a newer
+  broken release is an error even when an older valid one exists, and a build with no embedded key
+  refuses to update. Verification is a `cargo run -p wit-release-tools -- sign`
   maintainer step with an offline key, stored as the `WIT_RELEASE_SIGNING_KEY` Actions secret.
 - **Staging:** `%LOCALAPPDATA%\LV24\WhatIsThis\updates` on Windows,
   `~/Library/Caches/by.lv24.what-is-this/updates` on macOS,
-  `$XDG_CACHE_HOME/what-is-this/updates` on Linux; override `WIT_UPDATE_DIR`. Only the applied
-  artifact is kept after a successful update.
+  `$XDG_CACHE_HOME/what-is-this/updates` on Linux; override `WIT_UPDATE_DIR`. The CLI prunes
+  older staged versions after a successful apply; the desktop path leaves the staged archive in
+  place for retry/diagnostics.
 - **Apply:** verify SHA-256 from the signed manifest, stage, then replace atomically. Previous
   files stay next to the executable (`WhatIsThis.exe.previous`, `WhatIsThis.Menu.dll.previous`,
   `what-is-this.exe.previous`). On Windows a running image cannot be overwritten but can be
-  renamed: rename the current file, move the new one into place at once, and let a detached helper
-  retry for up to 120 s if a long-lived process (MCP server, surrogate) holds the file. Failed
-  replacement leaves the current build untouched.
-- **MSIX after update:** once binaries are replaced, the updater re-registers the signed sparse
-  package from the `msix` asset with `Add-AppxPackage -ExternalLocation` (package version is
-  bumped per release; identity and CLSID stay stable). A missing or unsigned MSIX is a warning,
-  not a failed update; the registry fallback and binaries stay current regardless.
-- **Rollback:** `what-is-this update --rollback` restores the `.previous` files (and re-registers
-  the previous MSIX when available), keeping the copy for retries.
+  renamed: rename the current file, move the new one into place at once, and let the detached
+  `wit-update-helper.exe` retry for up to 120 s if a long-lived process (MCP server, Explorer
+  surrogate, the GUI itself) holds the file. For a desktop install the app stages the archive
+  and exits; the helper retries the apply while that process exits, then applies the bundle,
+  refreshes the registry fallback (`menu install --no-top-level`) and relaunches the GUI on
+  success. A failed or
+  timed-out replacement is rolled back: the current build stays in place, no file from the new
+  release remains installed, the failure is written to `apply.log` next to the installed
+  binaries and the GUI is not relaunched.
+- **MSIX after update:** not part of this release. The updater ships binaries only and does not
+  re-register a signed sparse package after an update; `Add-AppxPackage -ExternalLocation`
+  re-registration waits on the owner's code-signing certificate. A missing `msix` asset is not
+  a failed update; the registry fallback and binaries stay current.
+- **Rollback:** `what-is-this update --rollback` restores the `.previous` files, keeping the copy
+  for retries. A signed MSIX is neither rolled back nor re-registered.
 - **Checks:** `update --check` reports only; `update --yes` downloads, verifies and applies;
   plain `update` behaves like `--check`. The CLI runs a daily **notify-only** check before
   ordinary commands (never for `mcp`, `help`, `version`, `update`): at most one GitHub lookup per
   24 h, 3 s timeout, single-flight lock shared with the GUI, 30 min backoff after a failure,
   state in `last-check.json`; it never changes the exit code. The GUI checks at launch under the
-  same lock and shows the banner from §10.
+  same lock, shows the banner from §10, applies the `gui` asset on **Install and restart** and
+  relaunches the app.
+- **Config compatibility:** `min_config_version` names the config schema the release expects. It
+  is a hard gate: a release that expects a newer schema than the running build supports is
+  refused before download/staging (`update --yes` exits `3`, the GUI refuses at staging with a
+  message naming both versions). The updater never rewrites `config.toml`.
 - **Opt-out:** truthy `WIT_NO_UPDATE` (`1`, `true`, `yes`, `on`) and `[update] check = false`
-  suppress the background check; an explicit `update` still runs. GitHub rate limit: token from
+  suppress the CLI daily check and the desktop launch check; an explicit `update` still runs.
+  GitHub rate limit: token from
   `WIT_GITHUB_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN` or the `github/token` keychain entry, resolved
   only for API calls and never sent to asset downloads.
-- **Release pipeline:** `.github/workflows/release.yml` runs on `v*` tags, builds the per-OS/arch
-  assets, writes `checksums.txt`, generates and signs `release.json`, and publishes an immutable
-  release. Only free GitHub-hosted runners and Releases storage are used. No server component
-  exists, so there is no server auto-update.
+- **Release pipeline:** `.github/workflows/release.yml` runs on `v*` tags, checks that the tag
+  equals the workspace `Cargo.toml` version and the desktop `tauri.conf.json` version (a
+  mismatch fails before building, so a mistag cannot produce a permanent update loop), builds
+  the per-OS/arch `cli` archives and the Windows `gui` bundle,
+  writes `checksums.txt`, generates and signs a `release.json` carrying both kinds, and publishes
+  an immutable release. Only free GitHub-hosted runners and Releases storage are used. No server
+  component exists, so there is no server auto-update.
 
 ## 13. Security and dependency policy
 
@@ -603,7 +629,8 @@ atomic-apply and rollback model, ported to Rust and shared by the CLI, the MCP b
 - Model lists cached for 24 h; the menu label never does network IO.
 - Signed auto-update mirrors lv24-brain: GitHub Releases, Ed25519-signed `release.json`,
   stable/beta channels, staged apply, rollback, daily notify-only check, `WIT_NO_UPDATE`
-  opt-out, MSIX re-registered after an update.
+  opt-out, `cli` and `gui` assets. Signed MSIX re-registration after an update is deferred
+  until a code-signing certificate exists.
 - No chat persistence and no telemetry in v1.
 - Windows v1, macOS and Linux in later phases; Tauri NSIS per-user installer.
 - UI and menu locales en, ru, zh-CN in v1 (keyed i18n, OS detection + override); English docs

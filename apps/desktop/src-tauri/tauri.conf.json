@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "What is this",
   "mainBinaryName": "WhatIsThis",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "identifier": "by.lv24.whatisthis",
   "build": {
     "beforeDevCommand": "pnpm dev",
@@ -43,6 +43,7 @@
     "resources": {
       "resources/what-is-this.exe": "what-is-this.exe",
       "resources/what-is-this-mcp.exe": "what-is-this-mcp.exe",
+      "resources/wit-update-helper.exe": "wit-update-helper.exe",
       "resources/wit-menu-open.exe": "wit-menu-open.exe",
       "resources/WhatIsThis.Menu.dll": "WhatIsThis.Menu.dll",
       "../../../packaging/windows/msix/AppxManifest.xml": "msix/AppxManifest.xml",

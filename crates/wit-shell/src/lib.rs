@@ -59,9 +59,10 @@ pub const PACKAGE_NAME: &str = "LV24.WhatIsThis";
 /// Do not bump this unless the installer/release flow requires it: a signed
 /// package cannot be re-registered under the same identity with a lower
 /// version (`0x80073CF9`), and the dev `-Register` path has the same
-/// constraint. The workspace/Tauri app version (`0.1.0`) is a separate
-/// product version and is not the MSIX package version. `menu-cache.json`'s
-/// `version` is the cache schema version ([`wit_contract::menu`]), not this.
+/// constraint. The workspace/Tauri app version (`[workspace.package]` in
+/// `Cargo.toml`, mirrored in `tauri.conf.json`) is a separate product version
+/// and is not the MSIX package version. `menu-cache.json`'s `version` is the
+/// cache schema version ([`wit_contract::menu`]), not this.
 pub const PACKAGE_VERSION: &str = "1.0.0.0";
 
 /// Legacy `wit_menu.dll` build output, renamed into the external location.

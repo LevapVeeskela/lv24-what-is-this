@@ -42,6 +42,8 @@ import type {
 import { APP_EVENTS } from "./api/events";
 import type { AppStateDto, ModelInfoDto, PendingView } from "./api/state";
 import { saveSettings, settingsFromDto } from "./api/settings";
+import { applyUpdate, updateStatus } from "./api/update";
+import type { UpdateCheckDto } from "./api/update";
 import { Composer } from "./components/Composer";
 import type { ContextSummary } from "./components/ContextBar";
 import { isNearBottom } from "./components/autoscroll";
@@ -52,6 +54,7 @@ import { MessageList } from "./components/MessageList";
 import type { ReasoningView } from "./components/MessageList";
 import { Settings } from "./components/Settings";
 import { Sidebar } from "./components/Sidebar";
+import { UpdateBanner } from "./components/UpdateBanner";
 import { Wizard } from "./components/Wizard";
 import { resolveLocale, translate } from "./i18n";
 import { resolveTheme } from "./api/validation";
@@ -137,6 +140,16 @@ export function App() {
   const [turnDuration, setTurnDuration] = useState<number | null>(null);
   /** False once the user scrolls away from the bottom of the transcript. */
   const [atBottom, setAtBottom] = useState(true);
+  /** Last known update check result (persisted state on mount, events later). */
+  const [update, setUpdate] = useState<UpdateCheckDto | null>(null);
+  /** Download/stage in flight for the GUI archive. */
+  const [updateApplying, setUpdateApplying] = useState(false);
+  /** Helper spawned; the backend exits and relaunches shortly. */
+  const [updateRestarting, setUpdateRestarting] = useState(false);
+  /** Secret-free failure of the last apply attempt. */
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  /** Version dismissed with "Later" for this session (a newer one re-shows). */
+  const [dismissedUpdate, setDismissedUpdate] = useState<string | null>(null);
 
   const activeRequestId = useRef<string | null>(null);
   /** Session epoch of the newest prepare/replacement applied or observed.
@@ -520,6 +533,21 @@ export function App() {
         listen<AppErrorPayload>(APP_EVENTS.appError, (event) => {
           setNotice(event.payload.message);
         }),
+        listen<UpdateCheckDto>(APP_EVENTS.updateAvailable, (event) => {
+          // Background launch check found a newer signed release. Errors are
+          // not bannered here: they stay in Settings/status and never nag.
+          if (event.payload?.available != null) {
+            setUpdate({
+              current: event.payload.current,
+              available: event.payload.available,
+              error: null,
+            });
+          }
+        }),
+        listen(APP_EVENTS.updateApplying, () => {
+          setUpdateApplying(false);
+          setUpdateRestarting(true);
+        }),
         listen(APP_EVENTS.secondInstance, () => undefined),
       ]);
       if (cancelled) {
@@ -534,6 +562,28 @@ export function App() {
       unlistens.forEach((unlisten) => unlisten());
     };
   }, [handleIncomingRequest]);
+
+  // Recover the last known update state once on mount: the backend may have
+  // finished its launch check before this webview registered its listener.
+  // This is a state read, not a network check, and failures stay silent.
+  useEffect(() => {
+    let cancelled = false;
+    void updateStatus()
+      .then((status) => {
+        if (cancelled || status === null || status === undefined) {
+          return;
+        }
+        setUpdate({
+          current: status.current,
+          available: status.available ?? null,
+          error: status.error ?? null,
+        });
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Model list follows the active provider.
   useEffect(() => {
@@ -790,6 +840,32 @@ export function App() {
   const dismissNotice = useCallback(() => setNotice(null), []);
   const dismissChatError = useCallback(() => dispatch({ type: "clearError" }), []);
 
+  /** Stage the signed GUI archive and hand off to the update helper. The
+   * backend exits shortly after; the helper replaces the images and relaunches. */
+  const installUpdate = useCallback(() => {
+    if (update === null || update.available === null) {
+      return;
+    }
+    setUpdateApplying(true);
+    setUpdateError(null);
+    void applyUpdate()
+      .then(() => {
+        setUpdateApplying(false);
+        setUpdateRestarting(true);
+      })
+      .catch((err: unknown) => {
+        setUpdateApplying(false);
+        setUpdateError(err instanceof Error ? err.message : String(err));
+      });
+  }, [update]);
+
+  /** "Later" hides this version for the session; a newer release re-shows it. */
+  const laterUpdate = useCallback(() => {
+    if (update !== null && update.available !== null) {
+      setDismissedUpdate(update.available.version);
+    }
+  }, [update]);
+
   const applyState = useCallback((dto: AppStateDto) => {
     setState({ ...dto, pendingView: null });
     setLocaleChoice(
@@ -912,6 +988,19 @@ export function App() {
           onRefreshModels={refreshModels}
           onLocaleChange={changeLocale}
         />
+        {update !== null &&
+          update.available !== null &&
+          update.available.version !== dismissedUpdate && (
+            <UpdateBanner
+              t={t}
+              available={update.available}
+              applying={updateApplying}
+              restarting={updateRestarting}
+              error={updateError}
+              onInstall={installUpdate}
+              onLater={laterUpdate}
+            />
+          )}
         {state.loadError !== null && (
           <p className="inline-error degraded-note" role="alert">
             {t("app.degraded", { message: state.loadError })}

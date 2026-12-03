@@ -163,5 +163,18 @@
   "wizard.finish": "完成",
   "wizard.needsPreset": "请先选择服务商预设。",
   "wizard.needsBaseUrl": "自定义服务商需要基础 URL。",
-  "wizard.needsModel": "需要模型 id。"
+  "wizard.needsModel": "需要模型 id。",
+  "update.section": "更新",
+  "update.current": "版本 {version}",
+  "update.check": "检查更新",
+  "update.checking": "正在检查…",
+  "update.title": "有可用更新",
+  "update.available": "版本 {version}（{channel}）可用。",
+  "update.install": "安装并重启",
+  "update.later": "稍后",
+  "update.applying": "正在下载并安装…",
+  "update.restarting": "正在重启以完成更新…",
+  "update.applyFailed": "更新失败：{message}",
+  "update.checkFailed": "检查更新失败：{message}",
+  "update.upToDate": "已是最新版本（{version}）。"
 }

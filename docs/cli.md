@@ -1,7 +1,7 @@
 # CLI reference (`what-is-this`)
 
 Source of truth: `crates/wit-cli/src/cli.rs` and `crates/wit-cli/src/commands/`.
-Verified against `--help` output and the code at v0.1.0.
+Verified against `--help` output and the code at v0.1.1.
 
 Global option (every command): `--config <FILE>` — use this config file instead of
 discovery. Precedence: `--config <FILE>` > `WIT_CONFIG_DIR` (`<dir>/config.toml`,
@@ -311,16 +311,23 @@ what-is-this update [--check | --yes | --rollback] [--channel stable|beta]
   `current:`, `channel:`, then `update available: X (channel)` plus a hint to run
   `what-is-this update --yes`, or `up to date: X (channel)`. Exit `0` in both
   cases. A release newer than the running build that cannot be verified (no
-  `release.json`, unsigned, tampered, missing platform asset) is an error, not
-  "up to date", even when an older valid release exists.
+  `release.json`, unsigned, tampered, missing the `cli` asset for this platform)
+  is an error, not "up to date", even when an older valid release exists.
 - `--yes` downloads the platform CLI archive, verifies the SHA-256 from the
   signed manifest, unpacks it and atomically replaces the binaries next to the
   running executable. stdout adds `downloaded:`, one `applied:` line per file
   and `update applied: X (restart running instances to use it)`. The replaced
   files stay as `<name>.previous`.
+  The CLI applies this archive in-process; it does not spawn the desktop
+  `wit-update-helper.exe`. A file held by a long-lived process (for example a
+  running `what-is-this-mcp.exe`) can therefore fail the apply: the current
+  build is restored and the command exits `1` (local I/O). On a desktop install
+  use the app's update banner, which uses the detached helper and updates the
+  GUI bundle.
 - `--rollback` restores every `<name>.previous` file next to the running
-  executable and keeps the backups for retries. Works even in a build with no
-  embedded release key. It takes the same per-install `apply.lock` as `--yes`.
+  executable and keeps the backups for retries. It is local-only and does not
+  contact GitHub or verify a manifest. It takes the same per-install `apply.lock`
+  as `--yes`.
 - `--channel` overrides `[update] channel`. `--check`, `--yes` and
   `--rollback` are mutually exclusive (clap usage error, exit `2`).
 - Apply and rollback are serialised by `apply.lock` next to the installed
@@ -329,15 +336,15 @@ what-is-this update [--check | --yes | --rollback] [--channel stable|beta]
   `update: another update is already being applied in <install dir>`; a lock
   older than 6 hours is treated as abandoned and taken over once.
 - Exit codes: `3` for a missing/untrusted key, an invalid or tampered
-  manifest, a checksum mismatch, a missing platform asset, an unknown channel,
-  the per-install apply lock being held by another updater, or no `.previous`
-  files to roll back to; `4` for GitHub transport failures (offline, rate
-  limit, HTTP error); `1` for local I/O. A successful check that finds an
-  update (without `--yes`) still exits `0`.
-- This build embeds the placeholder `TRUSTED_RELEASE_KEYS = &[]`: until a
-  release key is embedded, every check refuses with
-  `update: this build has no trusted release keys; reinstall from a signed release`.
-  See `docs/release-signing.md`.
+  manifest, a checksum mismatch, a missing `cli` asset for this platform, an
+  unknown channel, a release that requires a newer config schema
+  (`min_config_version`) when applying, the per-install apply lock being held by
+  another updater, or no `.previous` files to roll back to; `4` for GitHub
+  transport failures (offline, rate limit, HTTP error); `1` for local I/O. A
+  successful check that finds an update (without `--yes`) still exits `0`.
+- This build embeds the release public key in `TRUSTED_RELEASE_KEYS`; checks
+  and applies trust only manifests signed by an embedded key. See
+  `docs/release-signing.md`.
 - The background check runs before ordinary commands (`setup`, `config`,
   `providers`, `doctor`, `ask`) at most once per 24 h, with a 3 s timeout, a
   30 min backoff after a failure, a single-flight lock shared with the GUI, and

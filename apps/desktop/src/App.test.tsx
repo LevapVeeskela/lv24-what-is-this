@@ -8,6 +8,7 @@ import { App } from "./App";
 import { APP_EVENTS } from "./api/events";
 import type { AppStateDto, ModelInfoDto, ProviderDto } from "./api/state";
 import type { PresetDto } from "./api/settings";
+import type { UpdateStatusDto } from "./api/update";
 
 const provider: ProviderDto = {
   id: "p",
@@ -100,6 +101,7 @@ interface Backend {
   resolveSwitch: Array<(info: unknown) => void>;
   rejectSwitch: Array<(err: unknown) => void>;
   setupCalls: Array<Record<string, unknown>>;
+  updateApplyCalls: number;
 }
 
 interface BackendOptions {
@@ -110,6 +112,10 @@ interface BackendOptions {
   deferSave?: boolean;
   deferSwitch?: boolean;
   setupWarning?: string | null;
+  /** `update_status` payload; defaults to "up to date". */
+  update?: UpdateStatusDto;
+  /** When set, `update_apply` rejects with this secret-free message. */
+  updateApplyError?: string;
 }
 
 function mockBackend(state: AppStateDto, options: BackendOptions = {}): Backend {
@@ -126,6 +132,7 @@ function mockBackend(state: AppStateDto, options: BackendOptions = {}): Backend 
     resolveSwitch: [],
     rejectSwitch: [],
     setupCalls: [],
+    updateApplyCalls: 0,
   };
   mockIPC(
     (cmd, args) => {
@@ -178,6 +185,29 @@ function mockBackend(state: AppStateDto, options: BackendOptions = {}): Backend 
       if (cmd === "setup_complete") {
         backend.setupCalls.push(args as Record<string, unknown>);
         return { state: backend.state, menuWarning: options.setupWarning ?? null };
+      }
+      if (cmd === "update_status") {
+        return (
+          options.update ?? {
+            current: backend.state.version,
+            available: null,
+            error: null,
+            channel: "stable",
+            checking: false,
+            disabled: false,
+            lastCheckedAt: null,
+          }
+        );
+      }
+      if (cmd === "update_apply") {
+        backend.updateApplyCalls += 1;
+        if (options.updateApplyError !== undefined) {
+          return Promise.reject(new Error(options.updateApplyError));
+        }
+        return {
+          started: true,
+          version: options.update?.available?.version ?? "0.2.0",
+        };
       }
       return undefined;
     },
@@ -451,5 +481,72 @@ describe("App session replacement", () => {
 
     await user.click(screen.getByRole("button", { name: "Open Settings" }));
     expect(await screen.findByRole("heading", { name: "Settings" })).toBeDefined();
+  });
+});
+
+describe("App update banner", () => {
+  const update = (overrides: Partial<UpdateStatusDto> = {}): UpdateStatusDto => ({
+    current: "0.1.1",
+    available: { version: "0.2.0", channel: "stable" },
+    error: null,
+    channel: "stable",
+    checking: false,
+    disabled: false,
+    lastCheckedAt: 1_700_000_000,
+    ...overrides,
+  });
+
+  it("shows the newer version and channel, and Later hides it for the session", async () => {
+    mockBackend(dto(), { update: update() });
+    render(<App />);
+    const banner = await screen.findByTestId("update-banner");
+    expect(banner.textContent).toContain("Version 0.2.0 (stable) is available.");
+
+    const user = userEvent.setup();
+    await user.click(screen.getByTestId("update-later"));
+    await waitFor(() => expect(screen.queryByTestId("update-banner")).toBeNull());
+  });
+
+  it("installs through the helper and shows the restarting state", async () => {
+    const backend = mockBackend(dto(), { update: update() });
+    render(<App />);
+    const user = userEvent.setup();
+    await screen.findByTestId("update-banner");
+    await user.click(screen.getByTestId("update-install"));
+    expect(await screen.findByText("Restarting to finish the update…")).toBeDefined();
+    expect(backend.updateApplyCalls).toBe(1);
+  });
+
+  it("keeps the banner and shows a clear error when the helper is missing", async () => {
+    mockBackend(dto(), {
+      update: update(),
+      updateApplyError:
+        "update: wit-update-helper.exe is missing next to the app (C:\\app); reinstall from a signed release",
+    });
+    render(<App />);
+    const user = userEvent.setup();
+    await screen.findByTestId("update-banner");
+    await user.click(screen.getByTestId("update-install"));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Update failed:");
+    expect(alert.textContent).toContain("wit-update-helper.exe");
+    expect(screen.getByTestId("update-banner")).toBeDefined();
+    expect((screen.getByTestId("update-install") as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("shows a background check result from the update event", async () => {
+    mockBackend(dto());
+    render(<App />);
+    await screen.findByText("Ask about the selected files.");
+    await flushEffectQueue();
+    await act(async () => {
+      await emit(APP_EVENTS.updateAvailable, {
+        current: "0.1.1",
+        available: { version: "0.3.0", channel: "beta" },
+        error: null,
+      });
+    });
+    const banner = await screen.findByTestId("update-banner");
+    expect(banner.textContent).toContain("Version 0.3.0 (beta) is available.");
   });
 });
