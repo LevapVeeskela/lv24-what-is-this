@@ -162,7 +162,7 @@ handshake mode; "Modern" = the new mode. Modern must be explicitly selected; leg
 - [ ] Unit/fixture: full modern lifecycle happy path against a loopback mock; asserts request order, headers, body types and close semantics decided in §4.
 - [ ] Negative fixtures: unsupported revision, missing/invalid session header, unexpected response ID, server-initiated request, redirect, non-2xx, wrong content type, oversized body, stream without response, timeout.
 - [ ] Isolation fixtures: modern mode never falls back to legacy, legacy never upgrades to modern, and a disabled server is never contacted.
-- [ ] Opt-in live test against a real SDK build that implements the confirmed modern revision (separate ignored test; no credentials; process killed and awaited).
+- [x] Opt-in live test against a real SDK build that implements the confirmed modern revision (separate ignored test; no credentials; process killed and awaited).
 - [ ] Existing `session_json_discovery_and_sse_call` DELETE-count and 202 assertions updated only if §4 changes them, with the reason recorded.
 - [ ] `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` pass (AGENTS.md DoD).
 
@@ -210,3 +210,29 @@ legacy fixture retains its original lifecycle and DELETE assertions.
 ## Subsequent OAuth integration
 
 The historical OAuth gaps above have been narrowed by the explicit desktop OAuth subset described in [MCP host](mcp-host.md#explicit-desktop-mcp-oauth). This does not establish full modern SDK or live-provider interoperability.
+
+## Published modern SDK interoperability (2026-12-03)
+
+The published @modelcontextprotocol/server 2.4.0 package (core 2.4.0,
+zod 4.3.6) is pinned with integrity hashes in
+scripts/fixtures/mcp-modern-sdk/package-lock.json. The opt-in
+live_modern_sdk_json_and_sse integration test uses actual createMcpHandler
+instances in modern-only mode, one JSON endpoint and one SSE endpoint.
+The fixture binds an ephemeral IPv4 loopback port and requires a fixed
+synthetic bearer. The client refuses the unauthenticated endpoint, then
+discovers, lists and calls a read-only echo tool with modern method/name
+and version headers, without session IDs or legacy initialization.
+Both response modes passed on Windows. The fixture is stopped and awaited.
+This is interoperability for the implemented tools subset, not support
+for MRTR, subscriptions, every extension, or a live OAuth provider.
+
+Reproduction (copy the fixture to an isolated directory before npm ci):
+
+    npm ci --ignore-scripts --no-audit --no-fund
+    $env:WIT_LIVE_MODERN_MCP_SDK = "<absolute isolated fixture directory>"
+    $env:WIT_LIVE_MODERN_NODE = (Get-Command node.exe).Source
+    $env:WIT_LIVE_MODERN_MCP_BEARER = "wit-modern-sdk-fixture"
+    cargo test -p wit-core --test live_modern_sdk -- --ignored --nocapture
+
+Run cargo from the repository root. The value above is a synthetic fixture,
+not an account credential. No SDK package is added to the production app.

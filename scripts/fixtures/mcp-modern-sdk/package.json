@@ -1,0 +1,1 @@
+{"name":"wit-modern-sdk-fixture","version":"1.0.0","private":true,"type":"module","dependencies":{"@modelcontextprotocol/server":"2.4.0","zod":"4.3.6"}}
