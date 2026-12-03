@@ -10,6 +10,7 @@ pub mod context;
 pub mod error;
 pub mod locale;
 pub mod managed_mcp;
+pub mod managed_voice;
 pub mod mcp_host;
 pub mod mcp_oauth;
 pub mod mcp_oauth_authorization;

@@ -1,7 +1,6 @@
 # Voice input and read-aloud
 
-Available on the MCP assistant development branch, not in the published
-v0.1.2 release.
+Development implementation; managed mode is not in the published v0.1.2 release.
 
 ## Speech to text (STT)
 
@@ -10,10 +9,9 @@ panel beside the chat input, enable local transcription, enter the service
 endpoint and choose Auto, English, Russian or Chinese. Save the configuration
 before recording. The default endpoint is http://127.0.0.1:3792/transcribe.
 
-Run a trusted, compatible local voice-api service separately. In the LV24
+For external mode, run a trusted, compatible local voice-api service separately. In the LV24
 source tree, see voice-api/README.md and its requirements/Dockerfile for the
-faster-whisper service and model setup. The app does not install or launch
-Whisper, download speech models, or send audio to lv24.by. A remote public URL,
+faster-whisper service and model setup. External mode does not install or launch Whisper or download speech models. Neither mode sends audio to lv24.by. A remote public URL,
 hostname, userinfo, query and fragment are refused. Only explicit loopback IP
 addresses and /transcribe or /api/voice/transcribe are supported.
 
@@ -123,3 +121,75 @@ The helper's -PrepareOnly path was tested using the previously prepared
 isolated runtime and cached Whisper Small model. The original live STT
 test established actual English transcription; this readiness check is
 not a new physical microphone or TTS playback test.
+
+## Managed local Whisper (Windows x64)
+
+Select **Managed local Whisper**, enable local transcription and save. Use
+**Check engine status**, then **Install engine** and confirm the download.
+The installer needs a trusted uv executable on PATH (Python 3.12 is acquired
+if absent); it creates a user-owned, versioned cache environment. It uses
+the embedded hash-locked Windows x64 wheel requirements and the exact
+Systran/faster-whisper-small snapshot, revision
+2ec96c5472da50d38d40c0cfe0602af2e94b4c8a. The four model files are verified
+before loading. The model download is about 486 MB; Python, wheels and caches
+require additional storage. No global packages are installed. Installation
+does not start recording or change the saved settings.
+
+Choose **Start engine** after installation. The persistent CPU INT8 worker
+uses four threads and private stdin/stdout pipes. There is no listening
+socket or audio file, no cloud STT and no model download during inference.
+The app accepts only bounded, known recording formats. Recordings are
+decoded in memory, limited to 90 seconds of decoded samples, and the same
+60-second UI / 120-second inference limits apply. An error, cancellation
+or malformed response discards the worker; check status and start again.
+Stop explicitly, disable voice or switch to external service to release
+the owned worker. A Windows pipe watcher exits when the parent pipe closes,
+including while native inference is running. External services are not
+stopped by these actions.
+
+The runtime cache lives under AppPaths.cache_dir/managed-voice; the
+versioned environment is separated from the shared Python/wheel/model
+cache. Interrupted installations lack the completion marker and can be
+retried explicitly. The runtime and uv must be trusted; this is not an
+OS sandbox. No GPU backend, automatic uv installation, physical mic
+quality or actual multilingual recognition claims are made.
+
+The opt-in test uses an isolated root and a synthetic WAV (no user audio):
+
+    $env:WIT_MANAGED_VOICE_TEST_ROOT = "<isolated test directory>"
+    $env:WIT_LIVE_STT_WAV = "<synthetic WAV saying This is a local test of the assistant>"
+    cargo test -p wit-core --lib live_managed_voice -- --ignored --nocapture
+
+The external loopback Voice API and setup_local_voice.ps1 remain supported.
+
+### Managed voice acceptance (Windows, 2026-12-03)
+
+An isolated installation using the committed wheel lock and pinned model
+snapshot completed successfully. The first startup experiment revealed a
+Windows stdin lock conflict during native module import; the final worker
+uses nonblocking PeekNamedPipe polling before reading available bytes.
+The live Rust opt-in test installed/validated the runtime, started the real
+worker, recognized the synthetic English WAV (2333 ms inference), and
+stopped it. No orphan worker remained.
+
+The production WhatIsThis.exe was built with Tauri, not the Vite dev server.
+The native WebView2 test then fed actual synthetic WebM/Opus audio through
+MediaRecorder's test double, the production UI, real Tauri IPC, Rust and
+the pinned Whisper worker. It observed the transcript in the editable
+draft, zero HTTP audio uploads, zero model requests, one microphone-track
+release and successful explicit stop. Layout checks passed at 640, 760,
+900 and 1200 CSS pixels. This is not a physical microphone or multilingual
+quality test.
+
+Reproduce with the already prepared isolated test root named
+wit-managed-voice-e2e-<suffix>, a synthetic WebM/Opus encoding of the
+same English sample, and the production binary:
+
+    $env:WIT_TEST_MANAGED_VOICE = "1"
+    $env:WIT_TEST_PRODUCTION = "1"
+    $env:WIT_TEST_MANAGED_VOICE_CACHE = "<isolated root>/cache"
+    $env:WIT_TEST_MANAGED_VOICE_WEBM = "<synthetic WebM file>"
+    node scripts/capture_desktop_docs.mjs target/release/WhatIsThis.exe <isolated screenshots directory>
+
+The test refuses roots with an existing config.toml, voice.json or mcp.json
+and uses the prepared cache directly, not a junction or a relocated venv.

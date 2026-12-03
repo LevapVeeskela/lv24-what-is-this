@@ -84,3 +84,70 @@ describe("Voice input",()=>{
     expect(onSend).not.toHaveBeenCalled();
   });
 });
+
+describe("Managed voice lifecycle",()=>{
+  it("requires explicit status, install approval and start before recording; stops only managed engine",async()=>{
+    const managed={...cfg,managed:true};
+    let status={supported:true,installerAvailable:true,installed:false,running:false};
+    const calls=vi.fn();
+    const gum=vi.fn();
+    Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUserMedia:gum}});
+    mockIPC((cmd,args)=>{
+      calls(cmd,args);
+      if(cmd==="voice_get")return managed;
+      if(cmd==="voice_engine_status")return status;
+      if(cmd==="voice_engine_install"){status={...status,installed:true};return status;}
+      if(cmd==="voice_engine_start"){status={...status,running:true};return status;}
+      if(cmd==="voice_engine_stop"){status={...status,running:false};return status;}
+      throw Error("unexpected "+cmd);
+    });
+    render(<Composer t={t} streaming={false} disabled={false} onSend={()=>undefined} onStop={()=>undefined} voiceScope="managed"/>);
+    fireEvent.click(screen.getByRole("button",{name:"voice.input"}));
+    const record=await screen.findByRole("button",{name:"voice.record"}) as HTMLButtonElement;
+    expect(record.disabled).toBe(true);
+    expect(calls.mock.calls.map(c=>c[0])).toEqual(["voice_get"]);
+    fireEvent.click(screen.getByRole("button",{name:"voice.engineStatus"}));
+    await screen.findByText("voice.engineMissing");
+    fireEvent.click(screen.getByRole("button",{name:"voice.engineInstall"}));
+    expect(calls.mock.calls.map(c=>c[0])).toEqual(["voice_get","voice_engine_status"]);
+    fireEvent.click(screen.getByRole("button",{name:"voice.engineConfirm"}));
+    await screen.findByText("voice.engineInstalled");
+    expect(record.disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button",{name:"voice.engineStart"}));
+    await screen.findByText("voice.engineRunning");
+    expect(record.disabled).toBe(false);
+    fireEvent.click(screen.getByRole("button",{name:"voice.engineStop"}));
+    await screen.findByText("voice.engineInstalled");
+    expect(record.disabled).toBe(true);
+    expect(gum).not.toHaveBeenCalled();
+    expect(calls.mock.calls.map(c=>c[0])).toEqual(["voice_get","voice_engine_status","voice_engine_install","voice_engine_start","voice_engine_stop"]);
+    expect(calls.mock.calls[2]?.[1]).toMatchObject({expected:managed,requestId:expect.any(String)});
+  });
+
+  it("cancel installation uses the exact operation ID and ignores late completion",async()=>{
+    const managed={...cfg,managed:true};
+    const status={supported:true,installerAvailable:true,installed:false,running:false};
+    const calls=vi.fn();
+    let resolveInstall:(v:unknown)=>void=()=>undefined;
+    mockIPC((cmd,args)=>{
+      calls(cmd,args);
+      if(cmd==="voice_get")return managed;
+      if(cmd==="voice_engine_status")return status;
+      if(cmd==="voice_engine_install")return new Promise(resolve=>{resolveInstall=resolve;});
+      if(cmd==="voice_cancel")return undefined;
+      throw Error("unexpected "+cmd);
+    });
+    render(<Composer t={t} streaming={false} disabled={false} onSend={()=>undefined} onStop={()=>undefined} voiceScope="managed"/>);
+    fireEvent.click(screen.getByRole("button",{name:"voice.input"}));
+    fireEvent.click(await screen.findByRole("button",{name:"voice.engineStatus"}));
+    await screen.findByText("voice.engineMissing");
+    fireEvent.click(screen.getByRole("button",{name:"voice.engineInstall"}));
+    fireEvent.click(screen.getByRole("button",{name:"voice.engineConfirm"}));
+    fireEvent.click(await screen.findByRole("button",{name:"voice.cancel"}));
+    await act(async()=>resolveInstall({...status,installed:true}));
+    expect(screen.queryByText("voice.engineInstalled")).toBeNull();
+    const install=calls.mock.calls.find(c=>c[0]==="voice_engine_install")?.[1] as {requestId:string}|undefined;
+    expect(install?.requestId).toBeTruthy();
+    expect(calls.mock.calls.find(c=>c[0]==="voice_cancel")?.[1]).toEqual({requestId:install?.requestId});
+  });
+});

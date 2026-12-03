@@ -1043,3 +1043,31 @@ Reference: https://modelcontextprotocol.io/specification/2026-07-28/basic/transp
 The desktop MCP Manager may configure OAuth for an existing HTTP MCP server only through explicit discovery, origin and issuer approval, pre-registered public client ID and scopes. Preparing a configuration leaves the server disabled until explicitly saved and enabled. Authorization uses the external system browser, S256 PKCE, a single-use loopback callback with exact state/issuer validation, and a system-keychain credential bound to server, resource, issuer, client, token endpoint and scopes. No credentials or verifier are returned through IPC. Login, cancellation, local status and logout are explicit. Configuration changes invalidate the old credential; refresh and credential operations are serialized in the app. Both HTTP lifecycles accept the same explicit OAuth context, mutually exclusive with an environment bearer token. Agent and manual tool execution retain their existing approval gates. Missing credentials and unauthorized responses fail closed; no automatic tool replay.
 
 The bounded discovery/HTTP policy requires approved public IPv4 HTTPS on 443, no redirects, same-origin authorization/token endpoints, S256 and issuer identification. Browser networking is outside the app's DNS pinning. No dynamic registration, CIMD, remote revocation or cross-process transactional guarantee. Live provider and production desktop E2E are required before claiming full interoperability; the local implementation is a restricted subset.
+
+
+### Managed local voice worker (Windows x64)
+
+Retain the existing external loopback Voice API and existing voice.json defaults.
+An optional managed mode installs a compiled-in, hash-locked Python 3.12
+environment using a trusted installed uv executable. Explicit installation may
+download Python, wheels from PyPI and the pinned multilingual Whisper Small
+snapshot from Hugging Face. No global packages or application settings change
+during installation. No arbitrary source, model, command or package IPC.
+The installation uses a versioned, stable user cache prefix, a completion
+marker only after offline validation, and explicit retry of incomplete installs.
+The user can install, start, stop and inspect readiness independently of
+recording. CPU INT8 with four threads is the initial supported backend.
+
+Managed recording is sent only to the owned persistent Python worker through
+bounded newline JSON on private stdio pipes, not to a listening HTTP socket.
+Decode audio in memory, cap decoded samples, validate language and response,
+never log recordings/transcripts. No network downloads during model inference.
+A worker has a single in-flight request, a bounded startup and transcription
+deadline, and kill-on-drop. Cancelled/timed-out/malformed operations discard
+the process rather than replay; explicit restart required. The worker exits
+when its parent's stdin closes (including during inference). Start and install
+are explicit; no automatic permission, auto recording or startup. Closing the
+application stops its owned worker; external services are never stopped.
+Managed and external paths remain mutually exclusive. Recording still only
+appends to an editable draft. The installed uv executable is a trusted
+prerequisite; no system-wide installation or release publication.

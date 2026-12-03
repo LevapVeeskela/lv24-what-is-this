@@ -19,13 +19,19 @@ fn err(s: &str) -> WitError {
 #[serde(deny_unknown_fields)]
 pub struct VoiceConfig {
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub managed: bool,
     pub endpoint: String,
     pub language: String,
+}
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 impl Default for VoiceConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            managed: false,
             endpoint: "http://127.0.0.1:3792/transcribe".into(),
             language: "auto".into(),
         }
@@ -94,6 +100,9 @@ pub struct VoiceHealth {
     pub model: Option<String>,
 }
 pub async fn health(cfg: &VoiceConfig) -> Result<VoiceHealth> {
+    if cfg.managed {
+        return Err(err("managed worker requires explicit runtime"));
+    }
     let mut url = cfg.url()?;
     let path = if url.path() == "/api/voice/transcribe" {
         "/api/voice/health"
@@ -146,7 +155,29 @@ pub async fn health(cfg: &VoiceConfig) -> Result<VoiceHealth> {
     Ok(VoiceHealth { ready, model })
 }
 
+pub(crate) fn validate_audio(audio: &[u8], mime: &str, lang: &str) -> Result<()> {
+    if audio.is_empty() || audio.len() > MAX_AUDIO {
+        return Err(err("audio is empty or exceeds the upload limit"));
+    }
+    if !matches!(
+        mime,
+        "audio/webm"
+            | "audio/webm;codecs=opus"
+            | "audio/ogg"
+            | "audio/ogg;codecs=opus"
+            | "audio/mp4"
+            | "audio/mp4;codecs=mp4a.40.2"
+            | "audio/wav"
+    ) {
+        return Err(err("unsupported audio format"));
+    }
+    if !matches!(lang, "auto" | "ru" | "en" | "zh") {
+        return Err(err("unsupported language"));
+    }
+    Ok(())
+}
 fn multipart(audio: &[u8], mime: &str, lang: &str) -> Result<(String, Vec<u8>)> {
+    validate_audio(audio, mime, lang)?;
     if audio.is_empty() || audio.len() > MAX_AUDIO {
         return Err(err("audio is empty or exceeds the upload limit"));
     }
@@ -177,6 +208,9 @@ fn multipart(audio: &[u8], mime: &str, lang: &str) -> Result<(String, Vec<u8>)> 
     Ok((boundary, body))
 }
 pub async fn transcribe(cfg: &VoiceConfig, audio: &[u8], mime: &str) -> Result<String> {
+    if cfg.managed {
+        return Err(err("managed worker requires explicit runtime"));
+    }
     if !cfg.enabled {
         return Err(err("voice input is disabled"));
     }
@@ -273,6 +307,7 @@ mod tests {
     async fn live_lv24_whisper_transcription() {
         let cfg = VoiceConfig {
             enabled: true,
+            managed: false,
             endpoint: std::env::var("WIT_LIVE_STT_URL").expect("local URL"),
             language: "en".into(),
         };
@@ -296,6 +331,7 @@ mod tests {
         let server = MockServer::start().await;
         let cfg = VoiceConfig {
             enabled: false,
+            managed: false,
             endpoint: format!("{}/transcribe", server.uri()),
             language: "auto".into(),
         };
@@ -333,6 +369,7 @@ mod tests {
         let target = MockServer::start().await;
         let cfg = VoiceConfig {
             enabled: false,
+            managed: false,
             endpoint: format!("{}/transcribe", server.uri()),
             language: "auto".into(),
         };
@@ -354,6 +391,7 @@ mod tests {
         let server = MockServer::start().await;
         let cfg = VoiceConfig {
             enabled: true,
+            managed: false,
             endpoint: format!("{}/transcribe", server.uri()),
             language: "ru".into(),
         };
@@ -386,6 +424,7 @@ mod tests {
             .await;
         let mut cfg = VoiceConfig {
             enabled: false,
+            managed: false,
             endpoint: format!("{}/transcribe", server.uri()),
             language: "auto".into(),
         };

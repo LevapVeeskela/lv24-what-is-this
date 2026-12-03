@@ -6,12 +6,14 @@ use tauri::State;
 use tokio::sync::oneshot;
 use wit_core::{
     AppPaths,
+    managed_voice::{self, EngineStatus, VoiceWorker},
     voice::{MAX_AUDIO, VoiceConfig, transcribe},
 };
 #[derive(Default)]
 pub struct VoiceRuntime {
     operation: tokio::sync::Mutex<()>,
     pending: Mutex<Pending>,
+    worker: tokio::sync::Mutex<Option<VoiceWorker>>,
 }
 #[derive(Default)]
 struct Pending {
@@ -52,6 +54,11 @@ pub async fn voice_save(
     if VoiceConfig::load(&paths).map_err(|e| e.to_string())? != expected {
         return Err("Voice configuration changed; reopen settings".into());
     }
+    if (!config.enabled || !config.managed)
+        && let Some(worker) = runtime.worker.lock().await.take()
+    {
+        worker.stop().await.map_err(|e| e.to_string())?;
+    }
     config.save(&paths).map_err(|e| e.to_string())?;
     Ok(config)
 }
@@ -89,25 +96,22 @@ pub async fn voice_transcribe(
         return Err("Audio recording exceeds limit".into());
     }
     let (tx, rx) = oneshot::channel();
-    {
-        let mut pending = runtime
-            .pending
-            .lock()
-            .map_err(|_| "Voice state unavailable".to_owned())?;
-        if let Some(index) = pending
-            .cancelled
-            .iter()
-            .position(|id| id == &recording.request_id)
-        {
-            pending.cancelled.remove(index);
-            return Err("Voice transcription cancelled".into());
-        }
-        pending.active = Some((recording.request_id.clone(), tx));
-    }
+    register_request(&runtime, &recording.request_id, tx)?;
     let _guard = Guard {
         runtime: &runtime,
         id: &recording.request_id,
     };
+    if config.managed {
+        let mut slot = runtime.worker.lock().await;
+        let worker = slot.take().ok_or("Start the managed voice engine first")?;
+        let (worker, text) = tokio::select! {
+            biased;
+            _=rx=>return Err("Voice transcription cancelled".into()),
+            result=worker.transcribe(&config,&audio,&recording.mime)=>result.map_err(|e|e.to_string())?,
+        };
+        *slot = Some(worker);
+        return Ok(text);
+    }
     tokio::select! {
         biased;
         _=rx=>Err("Voice transcription cancelled".into()),
@@ -156,7 +160,136 @@ pub async fn voice_health(
     if config != expected {
         return Err("Voice settings changed; reopen settings".into());
     }
+    if config.managed {
+        let mut worker = runtime.worker.lock().await;
+        return Ok(worker.as_mut().map(VoiceWorker::health).unwrap_or(
+            wit_core::voice::VoiceHealth {
+                ready: false,
+                model: None,
+            },
+        ));
+    }
     wit_core::voice::health(&config)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+pub async fn voice_engine_status(
+    runtime: State<'_, VoiceRuntime>,
+    expected: VoiceConfig,
+) -> Result<EngineStatus, String> {
+    let _guard = runtime
+        .operation
+        .try_lock()
+        .map_err(|_| "Voice operation in progress".to_owned())?;
+    let paths = paths()?;
+    check_engine_config(&paths, &expected)?;
+    let mut worker = runtime.worker.lock().await;
+    Ok(managed_voice::status(&paths, worker.as_mut()))
+}
+fn check_engine_config(paths: &AppPaths, expected: &VoiceConfig) -> Result<(), String> {
+    let current = VoiceConfig::load(paths).map_err(|e| e.to_string())?;
+    if &current != expected || !current.managed {
+        return Err("Managed voice settings changed or not selected".into());
+    }
+    Ok(())
+}
+#[tauri::command(async)]
+pub async fn voice_engine_install(
+    runtime: State<'_, VoiceRuntime>,
+    expected: VoiceConfig,
+    request_id: String,
+) -> Result<EngineStatus, String> {
+    let _guard = runtime
+        .operation
+        .try_lock()
+        .map_err(|_| "Voice operation in progress".to_owned())?;
+    let paths = paths()?;
+    check_engine_config(&paths, &expected)?;
+    let (tx, rx) = oneshot::channel();
+    register_request(&runtime, &request_id, tx)?;
+    let _pending = Guard {
+        runtime: &runtime,
+        id: &request_id,
+    };
+    tokio::select! {
+        biased;
+        _=rx=>return Err("Voice preparation cancelled".into()),
+        result=managed_voice::install(&paths)=>result.map_err(|e|e.to_string())?,
+    }
+    check_engine_config(&paths, &expected)?;
+    let mut worker = runtime.worker.lock().await;
+    Ok(managed_voice::status(&paths, worker.as_mut()))
+}
+#[tauri::command(async)]
+pub async fn voice_engine_start(
+    runtime: State<'_, VoiceRuntime>,
+    expected: VoiceConfig,
+    request_id: String,
+) -> Result<EngineStatus, String> {
+    let _guard = runtime
+        .operation
+        .try_lock()
+        .map_err(|_| "Voice operation in progress".to_owned())?;
+    let paths = paths()?;
+    check_engine_config(&paths, &expected)?;
+    if !expected.enabled {
+        return Err("Enable and save voice settings first".into());
+    }
+    let mut slot = runtime.worker.lock().await;
+    if slot.as_mut().is_some_and(|w| w.health().ready) {
+        return Ok(managed_voice::status(&paths, slot.as_mut()));
+    }
+    slot.take();
+    let (tx, rx) = oneshot::channel();
+    register_request(&runtime, &request_id, tx)?;
+    let _pending = Guard {
+        runtime: &runtime,
+        id: &request_id,
+    };
+    let worker = tokio::select! {
+        biased;
+        _=rx=>return Err("Voice startup cancelled".into()),
+        result=VoiceWorker::start(&paths)=>result.map_err(|e|e.to_string())?,
+    };
+    check_engine_config(&paths, &expected)?;
+    *slot = Some(worker);
+    Ok(managed_voice::status(&paths, slot.as_mut()))
+}
+#[tauri::command(async)]
+pub async fn voice_engine_stop(
+    runtime: State<'_, VoiceRuntime>,
+    expected: VoiceConfig,
+) -> Result<EngineStatus, String> {
+    let _guard = runtime
+        .operation
+        .try_lock()
+        .map_err(|_| "Voice operation in progress".to_owned())?;
+    let paths = paths()?;
+    check_engine_config(&paths, &expected)?;
+    if let Some(worker) = runtime.worker.lock().await.take() {
+        worker.stop().await.map_err(|e| e.to_string())?;
+    }
+    Ok(managed_voice::status(&paths, None))
+}
+
+fn register_request(
+    runtime: &VoiceRuntime,
+    id: &str,
+    tx: oneshot::Sender<()>,
+) -> Result<(), String> {
+    if id.is_empty() || id.len() > 128 {
+        return Err("Invalid voice request id".into());
+    }
+    let mut pending = runtime
+        .pending
+        .lock()
+        .map_err(|_| "Voice state unavailable".to_owned())?;
+    if let Some(index) = pending.cancelled.iter().position(|old| old == id) {
+        pending.cancelled.remove(index);
+        return Err("Voice operation cancelled".into());
+    }
+    pending.active = Some((id.to_owned(), tx));
+    Ok(())
 }

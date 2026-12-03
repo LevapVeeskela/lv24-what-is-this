@@ -1,7 +1,7 @@
 // Real Tauri WebView2 screenshots with an isolated synthetic fixture.
 import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdtemp, mkdir, writeFile, readFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, readFile, rm, realpath, access } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -39,16 +39,34 @@ for (const host of production ? [] : ["127.0.0.1", "::1"]) {
   }
 }
 const root = await mkdtemp(join(tmpdir(), "wit-docs-"));
-const configDir = join(root, "config");
+const managedVoice = process.env.WIT_TEST_MANAGED_VOICE === "1";
+let configDir = join(root, "config");
+if(managedVoice){
+  if (!process.env.WIT_TEST_MANAGED_VOICE_CACHE || !process.env.WIT_TEST_MANAGED_VOICE_WEBM) throw Error("Managed voice smoke requires explicit isolated cache and synthetic WebM");
+  const cache = await realpath(process.env.WIT_TEST_MANAGED_VOICE_CACHE);
+  configDir = dirname(cache);
+  if (!/^wit-managed-voice-e2e-[a-zA-Z0-9-]+$/.test(configDir.split(/[\\/]/).pop()) || cache.split(/[\\/]/).pop()!=="cache") throw Error("Use an isolated managed-voice test cache, never the real app cache");
+  // The production runtime refuses reparse points. Reuse the explicit
+  // disposable test root directly, not a junction or a relocated venv.
+  for(const file of ["config.toml","voice.json","mcp.json"]){
+    const exists=await access(join(configDir,file)).then(()=>true,e=>{if(e.code==="ENOENT")return false;throw e;});
+    if(exists)throw Error("Isolated test root contains "+file+"; inspect before reuse");
+  }
+}
 const fixture = join(root, "sample-project");
-await mkdir(configDir);
+await mkdir(configDir,{recursive:true});
 await mkdir(fixture);
 await mkdir(out, { recursive: true });
 await writeFile(join(fixture, "README.md"), "# Example project\nA small HTTP service for reading project status.\n");
 await writeFile(join(fixture, "server.ts"), "export const status = () => ({ ok: true, version: '1.0' });\n");
 await writeFile(join(fixture, "config.json"), JSON.stringify({ port: 8080, logLevel: "info" }, null, 2));
 const agentOnly = process.env.WIT_TEST_AGENT_ONLY === "1";
-const voiceOnly = process.env.WIT_TEST_VOICE_ONLY === "1";
+const voiceOnly = managedVoice || process.env.WIT_TEST_VOICE_ONLY === "1";
+let managedAudio = null;
+if (managedVoice) {
+  managedAudio = await readFile(process.env.WIT_TEST_MANAGED_VOICE_WEBM);
+  if (!managedAudio.length || managedAudio.length > 5*1024*1024-4096) throw Error("Invalid synthetic audio fixture");
+}
 let voiceCalls=0;
 const marker = join(root,"agent-executions.txt");
 let agentRounds = 0;
@@ -122,7 +140,7 @@ const server = createServer(async (req, res) => {
 });
 await new Promise((r,j) => server.once("error",j).listen(0,"127.0.0.1",r));
 const apiPort = server.address().port;
-if (voiceOnly) await writeFile(join(configDir,"voice.json"),JSON.stringify({enabled:true,endpoint:"http://127.0.0.1:"+apiPort+"/transcribe",language:"auto"}));
+if (voiceOnly) await writeFile(join(configDir,"voice.json"),JSON.stringify({enabled:true,endpoint:"http://127.0.0.1:"+apiPort+"/transcribe",language:managedVoice?"en":"auto",...(managedVoice?{managed:true}:{})}));
 
 const vite = production ? null : spawn("node", [join(repo, "apps/desktop/node_modules/vite/bin/vite.js"), "--host", "localhost", "--port", "1420", "--strictPort"], {
   cwd: join(repo, "apps/desktop"), stdio: "ignore", windowsHide: true
@@ -232,8 +250,17 @@ try {
   if(voiceOnly){
     page=await open("light");
     // Synthetic MediaRecorder: never acquire the user's physical microphone.
-    await page.ev("(() => { window.__witMicStops=0; Object.defineProperty(navigator,'mediaDevices',{configurable:true,value:{getUserMedia:async()=>({getTracks:()=>[{stop:()=>window.__witMicStops++}]})}}); window.MediaRecorder=class { static isTypeSupported(){return true;} state='inactive'; start(){this.state='recording';} stop(){this.state='inactive';this.ondataavailable?.({data:new Blob(['SYNTHETIC_AUDIO_FIXTURE'],{type:'audio/webm'})});this.onstop?.();} }; return true; })()");
+    await page.ev("(() => { window.__witMicStops=0; Object.defineProperty(navigator,'mediaDevices',{configurable:true,value:{getUserMedia:async()=>({getTracks:()=>[{stop:()=>window.__witMicStops++}]})}}); window.MediaRecorder=class { static isTypeSupported(){return true;} state='inactive'; start(){this.state='recording';} stop(){this.state='inactive';this.ondataavailable?.({data:new Blob([window.__witManagedAudio?Uint8Array.from(atob(window.__witManagedAudio),c=>c.charCodeAt(0)):'SYNTHETIC_AUDIO_FIXTURE'],{type:'audio/webm'})});this.onstop?.();} }; return true; })()");
+    if(managedVoice) await page.ev("window.__witManagedAudio = " + JSON.stringify(managedAudio.toString("base64")));
     await page.ev("document.querySelector('.voice-mic').click()");
+    if(managedVoice){
+      const btn = label => "Array.from(document.querySelectorAll('.voice-panel button')).find(b=>b.textContent===" + JSON.stringify(label) + ")";
+      await wait(()=>page.ev("!!("+btn("Check engine status")+")"),"managed engine settings");
+      await page.ev(btn("Check engine status")+".click()");
+      await wait(()=>page.ev("("+btn("Start engine")+")?.disabled===false"),"installed engine");
+      await page.ev(btn("Start engine")+".click()");
+      await wait(()=>page.ev("document.querySelector('.voice-panel')?.textContent.includes('Whisper ready.')"),"real managed worker ready",100000);
+    }
     await wait(()=>page.ev("Array.from(document.querySelectorAll('.voice-panel button')).some(b=>b.textContent==='Record'&&!b.disabled)"),"voice settings loaded");
     if(production && !await page.ev("performance.getEntriesByType('resource').some(r=>r.name.includes('/assets/VoiceInput-') && r.name.endsWith('.js'))")) {
       throw Error("Built lazy voice chunk was not loaded");
@@ -244,8 +271,8 @@ try {
     if(voiceCalls!==0)throw Error("Voice uploaded before stop");
     await page.capture("voice-recording");
     await page.ev("Array.from(document.querySelectorAll('.voice-panel button')).find(b=>b.textContent==='Stop and transcribe').click()");
-    await wait(()=>page.ev("document.querySelector('.composer textarea').value.includes('Synthetic voice transcription.')"),"transcript in draft");
-    if(voiceCalls!==1||chatCalls!==0||await page.ev("window.__witMicStops")!==1)throw Error("Voice lifecycle mismatch");
+    await wait(()=>page.ev(managedVoice?"document.querySelector('.composer textarea').value.toLowerCase().includes('this is a local test of the assistant')":"document.querySelector('.composer textarea').value.includes('Synthetic voice transcription.')"),"transcript in draft",125000);
+    if(voiceCalls!==(managedVoice?0:1)||chatCalls!==0||await page.ev("window.__witMicStops")!==1)throw Error("Voice lifecycle mismatch");
     for(const width of [640,760,900,1200]){
       await page.resize(width,680);
       const bounds=await page.ev("(() => { const items=[...document.querySelectorAll('.voice-panel,.composer-box,.voice-mic,.composer-action.send')];return items.every(e=>{const r=e.getBoundingClientRect();return r.right<=innerWidth+1&&r.bottom<=innerHeight+1&&r.left>=0;}); })()");
@@ -254,7 +281,11 @@ try {
     }
     await page.resize(1200,800);
     await page.capture("voice-draft");
-    console.log("NATIVE_VOICE_FIXTURE=PASS");
+    if(managedVoice){
+      await page.ev("Array.from(document.querySelectorAll('.voice-panel button')).find(b=>b.textContent==='Stop engine').click()");
+      await wait(()=>page.ev("document.querySelector('.voice-panel')?.textContent.includes('Engine installed, stopped.')"),"managed engine stopped");
+      console.log("NATIVE_MANAGED_WHISPER=PASS");
+    }else console.log("NATIVE_VOICE_FIXTURE=PASS");
   }
   if (agentOnly && !voiceOnly) {
     page=await open("light");
@@ -375,5 +406,8 @@ try {
   vite?.kill();
   server.closeAllConnections();
   await new Promise(r=>server.close(r));
+  if(managedVoice){
+    for(const file of ["config.toml","voice.json"]) await rm(join(configDir,file),{force:true});
+  }
   try { await rm(root,{recursive:true,force:true,maxRetries:4,retryDelay:300}); } catch { console.warn("Temporary fixture directory is still held by WebView2."); }
 }
