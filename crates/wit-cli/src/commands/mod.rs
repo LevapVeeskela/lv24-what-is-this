@@ -27,8 +27,20 @@ pub async fn dispatch(cli: &Cli) -> wit_core::Result<()> {
         Command::Chat {
             provider,
             model,
+            local_tokenizer,
+            compact_history,
             paths,
-        } => chat::run(provider.as_deref(), model.as_deref(), paths, cli).await,
+        } => {
+            chat::run(
+                provider.as_deref(),
+                model.as_deref(),
+                *local_tokenizer,
+                *compact_history,
+                paths,
+                cli,
+            )
+            .await
+        }
         Command::Providers { action } => providers::run(action, cli).await,
         Command::Doctor { network } => doctor::run(cli, *network).await,
         Command::Mcp => mcp::run(cli).await,
@@ -58,6 +70,8 @@ pub async fn dispatch(cli: &Cli) -> wit_core::Result<()> {
             ndjson,
             relevant,
             content_relevant,
+            embedding_provider,
+            local_tokenizer,
             paths,
         } => {
             ask::run(
@@ -71,12 +85,17 @@ pub async fn dispatch(cli: &Cli) -> wit_core::Result<()> {
                 } else {
                     ask::OutputMode::Plain
                 },
-                if *content_relevant {
-                    ask::Ranking::Content
-                } else if *relevant {
-                    ask::Ranking::Path
-                } else {
-                    ask::Ranking::Default
+                ask::Options {
+                    ranking: if let Some(id) = embedding_provider {
+                        ask::Ranking::Semantic(id)
+                    } else if *content_relevant {
+                        ask::Ranking::Content
+                    } else if *relevant {
+                        ask::Ranking::Path
+                    } else {
+                        ask::Ranking::Default
+                    },
+                    local_tokenizer: *local_tokenizer,
                 },
                 paths,
                 cli,

@@ -143,6 +143,97 @@ pub fn project_chat_turn(
     })
 }
 
+/// A projected request with an explicit count of excerpted messages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompactProjection {
+    pub projection: ChatProjection,
+    pub compacted_messages: usize,
+}
+
+fn excerpt(text: &str) -> String {
+    const EDGE: usize = 96;
+    if text.len() <= 2 * EDGE {
+        return text.to_owned();
+    }
+    let mut head = EDGE;
+    while !text.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = text.len() - EDGE;
+    while !text.is_char_boundary(tail) {
+        tail += 1;
+    }
+    format!(
+        "{}\n[older history excerpt: middle omitted]\n{}",
+        &text[..head],
+        &text[tail..]
+    )
+}
+
+/// Preserve recent full turns; use leftover budget for verbatim older excerpts.
+pub fn project_chat_turn_compact(
+    history: &[ChatMessage],
+    prompt: &str,
+    window: Option<u32>,
+    output: u32,
+) -> crate::Result<CompactProjection> {
+    let mut projection = project_chat_turn(history, prompt, window, output)?;
+    let mut compacted = 0;
+    if let Some(window) = window {
+        let budget = (window as usize)
+            .saturating_sub(output as usize)
+            .saturating_sub(CHAT_FRAMING_RESERVE);
+        let used = projection
+            .messages
+            .iter()
+            .map(|m| message_cost(&m.content))
+            .fold(0usize, usize::saturating_add);
+        let mut remaining = budget.saturating_sub(used);
+        let systems = history
+            .iter()
+            .take_while(|m| m.role == ChatRole::System)
+            .count();
+        let mut end = history.len();
+        while end > systems && history[end - 1].role == ChatRole::User {
+            end -= 1;
+        }
+        let retained = projection.messages.len().saturating_sub(systems + 1);
+        let mut pos = end.saturating_sub(retained);
+        let mut older = Vec::new();
+        while pos >= systems + 2 && compacted < 16 {
+            let pair = &history[pos - 2..pos];
+            if pair[0].role != ChatRole::User || pair[1].role != ChatRole::Assistant {
+                break;
+            }
+            let a = excerpt(&pair[0].content);
+            let b = excerpt(&pair[1].content);
+            let cost = message_cost(&a).saturating_add(message_cost(&b));
+            if cost > remaining {
+                break;
+            }
+            remaining -= cost;
+            // Reverse pair order for reverse traversal; reverse once at end.
+            older.push(ChatMessage {
+                role: ChatRole::Assistant,
+                content: b,
+            });
+            older.push(ChatMessage {
+                role: ChatRole::User,
+                content: a,
+            });
+            pos -= 2;
+            compacted += 2;
+        }
+        older.reverse();
+        projection.messages.splice(systems..systems, older);
+        projection.omitted_messages = projection.omitted_messages.saturating_sub(compacted);
+    }
+    Ok(CompactProjection {
+        projection,
+        compacted_messages: compacted,
+    })
+}
+
 /// A plain multi-turn chat container (no async, no provider logic).
 ///
 /// The opening messages (typically from [`build_messages`]) are stored once;
@@ -329,5 +420,61 @@ mod tests {
         );
         assert_eq!(msgs[0].content, SYSTEM_PROMPT);
         assert!(msgs[1].content.starts_with("Selected files:\n\n"));
+    }
+}
+
+#[cfg(test)]
+mod compact_tests {
+    use super::*;
+    #[test]
+    fn compaction_preserves_recent_pairs_and_utf8_and_fits_budget() {
+        let system = ChatMessage {
+            role: ChatRole::System,
+            content: "system".into(),
+        };
+        let old_user = ChatMessage {
+            role: ChatRole::User,
+            content: "old ".repeat(500),
+        };
+        let old_answer = ChatMessage {
+            role: ChatRole::Assistant,
+            content: "\u{044f}".repeat(1000),
+        };
+        let recent_user = ChatMessage {
+            role: ChatRole::User,
+            content: "recent".into(),
+        };
+        let recent_answer = ChatMessage {
+            role: ChatRole::Assistant,
+            content: "recent reply".into(),
+        };
+        let history = vec![
+            system.clone(),
+            old_user,
+            old_answer,
+            recent_user.clone(),
+            recent_answer.clone(),
+        ];
+        let original = history.clone();
+        let out = project_chat_turn_compact(&history, "now", Some(1000), 128).unwrap();
+        assert_eq!(out.compacted_messages, 2);
+        assert_eq!(out.projection.omitted_messages, 0);
+        let messages = out.projection.messages;
+        assert_eq!(messages[0], system);
+        assert!(messages[1].content.contains("middle omitted"));
+        assert!(messages[2].content.contains("middle omitted"));
+        assert_eq!(messages[3], recent_user);
+        assert_eq!(messages[4], recent_answer);
+        assert_eq!(messages[5].content, "now");
+        assert!(
+            messages
+                .iter()
+                .map(|m| message_cost(&m.content))
+                .sum::<usize>()
+                + CHAT_FRAMING_RESERVE
+                + 128
+                <= 1000
+        );
+        assert_eq!(history, original);
     }
 }

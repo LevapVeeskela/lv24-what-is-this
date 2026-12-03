@@ -447,3 +447,30 @@ exits. Responses stream as plain text. Completed turns are retained up to
 uses the existing estimated provider window and output reserve. One
 provider client is reused for all turns. Failures exit nonzero; no hidden
 retry, model fallback, transcript persistence or automatic update query.
+
+
+## Explicit local semantic and tokenizer modes
+
+    what-is-this ask --embedding-provider local-embedding -q "authentication" ./src
+    what-is-this ask --provider llama-cpp --local-tokenizer -q "Explain this" ./src
+    what-is-this chat --provider llama-cpp --local-tokenizer --compact-history ./src
+
+Embedding mode sends the question and bounded prefixes from up to 32
+non-direct candidate files to the explicitly selected configured embedding
+provider. It requires a keyless/headerless OpenAI-compatible literal
+loopback /v1 endpoint, secret filtering enabled and symlink following
+disabled. No cloud embeddings, proxies, redirects or automatic fallback.
+The selected embedding server is trusted with those excerpts; it can
+retain them independently of this application. Default preview stays offline.
+
+Local-tokenizer mode requires the selected chat provider to be keyless and
+headerless on literal loopback /v1, one matching listed model, known
+context window, and llama.cpp-compatible apply-template/tokenize endpoints.
+It checks measured server tokens plus output reserve before generation,
+and requests streaming usage. The initial file assembly still uses the
+existing estimate. Changing model/template or hidden server framing can
+change actual generation usage.
+
+Compact history is optional in chat; complete recent turns stay intact,
+older excerpts are marked, and the stored in-memory transcript is unchanged.
+With no known context window it does not compact.

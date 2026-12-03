@@ -24,10 +24,16 @@ use crate::cli::Cli;
 
 /// Explicit CLI output contract.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Ranking {
+pub enum Ranking<'a> {
     Default,
     Path,
     Content,
+    Semantic(&'a str),
+}
+
+pub struct Options<'a> {
+    pub ranking: Ranking<'a>,
+    pub local_tokenizer: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -52,7 +58,7 @@ pub async fn run(
     provider: Option<&str>,
     model: Option<&str>,
     output: OutputMode,
-    ranking: Ranking,
+    options: Options<'_>,
     paths: &[PathBuf],
     cli: &Cli,
 ) -> wit_core::Result<()> {
@@ -74,12 +80,28 @@ pub async fn run(
         return Err(common::missing_key_error(&provider_id));
     }
 
+    let tokenizer = options
+        .local_tokenizer
+        .then(|| wit_core::LocalInference::new(&pcfg, &model))
+        .transpose()?;
     let mut walked = walk(paths, &loaded.config.context)?;
-    match ranking {
+    match options.ranking {
         Ranking::Default => {}
         Ranking::Path => prioritize_paths(&mut walked, question),
         Ranking::Content => {
             wit_core::prioritize_content(&mut walked, &loaded.config.context, question, &|| false)?;
+        }
+        Ranking::Semantic(id) => {
+            let (_, cfg) = common::lookup_provider(&loaded, id)?;
+            let embed = wit_core::LocalInference::new(&cfg, &cfg.model)?;
+            walked = wit_core::SemanticInput::prepare(
+                walked,
+                &loaded.config.context,
+                question,
+                &|| false,
+            )?
+            .rank(&embed)
+            .await?;
         }
     }
     let bundle = assemble(
@@ -88,14 +110,27 @@ pub async fn run(
         pcfg.context_window,
         pcfg.max_output_tokens,
     )?;
-    let messages = checked_opening_messages(
-        &bundle,
-        question,
-        pcfg.context_window,
-        pcfg.max_output_tokens,
-    )?;
+    let messages = if let Some(tokenizer) = tokenizer {
+        let messages = wit_core::build_messages(&bundle, question);
+        tokenizer
+            .check_chat_budget(&messages, pcfg.context_window, pcfg.max_output_tokens)
+            .await?;
+        messages
+    } else {
+        checked_opening_messages(
+            &bundle,
+            question,
+            pcfg.context_window,
+            pcfg.max_output_tokens,
+        )?
+    };
 
     let client = ProviderClient::build(&pcfg, key)?;
+    let client = if options.local_tokenizer {
+        client.with_stream_usage()
+    } else {
+        client
+    };
     let req = ChatRequest {
         model: model.clone(),
         messages,

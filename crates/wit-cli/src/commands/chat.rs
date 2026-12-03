@@ -11,6 +11,8 @@ const MAX_TURNS: usize = 64;
 pub async fn run(
     provider: Option<&str>,
     model: Option<&str>,
+    local_tokenizer: bool,
+    compact_history: bool,
     paths: &[PathBuf],
     cli: &Cli,
 ) -> Result<()> {
@@ -26,7 +28,15 @@ pub async fn run(
     if key.is_none() && !common::is_local_provider(&cfg) {
         return Err(common::missing_key_error(&id));
     }
+    let tokenizer = local_tokenizer
+        .then(|| wit_core::LocalInference::new(&cfg, &model))
+        .transpose()?;
     let client = ProviderClient::build(&cfg, key)?;
+    let client = if local_tokenizer {
+        client.with_stream_usage()
+    } else {
+        client
+    };
     let walked = wit_core::walk(paths, &loaded.config.context)?;
     let bundle = wit_core::assemble(
         &walked,
@@ -75,12 +85,37 @@ pub async fn run(
             _ => {}
         }
         wit_core::validate_question(question)?;
-        let projection = wit_core::project_chat_turn(
-            &history,
-            question,
-            cfg.context_window,
-            cfg.max_output_tokens,
-        )?;
+        let projection = if compact_history {
+            let compact = wit_core::project_chat_turn_compact(
+                &history,
+                question,
+                cfg.context_window,
+                cfg.max_output_tokens,
+            )?;
+            if compact.compacted_messages > 0 {
+                eprintln!(
+                    "warn: {} older history messages excerpted",
+                    compact.compacted_messages
+                );
+            }
+            compact.projection
+        } else {
+            wit_core::project_chat_turn(
+                &history,
+                question,
+                cfg.context_window,
+                cfg.max_output_tokens,
+            )?
+        };
+        if let Some(tokenizer) = &tokenizer {
+            tokenizer
+                .check_chat_budget(
+                    &projection.messages,
+                    cfg.context_window,
+                    cfg.max_output_tokens,
+                )
+                .await?;
+        }
         if projection.omitted_messages > 0 {
             eprintln!(
                 "warn: {} older messages omitted from this request",

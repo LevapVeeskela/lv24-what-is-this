@@ -4,7 +4,9 @@ mod budget;
 mod content_index;
 mod render;
 mod safe_file;
+mod semantic;
 pub use content_index::{ContentIndex, IndexStats, prioritize_content};
+pub use semantic::SemanticInput;
 mod walk;
 
 pub use budget::{effective_byte_budget, effective_token_budget, estimate_tokens};

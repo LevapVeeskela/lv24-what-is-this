@@ -4,6 +4,8 @@ pub mod anthropic;
 mod discovery;
 pub mod gemini;
 mod http;
+mod local_inference;
+pub use local_inference::LocalInference;
 pub mod models_cache;
 pub mod openai;
 pub mod preset;
@@ -231,6 +233,15 @@ impl ProviderClient {
             ProviderKind::Anthropic => Ok(Self::Anthropic(AnthropicProvider::new(cfg, key)?)),
             ProviderKind::Gemini => Ok(Self::Gemini(GeminiProvider::new(cfg, key)?)),
         }
+    }
+
+    /// Request usage from an explicitly compatible OpenAI streaming server.
+    /// Default adapters preserve their existing request shape.
+    pub fn with_stream_usage(mut self) -> Self {
+        if let Self::OpenAi(provider) = &mut self {
+            provider.enable_stream_usage();
+        }
+        self
     }
 
     /// List the models available from this provider.

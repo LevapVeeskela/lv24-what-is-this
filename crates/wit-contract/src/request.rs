@@ -172,34 +172,8 @@ pub fn read_request(path: &Path) -> Result<LaunchRequest, RequestError> {
             "request must be a regular file".into(),
         ));
     }
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
-    }
-    let file = options.open(path)?;
+    let file = crate::safe_file::open_regular(path, false)?;
     let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.file_type().is_symlink() {
-        return Err(RequestError::Invalid(
-            "request must be a regular file".into(),
-        ));
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if metadata.file_attributes() & 0x400 != 0 {
-            return Err(RequestError::Invalid(
-                "request must not be a reparse point".into(),
-            ));
-        }
-    }
     if metadata.len() > MAX_REQUEST_BYTES {
         return Err(RequestError::TooLarge);
     }

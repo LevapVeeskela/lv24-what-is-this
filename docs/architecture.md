@@ -174,3 +174,22 @@ unscoped entries are misses and a changed endpoint never receives stale
 fallback from the old scope. Custom-header configurations bypass disk model
 caching. Key rotation within the same source requires refresh; neither raw
 keys nor credential-derived hashes are persisted.
+
+
+## Local inference utilities and ancestor checks
+
+The semantic path uses verified lexical candidates, up to 32 non-direct
+text prefixes of 2048 bytes, one local embedding batch, normalized cosine
+ranking and reciprocal rank fusion. No vector/body persistence. A
+single-model llama.cpp-compatible server may explicitly supply template
+and tokenizer counts. This does not make unrelated gateway tokenizers
+exact. Extractive compaction adds older verbatim excerpts only within
+remaining estimated budget.
+
+The shared wit-contract regular-file boundary now covers launch-request
+and core file reads. Unix uses safe rustix descriptor-relative openat
+with nofollow for each component. Windows holds non-reparse ancestor
+handles without delete sharing while opening the final file. Parent
+traversal is rejected in no-follow mode; explicitly followed paths remain
+subject to the existing secret policy. Windows reparse mutation and
+concurrent writes/renames are not claimed race-free.

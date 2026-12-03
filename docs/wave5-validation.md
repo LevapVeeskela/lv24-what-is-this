@@ -150,3 +150,38 @@ standard loopback model endpoints reported unreachable. No real LLM
 generation, native Explorer drag/drop, model-specific exact tokenization,
 embedding-based ranking, full ancestor-path race freedom, or full mutation
 campaign is claimed. These remain separately tracked acceptance items.
+
+
+## Stage 7: local inference, compact history and ancestor boundary
+
+Opt-in semantic reranking and local-tokenizer modes are exposed in CLI
+and MCP. The core tests cover direct-root protection, secret exclusion,
+invalid vector dimensions/index/norm, explicit local trust policy and
+exact token-budget boundary. Extractive history retains marked older
+excerpts only within the remaining budget. Default requests do not gain
+stream_options; local-tokenizer mode explicitly requests usage.
+
+Real smoke: llama-server build 9294, existing Qwen3-1.7B-Q4_K_M GGUF,
+CPU-only isolated server and synthetic fixture. Template/tokenize count
+14 matched the direct completion prompt_tokens count 14. CLI ask,
+interactive chat and MCP wit_ask passed; CLI/MCP usage 126 input and 11
+output. Initial smoke exposed missing stream usage; the opt-in fix and
+regression test passed on rerun. The harness terminates its own server.
+
+Shared regular-file helper verifies ancestor directories using Unix openat
+and Windows pinned non-reparse handles. Launch cleanup uses the same
+parent boundary. Parent traversal is rejected in no-follow mode.
+Windows is not claimed fully race-free; concurrent reparse mutations,
+mount transitions and concurrent writes remain residual risks.
+
+Reproducible opt-in harnesses:
+- scripts/wave5_live_smoke.py: existing local model and CLI executable.
+- scripts/wave5_native_smoke.py plus PowerShell UIA: actual debug desktop
+  WebView2 with isolated synthetic provider and request fixture.
+- scripts/wave5_mutations.py: six targeted mutants in a disposable
+  git archive, never the working tree. Compiler errors do not count as kills.
+
+A dedicated embedding model was not found in the examined local model
+directory; vector quality on a real embedding model remains unmeasured.
+The tokenizer is a server-specific measured count, not a universal
+tokenizer guarantee. Native OS drag/drop itself is not covered by UIA.

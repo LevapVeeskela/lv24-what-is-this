@@ -591,3 +591,31 @@ async fn split_openai_usage_does_not_erase_previous_counts() {
         ]
     );
 }
+
+#[tokio::test]
+async fn streaming_usage_is_explicit_and_default_shape_unchanged() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(sse_response(happy_body()))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let base = ProviderClient::build(&v1_cfg(&server), None).unwrap();
+    for client in [base.clone(), base.with_stream_usage()] {
+        let (tx, rx) = mpsc::channel(8);
+        run_stream(&client, chat_req(), tx).await.unwrap();
+        assert!(matches!(
+            collect_ok(rx).await.last(),
+            Some(ChatEvent::Done { usage: Some(_) })
+        ));
+    }
+    let requests = server.received_requests().await.unwrap();
+    let plain: serde_json::Value = requests[0].body_json().unwrap();
+    let opted: serde_json::Value = requests[1].body_json().unwrap();
+    assert!(plain.get("stream_options").is_none());
+    assert_eq!(
+        opted["stream_options"],
+        serde_json::json!({"include_usage":true})
+    );
+}

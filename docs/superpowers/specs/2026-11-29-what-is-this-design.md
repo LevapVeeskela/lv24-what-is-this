@@ -867,3 +867,57 @@ request files before reading. Unix opens with O_NONBLOCK and O_NOFOLLOW;
 Windows opens with OPEN_REPARSE_POINT and validates the handle. Keep the
 existing serialized request cap. CLI/MCP selections also cap the aggregate
 encoded path bytes at 256 KiB before any per-path filesystem access.
+
+
+### Wave 5 ancestor file-open defense (5I)
+When follow_symlinks is false, Unix regular-file reads walk directory
+components with descriptor-relative openat and NOFOLLOW (including final
+open), so replacing an already-opened ancestor with a symlink cannot
+redirect the read. Reject parent traversal for this mode: lexical removal
+of a parent component may change the meaning of a symlink path. Windows
+opens ancestor directories with OPEN_REPARSE_POINT and BACKUP_SEMANTICS,
+rejects reparse points and holds handles without delete sharing while
+opening the final component. This narrows rename/reparse races but is not
+a Windows NT handle-relative traversal guarantee. The explicit follow mode
+continues to permit links. No unsafe code in product crates.
+
+
+### Wave 5 local inference utilities (5B/5H)
+An explicitly selected configured embedding provider must be OpenAI-compatible,
+keyless, headerless and use a literal IPv4/IPv6 loopback origin with /v1.
+The semantic mode requires secret filtering and no symlink following.
+Rerank at most 32 non-direct text candidates from the lexical order, each
+using up to 2048 freshly verified UTF-8 bytes. Embed question + candidates
+in one bounded /v1/embeddings request, validate indices/dimensions/finite
+nonzero vectors and combine cosine rank and lexical rank by reciprocal
+rank fusion (k=20). Preserve direct selections and unranked slots.
+No automatic external embedding, credential, proxy, redirect, persistence
+or fallback on errors. Preview remains offline.
+
+Explicit local-tokenizer mode uses the same literal loopback constraints on
+the chat provider, requires a known context window and one listed model
+matching the selected model. For llama.cpp-compatible servers, apply the
+server chat template, then /tokenize with special tokens enabled, checking
+count plus output against the window before generation. This is a measured
+server tokenizer count, not a guarantee for a server that changes models,
+templates or hidden generation framing. Existing estimated budgets remain
+the default. Both utilities bound requests, responses and total deadlines.
+
+
+### Wave 5 extractive history compaction (5H)
+Opt-in CLI chat --compact-history projects full recent pairs first. When
+the estimated provider window leaves room, retain bounded, explicitly
+marked head/tail excerpts from up to eight otherwise omitted complete
+older pairs, preserving role and order. Never change the leading system
+messages, the newest question, stored history, or full retained turns.
+No model-generated summary, external calls, semantic-fidelity claim, or
+silent promotion of untrusted excerpts into the system role.
+
+Local-tokenizer mode also explicitly requests OpenAI stream usage via
+stream_options.include_usage. Do not add this field to default requests:
+strict compatible gateways may reject unknown fields. Never retry a POST.
+
+Launch-request cleanup also uses the verified parent boundary: unlinkat on
+Unix and pinned ancestor handles during Windows removal. A final entry
+replacement is not an identity guarantee; cleanup must not follow a
+symlinked ancestor to delete a foreign file.

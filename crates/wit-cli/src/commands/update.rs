@@ -147,6 +147,14 @@ pub fn should_run_daily_check(command: &Command) -> bool {
                 action: crate::cli::ProvidersAction::Discover
             }
             | Command::Ask { ndjson: true, .. }
+            | Command::Ask {
+                local_tokenizer: true,
+                ..
+            }
+            | Command::Ask {
+                embedding_provider: Some(_),
+                ..
+            }
     )
 }
 
@@ -294,6 +302,8 @@ mod tests {
             ndjson: true,
             relevant: false,
             content_relevant: false,
+            embedding_provider: None,
+            local_tokenizer: false,
             paths: vec!["a.txt".into()],
         }));
         assert!(!should_run_daily_check(&Command::Menu {

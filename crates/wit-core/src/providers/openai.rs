@@ -21,6 +21,7 @@ pub struct OpenAiProvider {
     key: Option<SecretString>,
     headers: BTreeMap<String, String>,
     client: reqwest::Client,
+    stream_usage: bool,
 }
 
 impl OpenAiProvider {
@@ -31,7 +32,13 @@ impl OpenAiProvider {
             key,
             headers: cfg.headers.clone(),
             client: http::provider_http_client(cfg)?,
+            stream_usage: false,
         })
+    }
+
+    /// Explicitly request streaming usage from a compatible server.
+    pub(super) fn enable_stream_usage(&mut self) {
+        self.stream_usage = true;
     }
 
     /// List models via `GET {base}/models`.
@@ -138,6 +145,9 @@ impl OpenAiProvider {
             "max_tokens": req.max_output_tokens,
             "stream": true,
         });
+        if self.stream_usage {
+            body["stream_options"] = serde_json::json!({"include_usage":true});
+        }
         // Optional field: absent when unset/blank, so a strict provider never
         // sees a key it did not ask for.
         if let Some(effort) = req

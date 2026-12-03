@@ -173,6 +173,12 @@ pub struct AskParams {
     /// Rank by path and bounded local content-prefix matches (default: false).
     #[serde(default)]
     pub content_relevant: bool,
+    /// Explicit configured keyless local embedding provider id.
+    #[serde(default)]
+    pub embedding_provider: Option<String>,
+    /// Count using the selected single-model local llama.cpp tokenizer.
+    #[serde(default)]
+    pub local_tokenizer: bool,
 }
 
 /// Parameters of the `wit_list_models` tool.
@@ -215,14 +221,26 @@ pub(crate) async fn ask_tool(
     let config = app.config.clone();
     let question = params.question;
     wit_core::validate_question(&question).map_err(|e| e.to_string())?;
-    if params.relevant && params.content_relevant {
-        return Err("relevant and content_relevant are mutually exclusive".into());
+    if usize::from(params.relevant)
+        + usize::from(params.content_relevant)
+        + usize::from(params.embedding_provider.is_some())
+        > 1
+    {
+        return Err(
+            "relevant, content_relevant and embedding_provider are mutually exclusive".into(),
+        );
     }
+    enum PreparedWalk {
+        Plain(wit_core::WalkResult),
+        Semantic(wit_core::SemanticInput, wit_core::LocalInference),
+    }
+    let semantic_question = question.clone();
+    let local_tokenizer = params.local_tokenizer;
     let ranking_question = (params.relevant || params.content_relevant).then(|| question.clone());
     // Validate and resolve inputs in the same bounded blocking job as the
     // filesystem walk, so OS keychain and metadata calls cannot block an
     // async worker. Selection errors still precede provider resolution.
-    let (provider_id, pcfg, model, key, bundle) = blocking_job_cancellable(move |cancelled| {
+    let (provider_id, pcfg, model, key, context, walked) = blocking_job_cancellable(move |cancelled| {
         let selections = validate_selected_paths(&params.paths)?;
         let (provider_id, pcfg) = match params.provider.as_deref() {
             Some(id) => lookup_provider(&config, id),
@@ -254,26 +272,47 @@ pub(crate) async fn ask_tool(
                 prioritize_paths(&mut walked, &question);
             }
         }
-        let bundle = assemble_cancellable(
-            &walked,
-            &config.context,
-            pcfg.context_window,
-            pcfg.max_output_tokens,
-            cancelled,
-        )
-        .map_err(|err| err.to_string())?;
-        Ok((provider_id, pcfg, model, key, bundle))
+        let walked = if let Some(id)=params.embedding_provider.as_deref() {
+            let (_,embedding)=lookup_provider(&config,id).map_err(|e|e.to_string())?;
+            let client=wit_core::LocalInference::new(&embedding,&embedding.model).map_err(|e|e.to_string())?;
+            let input=wit_core::SemanticInput::prepare(walked,&config.context,&semantic_question,cancelled)
+                .map_err(|e|e.to_string())?;
+            PreparedWalk::Semantic(input,client)
+        } else {PreparedWalk::Plain(walked)};
+        Ok((provider_id, pcfg, model, key, config.context.clone(), walked))
+    }).await?;
+    let walked = match walked {
+        PreparedWalk::Plain(walked) => walked,
+        PreparedWalk::Semantic(input, client) => {
+            input.rank(&client).await.map_err(|e| e.to_string())?
+        }
+    };
+    let window = pcfg.context_window;
+    let output = pcfg.max_output_tokens;
+    let bundle = blocking_job_cancellable(move |cancelled| {
+        assemble_cancellable(&walked, &context, window, output, cancelled)
+            .map_err(|e| e.to_string())
     })
     .await?;
     prepared().await;
-    let messages = wit_core::checked_opening_messages(
-        &bundle,
-        &question,
-        pcfg.context_window,
-        pcfg.max_output_tokens,
-    )
-    .map_err(|err| err.to_string())?;
+    let messages = if local_tokenizer {
+        let tokenizer = wit_core::LocalInference::new(&pcfg, &model).map_err(|e| e.to_string())?;
+        let messages = wit_core::build_messages(&bundle, &question);
+        tokenizer
+            .check_chat_budget(&messages, window, output)
+            .await
+            .map_err(|e| e.to_string())?;
+        messages
+    } else {
+        wit_core::checked_opening_messages(&bundle, &question, window, output)
+            .map_err(|e| e.to_string())?
+    };
     let client = ProviderClient::build(&pcfg, key).map_err(|err| err.to_string())?;
+    let client = if local_tokenizer {
+        client.with_stream_usage()
+    } else {
+        client
+    };
     let req = ChatRequest {
         model: model.clone(),
         messages,

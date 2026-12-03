@@ -261,3 +261,12 @@ generation. These are milestones, not token or file counts. Notifications
 contain only a token, progress/total and a generic phase description. A
 failed request does not emit a success completion. No notification is sent
 without a token.
+
+
+## Opt-in local embeddings and tokenizer
+
+wit_ask accepts embedding_provider (a configured local provider id,
+mutually exclusive with relevant and content_relevant) and local_tokenizer
+(boolean, default false). These share the CLI safety constraints. Preview
+remains offline. No new tool-level response shape or cloud fallback.
+See the CLI documentation for explicit trust and byte limits.

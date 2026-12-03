@@ -100,11 +100,17 @@ pub enum Command {
         #[arg(long, conflicts_with = "json")]
         ndjson: bool,
         /// Prefer files whose paths match the question.
-        #[arg(long, conflicts_with = "content_relevant")]
+        #[arg(long, conflicts_with_all = ["content_relevant", "embedding_provider"])]
         relevant: bool,
         /// Rank by path and bounded local content-prefix matches.
-        #[arg(long, conflicts_with = "relevant")]
+        #[arg(long, conflicts_with_all = ["relevant", "embedding_provider"])]
         content_relevant: bool,
+        /// Explicit local keyless embedding provider id; sends bounded candidate text to it.
+        #[arg(long, value_name = "ID", conflicts_with_all = ["relevant", "content_relevant"])]
+        embedding_provider: Option<String>,
+        /// Count the chat prompt via a local single-model llama.cpp-compatible tokenizer.
+        #[arg(long)]
+        local_tokenizer: bool,
         /// Files or directories to ask about.
         #[arg(value_name = "PATH", num_args(1..), required = true)]
         paths: Vec<PathBuf>,
@@ -115,6 +121,12 @@ pub enum Command {
         provider: Option<String>,
         #[arg(long, value_name = "MODEL")]
         model: Option<String>,
+        /// Count the projected chat prompt using the local server tokenizer.
+        #[arg(long)]
+        local_tokenizer: bool,
+        /// Fit bounded verbatim excerpts of older complete turns in remaining history budget.
+        #[arg(long)]
+        compact_history: bool,
         #[arg(value_name = "PATH", num_args(1..), required = true)]
         paths: Vec<PathBuf>,
     },

@@ -15,18 +15,19 @@ pub mod providers;
 pub mod secrets;
 
 pub use chat::{
-    ChatProjection, ChatSession, MAX_QUESTION_BYTES, SYSTEM_PROMPT, build_messages,
-    checked_opening_messages, project_chat_turn, validate_question,
+    ChatProjection, ChatSession, CompactProjection, MAX_QUESTION_BYTES, SYSTEM_PROMPT,
+    build_messages, checked_opening_messages, project_chat_turn, project_chat_turn_compact,
+    validate_question,
 };
 pub use config::{
     ApiKeySource, Config, ContextConfig, LoadedConfig, MenuConfig, ProviderConfig, ProviderKind,
     UiConfig, UpdateConfig,
 };
 pub use context::{
-    ContentIndex, ContextBundle, ContextFile, ContextFileStatus, IndexStats, SkipReason,
-    WalkResult, WalkStatus, WalkedFile, assemble, assemble_cancellable, effective_byte_budget,
-    effective_token_budget, estimate_tokens, prioritize_content, prioritize_paths, walk,
-    walk_cancellable,
+    ContentIndex, ContextBundle, ContextFile, ContextFileStatus, IndexStats, SemanticInput,
+    SkipReason, WalkResult, WalkStatus, WalkedFile, assemble, assemble_cancellable,
+    effective_byte_budget, effective_token_budget, estimate_tokens, prioritize_content,
+    prioritize_paths, walk, walk_cancellable,
 };
 pub use error::{Result, WitError};
 pub use locale::{SUPPORTED_LOCALES, resolve_locale, system_locale};
@@ -37,7 +38,7 @@ pub use menu::{
 pub use paths::AppPaths;
 pub use providers::{
     AnthropicProvider, CachedModels, ChatEvent, ChatMessage, ChatRequest, ChatRole,
-    DiscoveredProvider, DiscoveryStatus, GeminiProvider, MAX_FUTURE_SKEW_SECS,
+    DiscoveredProvider, DiscoveryStatus, GeminiProvider, LocalInference, MAX_FUTURE_SKEW_SECS,
     MODELS_CACHE_VERSION, MODELS_TTL_SECS, ModelInfo, ModelsCacheFile, OpenAiProvider,
     ProviderClient, ProviderPreset, REASONING_EFFORTS, SseDecoder, SseEvent, Usage,
     discover_local_providers, is_local_provider, is_valid_reasoning_effort,
