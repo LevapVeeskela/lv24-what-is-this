@@ -266,8 +266,8 @@ afterEach(() => {
 });
 
 describe("Agent chat integration",()=>{
-  async function start(){
-    const backend=mockBackend(dto());
+  async function start(kind: ProviderDto["kind"]="openai_compat"){
+    const backend=mockBackend(dto({providers:[{...provider,kind}]}));
     const user=userEvent.setup();
     render(<App/>);
     await screen.findByText("Ask about the selected files.");
@@ -283,8 +283,8 @@ describe("Agent chat integration",()=>{
     expect(backend.chatCalls).toHaveLength(0);
     return {backend,user,requestId,proposal};
   }
-  it("requires separate exact call and disclosure decisions, even without selected files",async()=>{
-    const {backend,user,requestId,proposal}=await start();
+  it.each(["openai_compat","anthropic","gemini"] as const)("%s: requires separate exact call and disclosure decisions, even without selected files",async(kind)=>{
+    const {backend,user,requestId,proposal}=await start(kind);
     await act(async()=>{await emit("agent://decision",{requestId:"stale",phase:"approval",proposal});});
     expect(screen.queryByRole("button",{name:"Execute once"})).toBeNull();
     await act(async()=>{await emit("agent://decision",{requestId,phase:"approval",proposal});});
