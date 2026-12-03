@@ -90,7 +90,7 @@ launched (see `docs/windows-menu.md`).
 
 - Cargo builds/tests use the base Tauri config without executable resource copies; no placeholders or prebuilt release binaries are needed.
 - Build the release binaries with `cargo build --release -p wit-cli -p wit-mcp -p wit-menu -p wit-update`.
-- Run `pnpm --filter what-is-this-desktop bundle:windows`: it builds the production GUI and then runs the NSIS-only overlay with strict x64 PE staging. The ordinary `tauri build --no-bundle` produces just the GUI. Never commit the staged binary copies.
+- Run `pnpm --filter what-is-this-desktop bundle:windows`: it builds the production GUI and then runs the NSIS-only overlay with strict x64 PE staging and `--no-binary-patching`. This project uses its own signed ZIP updater, not Tauri's per-bundle updater; the installed GUI must be byte-identical to the release archive. The ordinary `tauri build --no-bundle` produces just the GUI. Never commit the staged binary copies.
 
 ## Updates
 

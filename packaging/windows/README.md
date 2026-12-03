@@ -1,6 +1,6 @@
 # Windows packaging (Explorer menu + NSIS installer)
 
-App version **0.1.2** (workspace `Cargo.toml`, `apps/desktop/package.json`
+App version **0.1.3** (unpublished candidate) (workspace `Cargo.toml`, `apps/desktop/package.json`
 and `tauri.conf.json`). The MSIX identity version (`1.0.0.0`,
 `wit_shell::PACKAGE_VERSION`) is a separate package version and does not
 follow the product version.

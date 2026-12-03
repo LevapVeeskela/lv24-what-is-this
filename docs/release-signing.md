@@ -260,3 +260,8 @@ On December 3, 2026, the local Windows run passed with the installed
 0.1.1 payload as read-only source and the freshly built 0.1.2 payload.
 Clean NSIS install/uninstall requires the separate hosted runner;
 local syntax checking is not evidence that the installer ran.
+
+
+## Manual NSIS attachment
+
+The release workflow now retains the exact clean-runner-verified NSIS executable as `what-is-this-windows-x86_64-setup.exe` and includes its digest in `checksums.txt`. The signed v1 updater manifest still lists the compatible zip assets only. The EXE is not an Authenticode-signed binary and its standalone checksum is not authenticated by that manifest. The published tag must match all three product version declarations (Cargo, desktop package and Tauri).

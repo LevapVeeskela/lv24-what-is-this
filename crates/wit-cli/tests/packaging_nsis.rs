@@ -72,7 +72,7 @@ fn cargo_build_never_stages_executable_payloads() {
     .unwrap();
     assert_eq!(
         package["scripts"]["bundle:windows"],
-        "tauri build --no-bundle && tauri bundle --config src-tauri/tauri.bundle.conf.json --bundles nsis"
+        "tauri build --no-bundle && tauri bundle --config src-tauri/tauri.bundle.conf.json --bundles nsis --no-binary-patching"
     );
 }
 

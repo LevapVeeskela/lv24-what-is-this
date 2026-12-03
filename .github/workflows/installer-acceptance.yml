@@ -11,6 +11,9 @@ on:
       - 'packaging/windows/nsis/**'
       - 'apps/desktop/src-tauri/tauri*.conf.json'
       - 'apps/desktop/scripts/prepare-resources.mjs'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'apps/desktop/package.json'
 permissions:
   contents: read
 concurrency:

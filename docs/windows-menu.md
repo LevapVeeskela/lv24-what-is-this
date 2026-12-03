@@ -183,7 +183,7 @@ it and a unit test fails on drift, and `menu status`/`doctor` compare the
 installed package version with it. Payload identity is the package version
 plus the PE architecture and the registered `MenuDllPath` bytes — there is no
 separate DLL file-version check. `menu-cache.json.version` is the cache schema
-version, not the package version; the product release version (0.1.2) is
+version, not the package version; the product release version (0.1.3 candidate) is
 independent of both. Do not bump `PACKAGE_VERSION` unless the installer flow
 requires it — a signed package cannot be re-registered under the same identity
 with a lower version.

@@ -5,7 +5,7 @@ members = ["crates/wit-core", "crates/wit-cli", "crates/wit-mcp", "crates/wit-co
 default-members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
@@ -18,12 +18,12 @@ unsafe_code = "deny"
 all = "warn"
 
 [workspace.dependencies]
-wit-core = { path = "crates/wit-core", version = "0.1.2" }
-wit-contract = { path = "crates/wit-contract", version = "0.1.2" }
-wit-menu = { path = "crates/wit-menu", version = "0.1.2" }
-wit-shell = { path = "crates/wit-shell", version = "0.1.2" }
-wit-mcp = { path = "crates/wit-mcp", version = "0.1.2" }
-wit-update = { path = "crates/wit-update", version = "0.1.2" }
+wit-core = { path = "crates/wit-core", version = "0.1.3" }
+wit-contract = { path = "crates/wit-contract", version = "0.1.3" }
+wit-menu = { path = "crates/wit-menu", version = "0.1.3" }
+wit-shell = { path = "crates/wit-shell", version = "0.1.3" }
+wit-mcp = { path = "crates/wit-mcp", version = "0.1.3" }
+wit-update = { path = "crates/wit-update", version = "0.1.3" }
 anyhow = "1"
 base64 = "0.23.1"
 clap = { version = "4.6.10", features = ["derive"] }

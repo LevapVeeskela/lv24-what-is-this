@@ -29,7 +29,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
-      - name: Require the tag to match Cargo.toml and tauri.conf.json
+      - name: Require the tag to match Cargo.toml, package.json and tauri.conf.json
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME#v}"
@@ -41,6 +41,11 @@ jobs:
             }
           ' Cargo.toml)"
           tauri_version="$(python3 -c 'import json; print(json.load(open("apps/desktop/src-tauri/tauri.conf.json"))["version"])')"
+          package_version="$(python3 -c 'import json; print(json.load(open("apps/desktop/package.json"))["version"])')"
+          if [ "$package_version" != "$tag" ]; then
+            echo "::error::desktop package version does not match tag"
+            exit 1
+          fi
           if [ -z "$cargo_version" ]; then
             echo "::error::could not read the [workspace.package] version from Cargo.toml"
             exit 1
@@ -136,6 +141,13 @@ jobs:
           $installer = @(Get-ChildItem target/release/bundle/nsis -Filter '*.exe')
           if ($installer.Count -ne 1) { throw "expected exactly one NSIS installer" }
           ./packaging/windows/nsis/smoke-install.ps1 -Installer $installer[0].FullName -ReleaseDir target/release
+      - name: Preserve the verified NSIS installer
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $installer = @(Get-ChildItem target/release/bundle/nsis -Filter '*.exe')
+          if ($installer.Count -ne 1) { throw 'expected exactly one NSIS installer' }
+          Copy-Item -LiteralPath $installer[0].FullName -Destination dist/what-is-this-windows-x86_64-setup.exe
       - name: Package the GUI archive
         shell: pwsh
         run: |
@@ -164,7 +176,9 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: windows-x86_64-gui
-          path: dist/what-is-this-windows-x86_64-gui.zip
+          path: |
+            dist/what-is-this-windows-x86_64-gui.zip
+            dist/what-is-this-windows-x86_64-setup.exe
           if-no-files-found: error
 
   publish:
@@ -184,7 +198,8 @@ jobs:
       - name: Checksums
         run: |
           cd dist
-          sha256sum ./*.zip | tee checksums.txt
+          test -s what-is-this-windows-x86_64-setup.exe
+          sha256sum ./*.zip ./what-is-this-windows-x86_64-setup.exe | tee checksums.txt
       - name: Build and sign the release manifest
         env:
           WIT_RELEASE_SIGNING_KEY: ${{ secrets.WIT_RELEASE_SIGNING_KEY }}
@@ -248,4 +263,4 @@ jobs:
             --title "What Is This? ${GITHUB_REF_NAME#v}" \
             --generate-notes \
             $prerelease \
-            dist/*.zip dist/checksums.txt dist/release.json dist/release.json.sig
+            dist/*.zip dist/what-is-this-windows-x86_64-setup.exe dist/checksums.txt dist/release.json dist/release.json.sig
