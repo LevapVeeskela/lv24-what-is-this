@@ -96,6 +96,41 @@ impl OpenAiProvider {
             .collect())
     }
 
+    /// One native tool round. It never executes a tool and does not retry
+    /// POST on failure. The ordinary streaming adapter remains unchanged.
+    pub async fn tool_round(
+        &self,
+        dialogue: &mut super::tool_calls::ToolDialogue,
+    ) -> Result<super::tool_calls::ToolRound> {
+        let body = dialogue.body()?;
+        let url = format!("{}/chat/completions", self.base_url);
+        let mut request = self.client.post(url).json(&body);
+        if let Some(key) = &self.key
+            && !key.expose().is_empty()
+        {
+            request = request.bearer_auth(key.expose());
+        }
+        request = http::apply_headers(request, &self.headers)?;
+        let bytes = tokio::time::timeout(std::time::Duration::from_secs(180), async {
+            let response = request
+                .send()
+                .await
+                .map_err(|error| http::transport_error(error, self.key.as_ref()))?;
+            let status = response.status();
+            if !status.is_success() {
+                // Do not reflect tool arguments or potentially sensitive
+                // result text from a provider's error response.
+                return Err(WitError::Provider(format!("tool round HTTP {status}")));
+            }
+            http::read_body_strict(response, super::tool_calls::MAX_ROUND_BODY).await
+        })
+        .await
+        .map_err(|_| WitError::Provider("tool round timed out".into()))??;
+        let parsed = serde_json::from_slice(&bytes)
+            .map_err(|_| WitError::Provider("invalid tool round response JSON".into()))?;
+        dialogue.accept(parsed)
+    }
+
     /// Stream a chat completion via `POST {base}/chat/completions`.
     ///
     /// Sends `stream: true` with the model, messages and `max_tokens`;

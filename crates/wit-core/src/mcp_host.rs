@@ -292,7 +292,7 @@ pub fn catalog(registry: &Registry) -> Vec<ServerInfo> {
         })
         .collect()
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Tool {
     pub name: String,
@@ -490,6 +490,26 @@ pub async fn list_tools(registry: &Registry, id: &str) -> Result<Vec<Tool>> {
 /// Explicitly selected call; no implicit model forwarding. Discovery is repeated
 /// in the same session to ensure the selected tool is still present.
 pub async fn call_tool(registry: &Registry, id: &str, name: &str, args: Value) -> Result<Value> {
+    call_tool_checked(registry, id, name, None, args).await
+}
+
+/// An agent approval is bound to the discovered tool metadata as well as
+/// the server configuration. Recheck in the same session as execution.
+pub async fn call_selected_tool(
+    registry: &Registry,
+    id: &str,
+    tool: &Tool,
+    args: Value,
+) -> Result<Value> {
+    call_tool_checked(registry, id, &tool.name, Some(tool), args).await
+}
+async fn call_tool_checked(
+    registry: &Registry,
+    id: &str,
+    name: &str,
+    expected: Option<&Tool>,
+    args: Value,
+) -> Result<Value> {
     registry.validate()?;
     let server = registry.enabled(id)?;
     if !args.is_object() || serde_json::to_vec(&args)?.len() > 65536 {
@@ -497,8 +517,13 @@ pub async fn call_tool(registry: &Registry, id: &str, name: &str, args: Value) -
     }
     tokio::time::timeout(DEADLINE, async {
         let mut peer = Peer::start(id, server).await?;
-        if !peer.tools().await?.iter().any(|t| t.name == name) {
-            return Err(err("tool not advertised"));
+        if !peer
+            .tools()
+            .await?
+            .iter()
+            .any(|t| t.name == name && expected.is_none_or(|e| e == t))
+        {
+            return Err(err("tool not advertised or its metadata changed"));
         }
         peer.request("tools/call", json!({"name":name,"arguments":args}))
             .await

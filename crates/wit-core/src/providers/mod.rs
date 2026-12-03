@@ -10,6 +10,7 @@ pub mod models_cache;
 pub mod openai;
 pub mod preset;
 pub mod sse;
+pub mod tool_calls;
 
 use tokio::sync::mpsc;
 
