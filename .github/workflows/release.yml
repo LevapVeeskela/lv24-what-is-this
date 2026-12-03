@@ -28,7 +28,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Require the tag to match Cargo.toml and tauri.conf.json
         run: |
           set -euo pipefail
@@ -72,8 +72,8 @@ jobs:
             slug: linux-x86_64
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable action; toolchain pinned below
         with:
           toolchain: "1.95.0"
       - uses: Swatinem/rust-cache@v2
@@ -96,7 +96,7 @@ jobs:
           test -f target/release/what-is-this
           test -f target/release/what-is-this-mcp
           zip -j "dist/what-is-this-${{ matrix.slug }}.zip" target/release/what-is-this target/release/what-is-this-mcp
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.slug }}
           path: dist/*.zip
@@ -110,8 +110,8 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable action; toolchain pinned below
         with:
           toolchain: "1.95.0"
       - uses: Swatinem/rust-cache@v2
@@ -155,7 +155,7 @@ jobs:
           if (Test-Path $zip) { Remove-Item $zip -Force }
           Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip -CompressionLevel Optimal
           Get-ChildItem $stage | Select-Object -ExpandProperty Name | Sort-Object
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: windows-x86_64-gui
           path: dist/what-is-this-windows-x86_64-gui.zip
@@ -166,12 +166,12 @@ jobs:
     needs: [guard, build, build-gui]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable action; toolchain pinned below
         with:
           toolchain: "1.95.0"
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true

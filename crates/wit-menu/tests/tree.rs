@@ -208,10 +208,19 @@ fn missing_cache_falls_back_to_setup() {
 }
 
 #[test]
-fn cache_reloads_when_mtime_changes() {
+fn cache_reloads_when_length_changes_at_same_mtime() {
     let dir = tempfile::tempdir().unwrap();
     let setup = cache_with("en", true, true, Vec::new());
     let path = write_cache(&dir, "menu-cache.json", &setup);
+    // Windows filesystem timestamp granularity can make consecutive
+    // writes share the same mtime. Pin the initial timestamp.
+    let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
     assert_eq!(
         MenuTree::load(&path).root_action(),
         &RootAction::InvokeSetup
@@ -220,6 +229,14 @@ fn cache_reloads_when_mtime_changes() {
     let live = cache_with("en", true, true, vec![provider("a", "A", "m1", true)]);
     let raw = serde_json::to_string_pretty(&live).unwrap();
     std::fs::write(&path, raw).unwrap();
+    // Force the exact same timestamp to exercise the length fingerprint.
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), old);
 
     let tree = MenuTree::load(&path);
     assert_eq!(
