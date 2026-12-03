@@ -302,3 +302,17 @@ https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization
 https://www.rfc-editor.org/rfc/rfc9207
 https://www.rfc-editor.org/rfc/rfc8707
 https://www.rfc-editor.org/rfc/rfc7636
+
+## Implementation checkpoint (not an enabled OAuth feature)
+
+The core now contains PKCE/state primitives, metadata validation, a bounded
+HTTPS discovery fetcher with explicit origin approval and pinned public IPv4
+addresses, authorization URL and callback parsing, and a one-shot IPv4
+loopback listener. These modules are not wired into MCP operations or the UI.
+The discovery policy currently rejects non-443 HTTPS endpoints and does not
+support IPv6 transport; metadata requires a pre-registered public client,
+S256 and issuer identification. Full discovery orchestration, challenge
+handling, token exchange/storage/refresh, browser launch, configuration and
+UI integration remain outstanding. No live external OAuth interoperability
+or production E2E has been established. Existing bearer and unauthenticated
+MCP flows are unchanged.

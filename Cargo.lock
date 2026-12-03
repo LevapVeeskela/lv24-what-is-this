@@ -5777,6 +5777,7 @@ dependencies = [
  "hex",
  "ignore",
  "keyring",
+ "rand_core 0.9.5",
  "reqwest",
  "serde",
  "serde_json",
