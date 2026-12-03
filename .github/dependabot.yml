@@ -60,6 +60,10 @@ updates:
     open-pull-requests-limit: 5
     commit-message:
       prefix: "chore"
+    # Toolchain action refs are not Rust releases. Review the SHA and
+    # rust-toolchain.toml together instead of accepting numeric ref bumps.
+    ignore:
+      - dependency-name: "dtolnay/rust-toolchain"
     groups:
       github-actions-minor-patch:
         patterns: ["*"]
