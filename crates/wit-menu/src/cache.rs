@@ -24,14 +24,16 @@ use crate::tree::MenuTree;
 /// Default cache location: `%LOCALAPPDATA%\LV24\WhatIsThis\menu-cache.json`.
 #[must_use]
 pub fn default_cache_path() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA")
-        .filter(|value| !value.is_empty())
-        .map(|base| {
-            Path::new(&base)
-                .join("LV24")
-                .join("WhatIsThis")
-                .join("menu-cache.json")
-        })
+    cache_path_for(std::env::var_os("LOCALAPPDATA").as_deref())
+}
+
+fn cache_path_for(base: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    base.filter(|value| !value.is_empty()).map(|base| {
+        Path::new(base)
+            .join("LV24")
+            .join("WhatIsThis")
+            .join("menu-cache.json")
+    })
 }
 
 /// Map a locale tag to a supported menu locale: `ru*` → `"ru"`,
@@ -205,22 +207,14 @@ mod tests {
     }
 
     #[test]
-    #[allow(unsafe_code)]
-    // SAFETY: the test sets and restores `LOCALAPPDATA` synchronously within
-    // itself, and no other test in this process reads that variable, so no
-    // concurrent observation of the transient value is possible.
     fn default_cache_path_ends_with_menu_cache_json() {
-        let previous = std::env::var_os("LOCALAPPDATA");
-        unsafe {
-            std::env::set_var("LOCALAPPDATA", r"C:\Users\test\AppData\Local");
-        }
-        let path = default_cache_path().expect("LOCALAPPDATA is set");
-        assert!(path.ends_with(Path::new(r"LV24\WhatIsThis\menu-cache.json")));
-        unsafe {
-            match previous {
-                Some(value) => std::env::set_var("LOCALAPPDATA", value),
-                None => std::env::remove_var("LOCALAPPDATA"),
-            }
-        }
+        let base = Path::new("test-local-app-data");
+        let path = cache_path_for(Some(base.as_os_str())).unwrap();
+        assert_eq!(
+            path,
+            base.join("LV24").join("WhatIsThis").join("menu-cache.json")
+        );
+        assert_eq!(cache_path_for(None), None);
+        assert_eq!(cache_path_for(Some(std::ffi::OsStr::new(""))), None);
     }
 }
