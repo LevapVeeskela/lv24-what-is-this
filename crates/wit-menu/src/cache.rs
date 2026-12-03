@@ -2,7 +2,7 @@
 //!
 //! The DLL serves titles on Explorer's UI thread, where disk reads are a
 //! bug: the cache file is read once and memoized, then re-read only when
-//! its modification time changes ([`load_tree`]). A missing or corrupt file
+//! its modification time or length changes ([`load_tree`]). A missing or corrupt file
 //! never propagates an error — it yields [`MenuTree::setup_fallback`], a
 //! live "Set up…" root, so the menu stays visible and repairable.
 //!
@@ -91,7 +91,7 @@ pub fn effective_locale(cache: &MenuCache) -> String {
 
 struct CachedTree {
     path: PathBuf,
-    mtime: Option<SystemTime>,
+    fingerprint: Option<(SystemTime, u64)>,
     tree: MenuTree,
 }
 
@@ -111,20 +111,22 @@ pub fn clear_cache() {
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
 }
 
-/// Load the tree for `path`, re-reading only when the file's mtime changed.
+/// Load the tree for `path`, re-reading when the file's modification time or length changes.
 ///
 /// Missing or corrupt files yield a live setup-fallback tree, never an
 /// error: the menu must stay visible so the user can repair it.
 #[must_use]
 pub fn load_tree(path: &Path) -> MenuTree {
-    let mtime = fs::metadata(path).and_then(|meta| meta.modified()).ok();
+    let fingerprint = fs::metadata(path)
+        .and_then(|meta| Ok((meta.modified()?, meta.len())))
+        .ok();
     {
         let guard = slot()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(cached) = guard.as_ref()
             && cached.path == path
-            && cached.mtime == mtime
+            && cached.fingerprint == fingerprint
         {
             return cached.tree.clone();
         }
@@ -134,7 +136,7 @@ pub fn load_tree(path: &Path) -> MenuTree {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(CachedTree {
         path: path.to_path_buf(),
-        mtime,
+        fingerprint,
         tree: tree.clone(),
     });
     tree
