@@ -19,6 +19,7 @@ pub mod mcp_oauth_discovery;
 pub mod mcp_oauth_loopback;
 pub mod mcp_oauth_metadata;
 pub mod mcp_oauth_tokens;
+pub mod mcp_result;
 pub mod menu;
 pub mod paths;
 pub mod providers;

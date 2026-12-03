@@ -280,6 +280,7 @@ impl HttpPeer {
             }
             let value = serde_json::from_slice(&bytes).map_err(|_| err("invalid HTTP MCP JSON"))?;
             return self.complete(
+                method,
                 parse_response(value, id)?.ok_or_else(|| err("missing HTTP MCP response"))?,
             );
         }
@@ -309,24 +310,18 @@ impl HttpPeer {
                 let value =
                     serde_json::from_str(&event.data).map_err(|_| err("invalid HTTP MCP event"))?;
                 if let Some(result) = parse_response(value, id)? {
-                    return self.complete(result);
+                    return self.complete(method, result);
                 }
             }
         }
         Err(err("HTTP MCP stream ended without a complete response"))
     }
-    fn complete(&self, result: Value) -> Result<Value> {
-        if self.modern
-            && (result["resultType"] != "complete"
-                || result.get("inputRequests").is_some()
-                || result.get("requestState").is_some()
-                || result.get("task").is_some())
-        {
-            return Err(err(
-                "unsupported or incomplete modern MCP result; no automatic retry",
-            ));
+    fn complete(&self, method: &str, result: Value) -> Result<Value> {
+        if self.modern {
+            crate::mcp_result::require_complete(method, result)
+        } else {
+            Ok(result)
         }
-        Ok(result)
     }
     pub(super) async fn close(&self) {
         if !self.modern && self.session.is_some() {
@@ -833,6 +828,46 @@ mod tests {
         server.verify().await;
         assert_eq!(server.received_requests().await.unwrap().len(), 5);
     }
+
+    #[tokio::test]
+    async fn modern_refuses_unnegotiated_tasks_and_mixed_results_without_replay() {
+        for envelope in [
+            json!({"resultType":"task","taskId":"PRIVATE-task","status":"working",
+                "createdAt":"2026-12-03T00:00:00Z","lastUpdatedAt":"2026-12-03T00:00:00Z","ttlMs":null}),
+            json!({"resultType":"complete","content":[],"taskId":"PRIVATE-task"}),
+        ] {
+            let server = MockServer::start().await;
+            modern_discover(&server).await;
+            modern_list(&server).await;
+            Mock::given(method("POST"))
+                .and(path("/mcp"))
+                .and(header("mcp-method", "tools/call"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(reply(3, envelope)))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let r = modern_registry(format!("{}/mcp", server.uri()));
+            let error = crate::mcp_host::call_tool(&r, "remote", "echo", json!({}))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(!error.contains("PRIVATE"));
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(requests.len(), 3);
+            assert!(
+                requests
+                    .iter()
+                    .all(|r| !r.headers.contains_key("mcp-session-id"))
+            );
+            let call: Value = serde_json::from_slice(&requests[2].body).unwrap();
+            assert_eq!(
+                call["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"],
+                json!({})
+            );
+            server.verify().await;
+        }
+    }
+
     #[tokio::test]
     async fn modern_refuses_legacy_session_and_never_downgrades() {
         let server = MockServer::start().await;
