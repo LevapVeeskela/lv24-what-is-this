@@ -209,3 +209,11 @@ The release candidate also tests 640, 760, 900, 1100 and 1200 CSS-pixel
 viewports in all three locales. Long code and wide tables stay within
 independent scroll regions. The real screenshot harness clears viewport
 emulation before attempting native window input.
+
+For an opt-in physical Explorer drag/drop check, use an interactive Windows
+desktop and set WIT_TEST_EXPLORER_DRAG_ONLY=1 before running the screenshot
+harness. The test opens a dedicated fixture Explorer window, validates the
+source and destination hit targets, sends actual mouse input, and checks
+that the context count grows. Close other app instances first; do not
+interact with the mouse during this test. No existing Explorer window is
+reused or closed.

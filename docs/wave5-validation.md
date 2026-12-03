@@ -191,3 +191,47 @@ The mutation campaign exposed a redundant dimension-mismatch fixture;
 its mismatched vector is now nonzero to isolate the dimension guard.
 The tokenizer is a server-specific measured count, not a universal
 tokenizer guarantee. Native OS drag/drop itself is not covered by UIA.
+
+### Final gate at a6e818b
+
+WINDOWS_FINAL_GATE=0; Linux headless LINUX_FINAL_GATE=0.
+The isolated targeted mutation campaign killed all six mutants (6/6).
+The real BGE-M3 semantic smoke passed after weighted RRF correction.
+Native WebView2 chat and context clear passed. Physical Explorer drag/drop
+and full Windows ancestor race freedom remain outside this evidence.
+
+### Release stabilization
+
+Windows contract tests: real junction rejected in no-follow mode, accepted
+in explicit follow mode; junction-based request removal cannot delete the
+target. A directory handle with attribute-only access did not prevent
+rename on Windows. The corrected directory read/list handle with read-only
+sharing prevents the tested ancestor rename; no claim of absolute TOCTOU
+freedom. Device namespace, named-pipe share, ADS and ambiguous names are
+rejected. A wider NT handle-relative design would need a separately
+reviewed safe API under the repository's no-unsafe policy.
+
+WebView2 layout regression: all five sizes (640/760/900/1100/1200 CSS px)
+passed in each of EN/RU/ZH-CN, including English chat with wide Markdown
+and localized welcome. Six real screenshots, including localized heroes,
+are stored under docs/screenshots.
+
+### v0.1.2 release-candidate results
+
+WINDOWS_V012_GATE=0 (fmt, Clippy, workspace tests, Cargo Deny);
+LINUX_V012_GATE=0 (headless Clippy and workspace tests);
+FRONTEND_V012_GATE=0 (frozen offline install, lint, typecheck,
+126 tests, production build); NATIVE_V012=0 (fresh 0.1.2 binary,
+native chat and context edit). EXPLORER_V012=0 and
+EXPLORER_DRAG_E2E=PASS: a real temporary Explorer window supplied a fourth
+file via Windows drag/drop to the actual WebView2 app, and the UI context
+count changed from three to four. Initial attempts were deliberately
+aborted on hit-testing/focus errors; a later cursor-warp attempt did not
+deliver native events. The final harness uses validated mouse input and
+checks the button state and destination. Run on an interactive desktop:
+PowerShell: set WIT_TEST_EXPLORER_DRAG_ONLY=1 in the test process environment
+and run node scripts/capture_desktop_docs.mjs. It uses only synthetic files
+and refuses unsafe hit targets. Six screenshots and 19 local README
+references per language validated. Physical drag proof does not imply
+absolute Windows filesystem race freedom. Release download/update smoke
+requires the signed public artifact and is distinct from these local gates.
