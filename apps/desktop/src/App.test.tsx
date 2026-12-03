@@ -3,7 +3,7 @@ import { act } from "react";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { mockIPC } from "@tauri-apps/api/mocks";
-import { emit } from "@tauri-apps/api/event";
+import { emit, TauriEvent } from "@tauri-apps/api/event";
 import { App } from "./App";
 import { APP_EVENTS } from "./api/events";
 import type { AppStateDto, ModelInfoDto, ProviderDto } from "./api/state";
@@ -102,6 +102,11 @@ interface Backend {
   rejectSwitch: Array<(err: unknown) => void>;
   setupCalls: Array<Record<string, unknown>>;
   updateApplyCalls: number;
+  editCalls: Array<{ expectedPaths: string[]; expectedRevision: string | null; paths: string[] }>;
+  resolveEdit: Array<(value: unknown) => void>;
+  rejectEdit: Array<(err: unknown) => void>;
+  chatCalls: Array<{ requestId: string; prompt: string }>;
+  resolveChat: Array<(value: unknown) => void>;
 }
 
 interface BackendOptions {
@@ -133,6 +138,11 @@ function mockBackend(state: AppStateDto, options: BackendOptions = {}): Backend 
     rejectSwitch: [],
     setupCalls: [],
     updateApplyCalls: 0,
+    editCalls: [],
+    resolveEdit: [],
+    rejectEdit: [],
+    chatCalls: [],
+    resolveChat: [],
   };
   mockIPC(
     (cmd, args) => {
@@ -144,6 +154,17 @@ function mockBackend(state: AppStateDto, options: BackendOptions = {}): Backend 
       }
       if (cmd === "list_presets") {
         return options.presets ?? [];
+      }
+      if (cmd === "edit_context") {
+        backend.editCalls.push(args as Backend["editCalls"][number]);
+        return new Promise((resolve, reject) => {
+          backend.resolveEdit.push(resolve);
+          backend.rejectEdit.push(reject);
+        });
+      }
+      if (cmd === "chat_start") {
+        backend.chatCalls.push(args as Backend["chatCalls"][number]);
+        return new Promise((resolve) => backend.resolveChat.push(resolve));
       }
       if (cmd === "prepare_session") {
         const payload = args as PrepareArgs;
@@ -233,6 +254,129 @@ async function flushEffectQueue(): Promise<void> {
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+});
+
+describe("App history budget", () => {
+  it("shows omitted history after fast completion and ignores superseded turns", async () => {
+    const backend=mockBackend(dto());
+    const user=userEvent.setup();
+    render(<App />);
+    await screen.findByText("Ask about the selected files.");
+    await flushEffectQueue();
+    await act(async () => {
+      await emit(APP_EVENTS.request,{
+        requestId:"11",paths:["C:\\a.txt"],provider:"p",model:"saved-model",
+        summary:{contextRevision:"11",provider:"p",model:"saved-model",files:1,totalBytes:10,estimatedTokens:3,truncated:false},
+      });
+    });
+    const composer=screen.getByRole("textbox",{name:/Ask about the selected files/});
+    await user.type(composer,"first question{Enter}");
+    await waitFor(()=>expect(backend.chatCalls).toHaveLength(1));
+    await act(async()=>{
+      const requestId=backend.chatCalls[0]!.requestId;
+      await emit(APP_EVENTS.chatDelta,{requestId,text:"answer"});
+      await emit(APP_EVENTS.chatDone,{requestId,reason:"stop",usage:null});
+    });
+    await act(async()=>backend.resolveChat[0]?.({omittedMessages:4}));
+    await screen.findByText("4 older history messages were omitted from this request to fit the context window.");
+    await user.type(composer,"second question{Enter}");
+    await waitFor(()=>expect(backend.chatCalls).toHaveLength(2));
+    await act(async()=>{
+      await emit(APP_EVENTS.chatDone,{requestId:backend.chatCalls[1]!.requestId,reason:"stop",usage:null});
+      await emit(APP_EVENTS.request,{
+        requestId:"12",paths:["C:\\b.txt"],provider:"p",model:"saved-model",
+        summary:{contextRevision:"12",provider:"p",model:"saved-model",files:1,totalBytes:10,estimatedTokens:3,truncated:false},
+      });
+      backend.resolveChat[1]?.({omittedMessages:8});
+    });
+    expect(screen.queryByText(/8 older history messages/)).toBeNull();
+  });
+});
+
+describe("App context edits", () => {
+  it("shows drop feedback without changing selection until drop, and clears it on leave", async () => {
+    const backend = mockBackend(dto());
+    render(<App />);
+    await screen.findByText("Ask about the selected files.");
+    await flushEffectQueue();
+    await act(async () => {
+      await emit(TauriEvent.DRAG_ENTER, { paths: ["C:\\new.txt"] });
+    });
+    await screen.findByText("Drop to add files to context");
+    expect(backend.editCalls).toHaveLength(0);
+    await act(async () => { await emit(TauriEvent.DRAG_LEAVE, null); });
+    expect(screen.queryByText("Drop to add files to context")).toBeNull();
+    await act(async () => {
+      await emit(TauriEvent.DRAG_ENTER, { paths: ["C:\\new.txt"] });
+      await emit(TauriEvent.DRAG_DROP, { paths: ["C:\\new.txt"] });
+    });
+    expect(screen.queryByText("Drop to add files to context")).toBeNull();
+    await waitFor(() => expect(backend.editCalls).toHaveLength(1));
+    await act(async () => backend.resolveEdit[0]?.({
+      requestId: "4", contextRevision: "4", provider: "p", model: "saved-model",
+      files: 1, totalBytes: 20, estimatedTokens: 5, truncated: false,
+    }));
+  });
+
+  it("appends dropped roots, preserves old selection on failure, and allows removal", async () => {
+    const backend = mockBackend(dto());
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByText("Ask about the selected files.");
+    await flushEffectQueue();
+    await act(async () => {
+      await emit(TauriEvent.DRAG_DROP, { paths: ["C:\\one.txt", "C:\\one.txt", "C:\\two.txt"] });
+    });
+    await waitFor(() => expect(backend.editCalls).toHaveLength(1));
+    expect(backend.editCalls[0]).toEqual({
+      expectedPaths: [], expectedRevision: null, paths: ["C:\\one.txt", "C:\\two.txt"],
+    });
+    await act(async () => backend.resolveEdit[0]?.({
+      requestId: "4", contextRevision: "4", provider: "p", model: "saved-model",
+      files: 2, totalBytes: 2048, estimatedTokens: 100, truncated: false,
+    }));
+    await user.click(await screen.findByRole("button", { name: "Show files" }));
+    await user.click(screen.getByRole("button", { name: "Remove C:\\one.txt" }));
+    expect(backend.editCalls[1]).toEqual({
+      expectedPaths: ["C:\\one.txt", "C:\\two.txt"], expectedRevision: "4", paths: ["C:\\two.txt"],
+    });
+    await act(async () => backend.rejectEdit[1]?.(new Error("inaccessible")));
+    await screen.findByText("Request failed: inaccessible");
+    expect(screen.getByRole("button", { name: "Remove C:\\one.txt" })).toBeDefined();
+    await user.click(screen.getByRole("button", { name: "Clear selection" }));
+    expect(backend.editCalls[2]?.paths).toEqual([]);
+    await act(async () => backend.resolveEdit[2]?.({
+      requestId: "6", contextRevision: null, provider: "p", model: "saved-model",
+      files: 0, totalBytes: 0, estimatedTokens: 0, truncated: false,
+    }));
+    expect(await screen.findByText("No files selected. Use the Explorer menu to add context.")).toBeDefined();
+  });
+
+  it("discards a pending local edit when an Explorer launch replaces it", async () => {
+    const backend = mockBackend(dto());
+    render(<App />);
+    await screen.findByText("Ask about the selected files.");
+    await flushEffectQueue();
+    await act(async () => {
+      await emit(TauriEvent.DRAG_DROP, { paths: ["C:\\old.txt"] });
+    });
+    await waitFor(() => expect(backend.editCalls).toHaveLength(1));
+    await act(async () => {
+      await emit(APP_EVENTS.request, {
+        requestId: "10", paths: ["C:\\new.txt"], provider: "p", model: "saved-model",
+        summary: { contextRevision: "10", provider: "p", model: "saved-model",
+          files: 1, totalBytes: 1024, estimatedTokens: 10, truncated: false },
+      });
+      backend.resolveEdit[0]?.({
+        requestId: "9", contextRevision: "9", provider: "p", model: "saved-model",
+        files: 99, totalBytes: 9999, estimatedTokens: 99, truncated: false,
+      });
+    });
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Show files" }));
+    expect(screen.getByRole("button", { name: "Remove C:\\new.txt" })).toBeDefined();
+    expect(screen.queryByRole("button", { name: "Remove C:\\old.txt" })).toBeNull();
+  });
 });
 
 describe("App session replacement", () => {

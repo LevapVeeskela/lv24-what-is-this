@@ -14,6 +14,10 @@ context, providers, Settings) and a centered conversation column.
   (levels reported by the selected model; Auto omits the hint), compact context chips
   (files, formatted bytes, ~tokens), locale.
 - Sidebar: brand, New chat, context summary + file list, provider switcher, Settings.
+  Expanding the context shows the selected roots and actual per-file accounting
+  (included, truncated or skipped with a localized reason and included/total bytes).
+  The metadata is loaded in pages of 100 by bundle revision; stale pages cannot
+  read or replace another selection, and file bodies never cross IPC.
   No chat history (no persistence). "Reduce context" halves the cap and restarts the session.
 - Composer: Enter sends, Shift+Enter newline; circular send/stop; IME-safe.
 - Markdown answers (`react-markdown` + GFM); raw HTML is not rendered; each code block has Copy.
@@ -147,3 +151,69 @@ follows the locale (`What is this?` / localized equivalent).
 Same policy as the CLI: selected file contents go to the configured provider
 and nowhere else; no chat persistence, no telemetry, no history. Keys live in
 the OS keychain or `env:NAME`; the UI only ever sees `has_key`.
+
+
+## Wave 5 local discovery and conversation budget
+
+Settings > Discover local servers probes the four fixed loopback endpoints
+without sending credentials or modifying configuration. Configure opens an
+unsaved provider draft with the reported model list. Existing provider ids
+cannot be overwritten through discovery. The chat toolbar supports case-
+insensitive model-id search while preserving the selected model.
+
+For a known provider context window, the desktop sends the system context,
+latest question and as many recent complete turns as fit the estimated input
+budget (output and framing reserve deducted). Older history remains visible
+and stored; the UI reports how many messages were omitted from that request.
+If even system context and question do not fit, reduce context or shorten
+the question. Unknown model windows retain the previous behavior; estimates
+are not exact tokenization.
+
+
+## Edit or refresh selected context
+
+Drop files or directories into the chat window to append roots. Expand the
+sidebar context details to remove an individual root; use Refresh files to
+re-read the selection, or Clear selection to remove every root. A successful
+edit starts a fresh conversation. The previous selection and conversation
+are retained on a failed edit, and an intervening Explorer launch supersedes
+a pending edit. These operations do not call a provider. During an edit, chat
+sending and provider/model switching are disabled.
+
+The prepared context is a snapshot of the selected files at preparation time.
+Use Refresh files after changing a file on disk. Context and provider setting
+changes invalidate the snapshot, so a later request cannot reuse bytes
+admitted under older filters or budgets.
+
+## Workspace refresh and loading states
+
+The current source tree uses a shared light/dark visual palette, a file-aware
+welcome view and keyboard-focusable quick prompts. Selecting a prompt fills
+the composer; it never sends a question automatically. The composer expands
+up to 160px and retains Enter/Shift+Enter and IME behavior.
+
+The shared skeleton system covers bootstrap, context preparation and editing,
+model listing, paged file accounting, first-run presets, local discovery and
+the first streamed assistant token. Skeletons are decorative and hidden from
+assistive technologies; the surrounding status announces the actual operation.
+Reduced-motion preferences disable continuous shimmer. Context preparation
+locks the visible composer and selection controls; outdated prepare results
+cannot clear a newer loading state.
+
+Screenshots in docs/screenshots are from actual Tauri/WebView2 with synthetic
+fixture data and a deterministic local provider. Reproduce them with
+scripts/capture_desktop_docs.mjs, using a debug executable and no other
+running instance.
+
+The release candidate also tests 640, 760, 900, 1100 and 1200 CSS-pixel
+viewports in all three locales. Long code and wide tables stay within
+independent scroll regions. The real screenshot harness clears viewport
+emulation before attempting native window input.
+
+For an opt-in physical Explorer drag/drop check, use an interactive Windows
+desktop and set WIT_TEST_EXPLORER_DRAG_ONLY=1 before running the screenshot
+harness. The test opens a dedicated fixture Explorer window, validates the
+source and destination hit targets, sends actual mouse input, and checks
+that the context count grows. Close other app instances first; do not
+interact with the mouse during this test. No existing Explorer window is
+reused or closed.

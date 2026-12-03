@@ -4,9 +4,11 @@
 
 import { useEffect, useState } from "react";
 import type { Translate } from "./Header";
+import { LoadingBlock } from "./Skeleton";
 import type { AppStateDto, ModelInfoDto, ProviderDto } from "../api/state";
 import { listModels } from "../api/chat";
 import {
+  discoverLocalProviders,
   installMenu,
   previewModels,
   removeProvider,
@@ -17,7 +19,7 @@ import {
   testProvider,
   uninstallMenu,
 } from "../api/settings";
-import type { ProviderInput } from "../api/settings";
+import type { DiscoveredProvider, ProviderInput } from "../api/settings";
 import { applyUpdate, checkForUpdates } from "../api/update";
 import type { UpdateCheckDto } from "../api/update";
 import {
@@ -27,6 +29,15 @@ import {
   parseExtraIgnore,
   parseHeaders,
 } from "../api/validation";
+
+const DISCOVERY_STATUS_KEYS = {
+  available: "settings.discoveryAvailable",
+  empty: "settings.discoveryEmpty",
+  auth_required: "settings.discoveryAuth",
+  unreachable: "settings.discoveryUnreachable",
+  invalid_response: "settings.discoveryInvalid",
+  http_error: "settings.discoveryHttp",
+} as const satisfies Record<DiscoveredProvider["status"], Parameters<Translate>[0]>;
 
 interface SettingsProps {
   t: Translate;
@@ -124,6 +135,9 @@ export function Settings({ t, dto, onState, onClose }: SettingsProps) {
   const [formError, setFormError] = useState<string | null>(null);
   const [testState, setTestState] = useState<Record<string, string>>({});
   const [models, setModels] = useState<ModelInfoDto[]>([]);
+  const [discovered, setDiscovered] = useState<DiscoveredProvider[] | null>(null);
+  const [discoveryBusy, setDiscoveryBusy] = useState(false);
+  const [discoveryFailed, setDiscoveryFailed] = useState(false);
   const [form, setForm] = useState(() => settingsForm(dto));
   const [savedNote, setSavedNote] = useState<string | null>(null);
   // Explicit top-level menu opt-in: unchecked installs the registry fallback.
@@ -392,8 +406,8 @@ export function Settings({ t, dto, onState, onClose }: SettingsProps) {
               {p.kind} · {p.model}
               {p.local ? " · local" : ""}
             </span>
-            <span className={`key-badge ${p.hasKey ? "key-ok" : "key-missing"}`}>
-              {p.hasKey ? t("settings.keyPresent") : t("settings.keyMissing")}
+            <span className={`key-badge ${p.apiKeySource === "none" || p.hasKey ? "key-ok" : "key-missing"}`}>
+              {p.apiKeySource === "none" ? t("settings.keyNotRequired") : p.hasKey ? t("settings.keyPresent") : t("settings.keyMissing")}
             </span>
             {defaultProvider === p.id && (
               <span className="default-badge">{t("settings.isDefault")}</span>
@@ -465,6 +479,66 @@ export function Settings({ t, dto, onState, onClose }: SettingsProps) {
       <button type="button" disabled={busy || !writable} onClick={startAdd}>
         {t("common.add")}
       </button>
+
+      <div className="local-discovery">
+        <button
+          type="button"
+          disabled={discoveryBusy || busy}
+          onClick={() => {
+            setDiscoveryBusy(true);
+            setDiscoveryFailed(false);
+            setDiscovered(null);
+            void discoverLocalProviders()
+              .then(setDiscovered)
+              .catch(() => setDiscoveryFailed(true))
+              .finally(() => setDiscoveryBusy(false));
+          }}
+        >
+          {t(discoveryBusy ? "settings.discovering" : "settings.discoverLocal")}
+        </button>
+        {discoveryBusy && <LoadingBlock label={t("settings.discoveryProgress")} lines={4} />}
+        {discoveryFailed && <p role="alert">{t("settings.discoveryFailed")}</p>}
+        {discovered !== null && (
+          <div>
+            <p role="status">{t("settings.discoveryHint")}</p>
+            <ul className="provider-list">
+              {discovered.map((item) => (
+                <li key={item.id}>
+                  <span>{item.label} · {item.baseUrl}</span>{" "}
+                  <span>{t(DISCOVERY_STATUS_KEYS[item.status])}</span>{" "}
+                  {item.status === "available" && (
+                    <>
+                      <span>{t("settings.discoveryModels", { count: item.models.length })}</span>{" "}
+                      <button
+                        type="button"
+                        disabled={busy || !writable || editing !== null ||
+                          dto.providers.some((provider) => provider.id === item.id) ||
+                          providers.some((provider) => provider.id === item.id)}
+                        onClick={() => {
+                          startAdd();
+                          setEditing({
+                            ...blankEditor(),
+                            id: item.id,
+                            label: item.label,
+                            baseUrl: item.baseUrl,
+                            model: item.models[0] ?? "",
+                            contextWindow: String(item.contextWindow),
+                            maxOutputTokens: String(item.maxOutputTokens),
+                            setAsDefault: providers.length === 0,
+                          });
+                          setModels(item.models.map((id) => ({ id, reasoningEfforts: [] })));
+                        }}
+                      >
+                        {t("settings.discoveryConfigure")}
+                      </button>
+                    </>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </div>
 
       {editing !== null && (
         <form

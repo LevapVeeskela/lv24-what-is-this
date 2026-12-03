@@ -18,7 +18,7 @@ use tauri::{AppHandle, Emitter, State};
 
 use crate::commands::require_key_for_network;
 use crate::state::{
-    AppState, SessionInfo, begin_turn, complete_turn, ensure_session_bundle, fail_turn,
+    AppState, SessionInfo, begin_turn_projected, complete_turn, ensure_session_bundle, fail_turn,
     prepare_session as prepare_session_state, reserve_session_epoch, sanitize_error,
     set_session_provider as set_session_provider_state, store_chat, take_chat,
 };
@@ -83,6 +83,21 @@ pub struct SessionEpochDto {
     pub session: SessionInfo,
 }
 
+#[tauri::command]
+pub fn get_context_files(
+    state: State<'_, AppState>,
+    context_revision: String,
+    offset: usize,
+) -> Result<crate::state::ContextFilesPage, String> {
+    crate::state::context_files_page(&state, &context_revision, offset)
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatStartDto {
+    omitted_messages: usize,
+}
+
 /// Start streaming an answer for `prompt` over the current session context.
 /// Replaces any in-flight stream.
 ///
@@ -106,16 +121,26 @@ pub async fn chat_start(
     provider: Option<String>,
     model: Option<String>,
     reasoning_effort: Option<String>,
-) -> Result<(), String> {
+) -> Result<ChatStartDto, String> {
     // Validate before touching session state: a bad effort must not abort a
     // running stream or consume a turn.
+    wit_core::validate_question(&prompt).map_err(|e| sanitize_error(&e))?;
     let reasoning_effort = normalize_reasoning_effort(reasoning_effort)?;
     // Reserve the turn's session epoch first: any replacement, prepare or
     // provider switch that lands during the bundle walk invalidates the turn
     // instead of answering over the previous selection (review F1).
     let epoch = reserve_session_epoch(&state)?;
-    let (config, bundle, provider_id, model_id) =
-        ensure_session_bundle(&state, epoch, provider.as_deref(), model.as_deref())?;
+    let state_for_bundle = state.clone_handle();
+    let (config, bundle, provider_id, model_id) = tauri::async_runtime::spawn_blocking(move || {
+        ensure_session_bundle(
+            &state_for_bundle,
+            epoch,
+            provider.as_deref(),
+            model.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("prepare task failed: {e}"))??;
     let provider_cfg = config
         .providers
         .get(&provider_id)
@@ -126,7 +151,7 @@ pub async fn chat_start(
     // error must not leave an active request id behind.
     let client =
         wit_core::ProviderClient::build(provider_cfg, key).map_err(|e| sanitize_error(&e))?;
-    let messages = begin_turn(
+    let projected = begin_turn_projected(
         &state,
         epoch,
         &request_id,
@@ -137,7 +162,7 @@ pub async fn chat_start(
     )?;
     let req = wit_core::ChatRequest {
         model: model_id,
-        messages,
+        messages: projected.messages,
         max_output_tokens,
         reasoning_effort,
     };
@@ -150,7 +175,9 @@ pub async fn chat_start(
         fail_turn(&state, &request_id);
         return Err(err);
     }
-    Ok(())
+    Ok(ChatStartDto {
+        omitted_messages: projected.omitted_messages,
+    })
 }
 
 /// Walk/assemble `paths` once, store the bundle and selection, and return
@@ -176,6 +203,31 @@ pub async fn prepare_session(
     })
     .await
     .map_err(|e| format!("prepare task failed: {e}"))??;
+    Ok(SessionEpochDto {
+        request_id: prepared.request_id,
+        session: prepared.info,
+    })
+}
+
+/// Edit/refresh context without exposing file bodies or automatically calling a model.
+#[tauri::command(async)]
+pub async fn edit_context(
+    state: State<'_, AppState>,
+    expected_paths: Vec<std::path::PathBuf>,
+    expected_revision: Option<String>,
+    paths: Vec<std::path::PathBuf>,
+) -> Result<SessionEpochDto, String> {
+    let state_owned = state.clone_handle();
+    let prepared = tauri::async_runtime::spawn_blocking(move || {
+        crate::state::edit_context(
+            &state_owned,
+            &expected_paths,
+            expected_revision.as_deref(),
+            paths,
+        )
+    })
+    .await
+    .map_err(|e| format!("context edit task failed: {e}"))??;
     Ok(SessionEpochDto {
         request_id: prepared.request_id,
         session: prepared.info,
@@ -457,6 +509,7 @@ mod tests {
                 total_bytes: 12,
                 estimated_tokens: 4,
                 truncated: false,
+                context_revision: Some("7".to_string()),
             },
         };
         let value = serde_json::to_value(&dto).expect("serializes");

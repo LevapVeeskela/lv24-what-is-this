@@ -270,7 +270,7 @@ fn find_editor() -> Option<String> {
     }
     #[cfg(not(windows))]
     {
-        return None;
+        None
     }
 }
 

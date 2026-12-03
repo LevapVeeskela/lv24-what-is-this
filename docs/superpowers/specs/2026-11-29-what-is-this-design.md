@@ -666,3 +666,275 @@ binary ships inside both archives).
 - CI workflow syntax and caching.
 - The Windows file-swap helper, MSIX re-registration ordering and release-asset naming.
 - The exact i18n key set and the zh-CN wording (native review is out of scope for v1).
+
+
+## Wave 5 incremental extensions
+
+### Context cancellation (5A)
+Context walking and assembly accept an optional cooperative cancellation check.
+Existing non-cancellable entry points preserve their behavior. Cancellation is
+checked before I/O, between directory entries and file reads, during accounting
+and before returning a bundle. A cancelled operation returns a context-class
+error, never a partial success. A currently blocked OS syscall may still finish.
+MCP jobs cancelled by dropping the tool future signal the worker; the blocking
+permit remains held until the worker exits. Desktop assembly observes the
+session epoch, so superseded selections stop consuming filesystem resources.
+
+### Opt-in path relevance (5B)
+CLI ask accepts --relevant; MCP wit_ask accepts optional relevant (default
+false). A deterministic local heuristic prioritizes directly selected files,
+then case-insensitive question-term matches in the filename and relative path.
+It uses only classified path metadata, not file contents or external embeddings.
+Terms are bounded; ties retain walk order. Unmatched files are not dropped.
+Existing skip rules, caps and per-file accounting remain authoritative. Default
+ordering and machine output schemas remain unchanged. Relevance is a heuristic,
+not a guarantee of semantic retrieval.
+
+### Offline CLI context preview (5E)
+The context preview command accepts selected paths and an optional question
+for relevance ordering. It uses the same walker and assembler as ask without
+resolving keys or making network calls; optional provider selects the model
+window, otherwise the configured context byte/token caps apply. Output is one
+JSON object with files, tree, total_bytes, estimated_tokens and truncated;
+never file bodies. Invalid inputs follow the existing CLI exit-code contract.
+
+### Safe model-list retry (5D)
+Only idempotent model-list GET requests may be retried automatically, at most
+once, on HTTP 429/502/503/504 or a connection failure. Backoff is bounded
+(250 ms default, Retry-After delta-seconds up to 2 s; longer or unsupported
+Retry-After is returned without retry). All chat POST requests remain single
+attempt: there is no automatic duplicate generation or cross-provider fallback.
+
+
+### Wave 5 local discovery (5C) and model search (5G)
+Explicit CLI providers discover and desktop Settings discovery probe exactly the
+four local presets (LM Studio, Ollama, vLLM, llama.cpp) concurrently using GET
+/v1/models. No credentials, proxy, redirects, remote addresses, cache writes or
+config mutation. A 2-second per-probe total deadline and 1 MiB strict response
+cap apply. Status distinguishes available, empty, auth_required, unreachable,
+invalid_response and http_error; model ids are sorted/deduplicated and validated.
+A reachable compatible endpoint does not establish the server's actual product
+identity or chat capability. Settings can prefill an unsaved new provider only
+when no merged provider has that id; explicit Save remains required.
+The chat model selector filters case-insensitively by id, retains the active
+model, and resets its search on provider changes.
+
+### Wave 5 history projection (5H)
+When a provider has a known context window, estimate all messages using
+ceil(UTF-8 bytes / 3) plus eight tokens per message, and reserve max_output_tokens
+plus 256 framing tokens. Retain leading system messages, latest user prompt,
+and the newest contiguous suffix of complete user/assistant turns that fits.
+An unfinished previous turn is not included. Never cut message bodies or
+mutate stored history merely to fit. Report omitted history messages to the
+desktop as a localized status. If the required system messages and latest
+prompt cannot fit, reject before storing/sending that prompt and advise
+reducing context or question size. Unknown window preserves previous behavior.
+The estimate is not a model-specific tokenizer and cannot guarantee acceptance.
+
+
+### Wave 5 indexed root attribution (5A)
+For ordinary relative paths, index normalized selected roots once and examine
+only lexical ancestors of each file. Preserve the previous exact-match over
+containment rule, most-specific root, first-root tie breaking, and input order.
+Use the reference scan for unusual relative path components and Windows
+verbatim paths, where joining semantics may differ. The index contains only
+path metadata, is rebuilt on every call and never caches file contents.
+
+
+### Wave 5 bounded file classification and cache safety (5A)
+Directory enumeration and ignore pruning retain the existing sequential walker.
+File classification uses batches of at most 128 candidates, with at most four
+participants (including the caller) per batch and three auxiliary workers
+process-wide. Small batches and busy worker pools fall back to sequential
+classification. Results retain enumeration order before the existing sort and
+canonical deduplication. Cancellation is checked before and after each batch;
+an in-progress bounded batch must join before returning. Existing secret,
+symlink and regular-file checks remain in the classification and read paths.
+The compiled extra-ignore matcher may be cached in a single process-local
+slot keyed by the exact glob vector; secret globs are immutable. No persistent
+file-content or mtime-only classification cache is introduced.
+
+### Wave 5 desktop context editing (5G)
+A local context edit accepts the expected current paths and context revision
+plus a replacement selection of absolute files/directories/symlinks, bounded
+by the launch path count, length and serialized-size caps. It prepares a new
+bundle without modifying the old one, then atomically commits only if its
+reserved epoch and configuration are still current. Failed or superseded
+edits leave the prior context and history intact. Successful edits (including
+refresh with unchanged paths) reset the conversation; an empty selection
+clears context. The UI supports OS drag-and-drop, individual root removal,
+clear and explicit refresh, and disables chat/provider changes during edits.
+No file bodies cross IPC. Editing or refreshing is a local action, not an
+automatic model request. The prepared bundle is a deliberate session snapshot,
+not a live filesystem cache. Changes to context or provider configuration
+invalidate stored bundles before their next use.
+
+
+### Wave 5 network and input hardening (5D/5I)
+Locality is determined by the parsed HTTP(S) URL host, not string splitting.
+All three provider clients disable automatic system proxies for loopback
+endpoints; remote endpoints retain normal proxy behavior. Model cache writes
+try to acquire the interprocess lock for at most 500 ms, then return the
+fresh response without caching on contention. Ask/chat questions must be nonblank
+and at most 64 KiB UTF-8 on CLI, MCP and desktop, before expensive work.
+CLI/MCP one-shot requests also validate the full estimated input against a
+known provider window with the same framing/output reserve as desktop.
+This remains an estimate, not exact model-specific tokenization.
+
+### Wave 5 NDJSON and structured MCP results (5E/5F)
+CLI ask --ndjson conflicts with --json. Stdout is exclusively newline-
+delimited JSON, version 1, with a start record (provider/model/context
+summary), ordered delta records (answer text only) and one done record
+(usage) after successful provider completion. A failure after start leaves
+a partial stream with no done; stderr and exit code report failure.
+Every record is flushed, no full answer is repeated at completion, and
+provider reasoning never appears. Existing plain and JSON output unchanged.
+MCP ask and context preview expose the same successful JSON object as both
+structuredContent and the existing single text block. Existing list arrays
+remain text-only for compatibility. Tool errors remain tool-level errors.
+
+
+### Wave 5 verified prefix index and hybrid lexical relevance (5A/5B)
+Opt-in content relevance ranks path matches plus query-token overlap in the
+first 8192 current bytes of at most 256 eligible text files, ordered by
+path relevance before scanning. Directly selected text remains highest
+priority. No network embeddings, no semantic-similarity claim. Inspect no
+skipped file, recheck current name/secret/symlink/size policy before opening,
+and reject binary prefixes. Cache only SHA-256 prefix digests and at most
+512 process-keyed token hashes per entry in a bounded, single-snapshot
+in-memory index. Cache hits require freshly read identical prefix bytes;
+changed, deleted, renamed or excluded entries are not carried forward.
+No body persistence and no reuse of classification or final prompt bytes.
+Cancellation leaves the original walk and index unchanged. Default and
+existing path-only relevance stay unchanged. CLI --content-relevant and
+MCP content_relevant are explicit and mutually exclusive with path-only
+relevance. CLI preview --content-relevant requires a question.
+
+### Wave 5 safer regular-file opens (5I)
+Use nonblocking regular-file open on Unix, with O_NOFOLLOW for the final
+component when symlinks are disabled. On Windows, use OPEN_REPARSE_POINT
+when symlinks are disabled and reject reparse handles. Verify the opened
+handle is a regular file before sniff/read. This reduces final-component
+replacement risk and FIFO blocking, but does not make ancestor resolution
+or concurrent file writes race-free.
+
+
+### Wave 5 MCP schemas and progress (5F)
+The successful object-shaped ask and preview results publish outputSchema
+covering their actual properties and file status representation. Preserve
+legacy text and structuredContent equality. When a caller supplies
+_meta.progressToken, report monotonic progress for starting, context
+prepared (ask only), and successful completion. No progress notifications
+without a token, no private paths, file text, answer or key in notifications.
+Progress delivery failures do not fail the tool. A cancelled call drops its
+ongoing work; no success completion on error or cancellation.
+
+
+### Wave 5 CLI shell completion (5E)
+The offline completions subcommand writes a static completion script for
+the chosen shell (bash, elvish, fish, powershell, zsh) to stdout from the
+same clap command graph used by the parser. No configuration, keys, update
+check, shell-profile changes or network access at runtime.
+
+
+### Wave 5 provider cache identity and interactive CLI (5D/5E)
+Model-list entries bind to the adapter kind, exact base URL, configured key
+source and presence of a resolved key. Unscoped legacy entries are misses;
+do not fall back to another endpoint on failure. Custom-header providers
+bypass this cache because header values may be credentials. No credential
+value or credential-derived hash is persisted. A key rotation at an unchanged
+source requires explicit refresh. An interactive chat command reads bounded
+UTF-8 lines from stdin, reuses one provider client and prepared context, and
+projects complete prior turns into the existing estimated budget. The local
+commands :reset and :quit do not contact a model. No automatic chat retries
+or persistence. History retention is bounded independently of window size.
+
+
+### Wave 5 extended verified content index (5A/5B)
+Supersedes the earlier 8192-byte prefix cap: scan up to 128 KiB per eligible
+file, bounded by the configured file cap and 8 MiB aggregate read budget,
+and at most 256 attempted files. Index up to 2048 distinct keyed term
+hashes per file; duplicates do not exhaust the cap. Reuse immutable index
+entries by reference after digest verification. Files beyond the scan or
+token limit retain path score; this remains local lexical retrieval, not
+an embedding model. Record measured cold-index versus reused-index cost
+without implying that file reads are avoided.
+
+
+### Wave 5 launch-request boundary (5I)
+Reject NUL paths and non-regular or final-component symlink/reparse launch
+request files before reading. Unix opens with O_NONBLOCK and O_NOFOLLOW;
+Windows opens with OPEN_REPARSE_POINT and validates the handle. Keep the
+existing serialized request cap. CLI/MCP selections also cap the aggregate
+encoded path bytes at 256 KiB before any per-path filesystem access.
+
+
+### Wave 5 ancestor file-open defense (5I)
+When follow_symlinks is false, Unix regular-file reads walk directory
+components with descriptor-relative openat and NOFOLLOW (including final
+open), so replacing an already-opened ancestor with a symlink cannot
+redirect the read. Reject parent traversal for this mode: lexical removal
+of a parent component may change the meaning of a symlink path. Windows
+opens ancestor directories with OPEN_REPARSE_POINT and BACKUP_SEMANTICS,
+rejects reparse points and holds handles without delete sharing while
+opening the final component. This narrows rename/reparse races but is not
+a Windows NT handle-relative traversal guarantee. The explicit follow mode
+continues to permit links. No unsafe code in product crates.
+
+
+### Wave 5 local inference utilities (5B/5H)
+An explicitly selected configured embedding provider must be OpenAI-compatible,
+keyless, headerless and use a literal IPv4/IPv6 loopback origin with /v1.
+The semantic mode requires secret filtering and no symlink following.
+Rerank at most 32 non-direct text candidates from the lexical order, each
+using up to 2048 freshly verified UTF-8 bytes. Embed question + candidates
+in one bounded /v1/embeddings request, validate indices/dimensions/finite
+nonzero vectors and combine cosine rank and lexical rank by reciprocal
+rank fusion (k=20; lexical weight 1, semantic weight 2). Preserve direct selections and unranked slots.
+No automatic external embedding, credential, proxy, redirect, persistence
+or fallback on errors. Preview remains offline.
+
+Explicit local-tokenizer mode uses the same literal loopback constraints on
+the chat provider, requires a known context window and one listed model
+matching the selected model. For llama.cpp-compatible servers, apply the
+server chat template, then /tokenize with special tokens enabled, checking
+count plus output against the window before generation. This is a measured
+server tokenizer count, not a guarantee for a server that changes models,
+templates or hidden generation framing. Existing estimated budgets remain
+the default. Both utilities bound requests, responses and total deadlines.
+
+
+### Wave 5 extractive history compaction (5H)
+Opt-in CLI chat --compact-history projects full recent pairs first. When
+the estimated provider window leaves room, retain bounded, explicitly
+marked head/tail excerpts from up to eight otherwise omitted complete
+older pairs, preserving role and order. Never change the leading system
+messages, the newest question, stored history, or full retained turns.
+No model-generated summary, external calls, semantic-fidelity claim, or
+silent promotion of untrusted excerpts into the system role.
+
+Local-tokenizer mode also explicitly requests OpenAI stream usage via
+stream_options.include_usage. Do not add this field to default requests:
+strict compatible gateways may reject unknown fields. Never retry a POST.
+
+Launch-request cleanup also uses the verified parent boundary: unlinkat on
+Unix and pinned ancestor handles during Windows removal. A final entry
+replacement is not an identity guarantee; cleanup must not follow a
+symlinked ancestor to delete a foreign file.
+
+
+### Release stabilization: Windows path and UI boundaries
+Windows no-follow regular reads and request cleanup reject non-filesystem
+device namespaces, alternate data streams, ambiguous trailing dot/space
+components and named-pipe shares. Retain non-reparse ancestor handles with
+read-only sharing (no write/delete sharing), and recheck attributes on
+the pinned handles immediately before and after the final open. This is
+defense in depth, not NT handle-relative traversal: network redirectors,
+privileged mount changes and concurrent reparse metadata changes cannot
+be claimed race-free under the no-unsafe policy.
+
+Desktop keeps its existing workspace layout with localized quick prompts
+that fill but never send the composer, actual-operation loading skeletons,
+reduced-motion support, drag-enter feedback and constrained Markdown scroll
+regions. The resizable viewport must retain the full composer and header
+at narrow sizes in all supported locales.

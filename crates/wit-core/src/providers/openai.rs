@@ -7,7 +7,7 @@ use tokio::sync::mpsc;
 use crate::config::ProviderConfig;
 use crate::error::{Result, WitError};
 use crate::providers::http;
-use crate::providers::sse::{SseDecoder, SseEvent};
+use crate::providers::sse::SseEvent;
 use crate::providers::{
     ChatEvent, ChatRequest, ChatRole, ModelInfo, Usage, canonical_reasoning_efforts,
     known_reasoning_efforts,
@@ -21,6 +21,7 @@ pub struct OpenAiProvider {
     key: Option<SecretString>,
     headers: BTreeMap<String, String>,
     client: reqwest::Client,
+    stream_usage: bool,
 }
 
 impl OpenAiProvider {
@@ -30,8 +31,14 @@ impl OpenAiProvider {
             base_url: http::normalize_base_url(&cfg.base_url).to_string(),
             key,
             headers: cfg.headers.clone(),
-            client: http::http_client()?,
+            client: http::provider_http_client(cfg)?,
+            stream_usage: false,
         })
+    }
+
+    /// Explicitly request streaming usage from a compatible server.
+    pub(super) fn enable_stream_usage(&mut self) {
+        self.stream_usage = true;
     }
 
     /// List models via `GET {base}/models`.
@@ -55,8 +62,7 @@ impl OpenAiProvider {
             request = request.bearer_auth(key.expose());
         }
         request = http::apply_headers(request, &self.headers)?;
-        let response = request
-            .send()
+        let response = http::send_models(request)
             .await
             .map_err(|error| http::transport_error(error, self.key.as_ref()))?;
         let status = response.status();
@@ -64,7 +70,7 @@ impl OpenAiProvider {
             let body = http::read_body_capped(response, http::MAX_ERROR_BODY_BYTES).await?;
             return Err(http::provider_http_error(status, &body, self.key.as_ref()));
         }
-        let body = http::read_body_capped(response, http::MAX_MODELS_BODY_BYTES).await?;
+        let body = http::read_body_strict(response, http::MAX_MODELS_BODY_BYTES).await?;
         let parsed: serde_json::Value = serde_json::from_slice(&body)
             .map_err(|error| WitError::Provider(format!("invalid models response: {error}")))?;
         // Sorted + deduplicated by id (first entry wins), like the id-only
@@ -108,6 +114,20 @@ impl OpenAiProvider {
         req: ChatRequest,
         tx: mpsc::Sender<Result<ChatEvent>>,
     ) -> Result<()> {
+        // Cancellation must also interrupt connecting, waiting for headers,
+        // or an idle body, not just a later successful event send.
+        tokio::select! {
+            biased;
+            () = tx.closed() => Ok(()),
+            result = self.stream_chat_inner(req, tx.clone()) => result,
+        }
+    }
+
+    async fn stream_chat_inner(
+        &self,
+        req: ChatRequest,
+        tx: mpsc::Sender<Result<ChatEvent>>,
+    ) -> Result<()> {
         let url = format!("{}/chat/completions", self.base_url);
         let messages: Vec<serde_json::Value> = req
             .messages
@@ -125,6 +145,9 @@ impl OpenAiProvider {
             "max_tokens": req.max_output_tokens,
             "stream": true,
         });
+        if self.stream_usage {
+            body["stream_options"] = serde_json::json!({"include_usage":true});
+        }
         // Optional field: absent when unset/blank, so a strict provider never
         // sees a key it did not ask for.
         if let Some(effort) = req
@@ -142,7 +165,7 @@ impl OpenAiProvider {
             request = request.bearer_auth(key.expose());
         }
         request = http::apply_headers(request, &self.headers)?;
-        let mut response = request
+        let response = request
             .send()
             .await
             .map_err(|error| http::transport_error(error, self.key.as_ref()))?;
@@ -151,30 +174,16 @@ impl OpenAiProvider {
             let body = http::read_body_capped(response, http::MAX_ERROR_BODY_BYTES).await?;
             return Err(http::provider_http_error(status, &body, self.key.as_ref()));
         }
-        let mut decoder = SseDecoder::default();
-        let mut budget = http::StreamBudget::new(http::MAX_STREAM_BODY_BYTES);
+        let mut stream = http::SseStream::new(response);
         let mut usage: Option<Usage> = None;
         let mut done_sent = false;
-        loop {
-            let chunk = response
-                .chunk()
-                .await
-                .map_err(|error| http::transport_error(error, self.key.as_ref()))?;
-            let Some(bytes) = chunk else { break };
-            budget.record(bytes.len())?;
-            for event in decoder.push(&bytes)? {
+        while let Some(events) = stream.next_batch(self.key.as_ref()).await? {
+            for event in events {
                 if handle_stream_event(&event, &tx, &mut usage, &mut done_sent, self.key.as_ref())
                     .await?
                 {
                     return Ok(());
                 }
-            }
-        }
-        for event in decoder.finish()? {
-            if handle_stream_event(&event, &tx, &mut usage, &mut done_sent, self.key.as_ref())
-                .await?
-            {
-                return Ok(());
             }
         }
         if !done_sent && tx.send(Ok(ChatEvent::Done { usage })).await.is_err() {
@@ -316,7 +325,12 @@ async fn handle_stream_event(
         return Err(WitError::Provider(format!("stream error: {message}")));
     }
     if let Some(reported) = parse_usage(&payload) {
-        *usage = Some(reported);
+        let current = usage.get_or_insert(Usage {
+            input_tokens: None,
+            output_tokens: None,
+        });
+        current.input_tokens = reported.input_tokens.or(current.input_tokens);
+        current.output_tokens = reported.output_tokens.or(current.output_tokens);
     }
     let Some(delta) = payload
         .get("choices")

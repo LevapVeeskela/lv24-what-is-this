@@ -1,8 +1,8 @@
 //! `open` contract tests (desktop shell plan, Task 2).
 //!
 //! Isolation: `WIT_CONFIG_DIR` (via [`common::TestHome`]) plus a per-test
-//! `TMP`/`TEMP` redirect, so `%TEMP%\what-is-this` never touches the real
-//! temp dir; `WIT_GUI_PATH` steers GUI discovery. `open` needs no config
+//! `TMP`/`TEMP`/`TMPDIR` redirect, so the platform temp dir never touches
+//! the real one; `WIT_GUI_PATH` steers GUI discovery. `open` needs no config
 //! and no network: chat/settings/stdin requests are written with
 //! `wit_contract`, then the GUI is launched — a fake GUI (`cmd.exe`, which
 //! exits on its own without touching the request) proves the success path,
@@ -44,12 +44,15 @@ fn fake_gui() -> PathBuf {
     }
 }
 
-/// `what-is-this` with an isolated `TMP`/`TEMP`; returns the command and
-/// the temp root the request files land under (`<root>/what-is-this`).
+/// `what-is-this` with an isolated temp dir; returns the command and the
+/// temp root the request files land under (`<root>/what-is-this`).
 fn cmd_with_temp(home: &TestHome) -> (Command, TempDir) {
     let tmp = TempDir::new().expect("temp dir");
     let mut cmd = home.cmd();
-    cmd.env("TMP", tmp.path()).env("TEMP", tmp.path());
+    // `std::env::temp_dir` reads TMP/TEMP on Windows and TMPDIR on Unix.
+    cmd.env("TMP", tmp.path())
+        .env("TEMP", tmp.path())
+        .env("TMPDIR", tmp.path());
     (cmd, tmp)
 }
 

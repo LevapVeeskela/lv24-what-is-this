@@ -666,6 +666,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "clap_complete"
+version = "4.6.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a35200383f20018d41c14d1ab19c1727c697f544492143f7d93aa39f0187848"
+dependencies = [
+ "clap",
+]
+
+[[package]]
 name = "clap_derive"
 version = "4.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5330,7 +5339,7 @@ dependencies = [
 
 [[package]]
 name = "what-is-this-desktop"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64 0.23.1",
  "ed25519-dalek",
@@ -5726,10 +5735,11 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "wit-cli"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "assert_cmd",
  "clap",
+ "clap_complete",
  "dialoguer",
  "predicates",
  "serde_json",
@@ -5747,8 +5757,10 @@ dependencies = [
 
 [[package]]
 name = "wit-contract"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
+ "libc",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -5757,15 +5769,17 @@ dependencies = [
 
 [[package]]
 name = "wit-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "directories",
  "globset",
+ "hex",
  "ignore",
  "keyring",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "sys-locale",
  "tempfile",
  "thiserror 2.0.21",
@@ -5779,7 +5793,7 @@ dependencies = [
 
 [[package]]
 name = "wit-mcp"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "rmcp",
@@ -5795,7 +5809,7 @@ dependencies = [
 
 [[package]]
 name = "wit-menu"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -5808,7 +5822,7 @@ dependencies = [
 
 [[package]]
 name = "wit-release-tools"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -5822,7 +5836,7 @@ dependencies = [
 
 [[package]]
 name = "wit-shell"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -5835,7 +5849,7 @@ dependencies = [
 
 [[package]]
 name = "wit-update"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64 0.23.1",
  "directories",

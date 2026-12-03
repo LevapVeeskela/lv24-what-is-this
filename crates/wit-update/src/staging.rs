@@ -965,9 +965,8 @@ mod tests {
     #[test]
     fn the_published_gui_asset_includes_the_update_helper() {
         assert!(
-            GUI_ASSET_FILES.contains(&crate::HELPER_BIN),
-            "{GUI_ASSET_FILES:?} must publish {}",
-            crate::HELPER_BIN
+            GUI_ASSET_FILES.contains(&"wit-update-helper.exe"),
+            "{GUI_ASSET_FILES:?} must publish wit-update-helper.exe"
         );
     }
 
