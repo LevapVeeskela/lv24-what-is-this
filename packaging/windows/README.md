@@ -1,11 +1,19 @@
 # Windows packaging (Explorer menu + NSIS installer)
 
+App version **0.1.2** (workspace `Cargo.toml`, `apps/desktop/package.json`
+and `tauri.conf.json`). The MSIX identity version (`1.0.0.0`,
+`wit_shell::PACKAGE_VERSION`) is a separate package version and does not
+follow the product version.
+
 Two layers, one layout contract. Both install into a directory that holds the
-same files next to each other (plus the MCP server and the `msix\` payload
-the NSIS installer bundles):
+same files next to each other (plus the MCP server, the update helper and the
+`msix\` payload the NSIS installer bundles):
 
 - `WhatIsThis.exe` (desktop GUI; the manifest `Application Executable`)
 - `what-is-this.exe` (CLI; install/status/uninstall and the legacy verb target)
+- `what-is-this-mcp.exe` (MCP server)
+- `wit-update-helper.exe` (detached Windows update retry helper spawned by
+  the GUI/CLI updater when a running image holds a file)
 - `wit-menu-open.exe` (GUI-subsystem launcher; the registry fallback `command`
   target when present — no console window)
 - `WhatIsThis.Menu.dll` (the COM menu DLL)
@@ -39,22 +47,24 @@ in `apps/desktop/src-tauri/tauri.conf.json`:
   Developer Mode (dev) or a signed package plus one UAC prompt, so it stays an
   explicit action — first-run wizard / Settings button / `menu install --dev`.
 - `PREUNINSTALL` runs `menu uninstall` (best effort, CLI still present);
-  `POSTUNINSTALL` deletes the same HKCU keys natively as a backstop.
+  `POSTUNINSTALL` deletes the same HKCU keys natively as a backstop and then
+  removes the bundled `msix\` tree recursively, so the AppX-created
+  `msix\microsoft.system.package.metadata` cannot survive the uninstall.
 - Per-user install dir: `%LOCALAPPDATA%\What is this\` (the `productName`;
   see `nsis/README.md`). `nsis/verify-install.ps1` verifies an install
   non-destructively (layout, verbs, app values, `menu status`).
 
 `tauri.conf.json` bundles the payload as `bundle.resources` so the
-installer dir satisfies the layout contract: both CLIs, the DLL (renamed to
-`WhatIsThis.Menu.dll`), the `wit-menu-open.exe` launcher and the whole `msix/`
-directory; `prepare-resources.mjs` stages the launcher from
-`target\release`. The installer offers English/Russian/Simplified-Chinese
-(`languages` + language selector).
+installer dir satisfies the layout contract: both CLIs, the update helper, the
+DLL (renamed to `WhatIsThis.Menu.dll`), the `wit-menu-open.exe` launcher and
+the whole `msix/` directory; `prepare-resources.mjs` stages the launcher and
+the update helper from `target\release`. The installer offers
+English/Russian/Simplified-Chinese (`languages` + language selector).
 
 Build (Windows, from the repo root):
 
 ```powershell
-cargo build --release -p wit-cli -p wit-mcp -p wit-menu
+cargo build --release -p wit-cli -p wit-mcp -p wit-menu -p wit-update
 pnpm --filter what-is-this-desktop tauri build
 ```
 

@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use url::Url;
 
+use super::sse::{SseDecoder, SseEvent};
 use crate::VERSION;
 use crate::error::{Result, WitError};
 use crate::secrets::SecretString;
@@ -64,7 +65,12 @@ const TOO_MANY_REDIRECTS: &str = "too many redirects";
 
 /// Build the shared HTTP client: `user_agent("what-is-this/<VERSION>")`,
 /// [`CONNECT_TIMEOUT`], [`READ_TIMEOUT`], same-origin redirects only.
-pub(crate) fn http_client() -> Result<reqwest::Client> {
+pub(crate) fn provider_http_client(cfg: &crate::ProviderConfig) -> Result<reqwest::Client> {
+    build_http_client(CONNECT_TIMEOUT, READ_TIMEOUT, super::is_local_provider(cfg))
+}
+
+#[cfg(test)]
+fn http_client() -> Result<reqwest::Client> {
     http_client_with_timeouts(CONNECT_TIMEOUT, READ_TIMEOUT)
 }
 
@@ -72,17 +78,51 @@ pub(crate) fn http_client() -> Result<reqwest::Client> {
 ///
 /// Split out so tests can use a short read timeout to prove that a server
 /// which accepts and never answers cannot stall a request forever.
-pub(crate) fn http_client_with_timeouts(
-    connect: Duration,
-    read: Duration,
-) -> Result<reqwest::Client> {
-    reqwest::Client::builder()
+#[cfg(test)]
+fn http_client_with_timeouts(connect: Duration, read: Duration) -> Result<reqwest::Client> {
+    build_http_client(connect, read, true)
+}
+
+fn build_http_client(connect: Duration, read: Duration, local: bool) -> Result<reqwest::Client> {
+    let builder = reqwest::Client::builder()
         .user_agent(format!("what-is-this/{VERSION}"))
         .connect_timeout(connect)
         .read_timeout(read)
-        .redirect(same_origin_redirect_policy())
+        .redirect(same_origin_redirect_policy());
+    let builder = if local { builder.no_proxy() } else { builder };
+    builder
         .build()
         .map_err(|error| WitError::Provider(format!("cannot build HTTP client: {error}")))
+}
+
+/// Retry only idempotent model-list GETs; never duplicate chat generation.
+pub(crate) async fn send_models(
+    request: reqwest::RequestBuilder,
+) -> std::result::Result<reqwest::Response, reqwest::Error> {
+    let retry = request.try_clone();
+    let first = request.send().await;
+    let delay = match &first {
+        Ok(response) if matches!(response.status().as_u16(), 429 | 502 | 503 | 504) => {
+            match response.headers().get(reqwest::header::RETRY_AFTER) {
+                None => Some(Duration::from_millis(250)),
+                Some(header) => header
+                    .to_str()
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .filter(|seconds| *seconds <= 2)
+                    .map(Duration::from_secs),
+            }
+        }
+        Err(error) if error.is_connect() => Some(Duration::from_millis(250)),
+        _ => None,
+    };
+    if let (Some(retry), Some(delay)) = (retry, delay) {
+        drop(first);
+        tokio::time::sleep(delay).await;
+        retry.send().await
+    } else {
+        first
+    }
 }
 
 /// Follow redirects only while scheme, host and effective port stay the
@@ -154,6 +194,50 @@ impl StreamBudget {
     }
 }
 
+/// Read and decode SSE batches with identical body/event limits for every
+/// provider. The terminal batch may contain a final unterminated event.
+pub(crate) struct SseStream {
+    response: reqwest::Response,
+    decoder: SseDecoder,
+    budget: StreamBudget,
+    finished: bool,
+}
+
+impl SseStream {
+    pub(crate) fn new(response: reqwest::Response) -> Self {
+        Self {
+            response,
+            decoder: SseDecoder::default(),
+            budget: StreamBudget::new(MAX_STREAM_BODY_BYTES),
+            finished: false,
+        }
+    }
+
+    pub(crate) async fn next_batch(
+        &mut self,
+        key: Option<&SecretString>,
+    ) -> Result<Option<Vec<SseEvent>>> {
+        if self.finished {
+            return Ok(None);
+        }
+        match self
+            .response
+            .chunk()
+            .await
+            .map_err(|error| transport_error(error, key))?
+        {
+            Some(bytes) => {
+                self.budget.record(bytes.len())?;
+                Ok(Some(self.decoder.push(&bytes)?))
+            }
+            None => {
+                self.finished = true;
+                Ok(Some(self.decoder.finish()?))
+            }
+        }
+    }
+}
+
 /// Read at most `limit` bytes of `response` without ever buffering more.
 ///
 /// Loops over `response.chunk()`, appends until `limit` is reached and then
@@ -185,6 +269,29 @@ pub(crate) async fn read_body_capped(
                 )));
             }
         }
+    }
+    Ok(body)
+}
+
+/// Read a complete success response under a strict byte cap. Unlike error
+/// previews, a syntactically valid JSON prefix of an oversized body is not
+/// accepted as the complete response.
+pub(crate) async fn read_body_strict(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| WitError::Provider("failed to read complete response body".into()))?
+    {
+        if chunk.len() > limit.saturating_sub(body.len()) {
+            return Err(WitError::Provider(format!(
+                "response exceeded the {limit} byte cap"
+            )));
+        }
+        body.extend_from_slice(&chunk);
     }
     Ok(body)
 }

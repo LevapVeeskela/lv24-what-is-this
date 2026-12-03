@@ -15,6 +15,28 @@ export interface SessionInfo {
   totalBytes: number;
   estimatedTokens: number;
   truncated: boolean;
+  contextRevision?: string | null;
+}
+
+export type ContextSkipReason = "binary" | "too_large" | "secret" | "ignored" |
+  "symlink" | "unreadable" | "budget" | "too_many_files";
+
+/** Matches the core's stable snake_case file-accounting contract. */
+export interface ContextFileDto {
+  path: string;
+  bytes: number;
+  included_bytes: number;
+  status: "included" | "truncated" | { skipped: ContextSkipReason };
+}
+
+export interface ContextFilesPage {
+  offset: number;
+  total: number;
+  files: ContextFileDto[];
+}
+
+export function getContextFiles(contextRevision: string, offset: number): Promise<ContextFilesPage> {
+  return invoke<ContextFilesPage>("get_context_files", { contextRevision, offset });
 }
 
 /** `prepare_session` response: the summary plus the backend session epoch
@@ -90,6 +112,15 @@ export function prepareSession(
   });
 }
 
+/** Atomic local selection replacement; the old snapshot is the precondition. */
+export function editContext(
+  expectedPaths: string[],
+  expectedRevision: string | null,
+  paths: string[],
+): Promise<PreparedSession> {
+  return invoke<PreparedSession>("edit_context", { expectedPaths, expectedRevision, paths });
+}
+
 /** Switch-session response: the summary plus an optional backend epoch (2A).
  * Older builds return only the summary; the UI falls back to its token and
  * launch-epoch guard. */
@@ -107,14 +138,18 @@ export function setSessionProvider(
   });
 }
 
+export interface ChatStartResult {
+  omittedMessages: number;
+}
+
 export function startChat(
   requestId: string,
   prompt: string,
   provider?: string | null,
   model?: string | null,
   effort?: ReasoningEffort | null,
-): Promise<void> {
-  return invoke<void>("chat_start", {
+): Promise<ChatStartResult | undefined> {
+  return invoke<ChatStartResult | undefined>("chat_start", {
     requestId,
     prompt,
     provider: provider ?? null,

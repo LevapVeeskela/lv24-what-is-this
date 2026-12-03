@@ -24,8 +24,13 @@
 ;   which calls `wit_shell::install` in-process).
 ; - Uninstall runs `menu uninstall` (package, then verbs, then managed cache)
 ;   in PREUNINSTALL while the CLI still exists; POSTUNINSTALL removes the same
-;   HKCU keys natively so a half-removed install still uninstalls cleanly.
-;   All uninstall steps are best-effort: return codes are ignored.
+;   HKCU keys natively so a half-removed install still uninstalls cleanly,
+;   then deletes the bundled `msix\` payload recursively. A sparse package
+;   registered with `-ExternalLocation "$INSTDIR"` makes AppX create
+;   `msix\microsoft.system.package.metadata`, which survives Tauri's own
+;   directory cleanup; removing the tree here (after the package is
+;   deregistered) keeps no AppX residue behind. All uninstall steps are
+;   best-effort: return codes are ignored.
 ; - Only core instructions (ExecWait/IntCmp/MessageBox) are used in the hook
 ;   bodies: the hooks are `!include`d before MUI2.nsh, so LogicLib (${If})
 ;   is not guaranteed to exist at insert time in every Tauri version.
@@ -52,4 +57,9 @@ wit_menu_install_ok:
   DeleteRegKey HKCU "Software\Classes\Directory\Background\shell\LV24WhatIsThis"
   DeleteRegValue HKCU "Software\LV24\WhatIsThis" "GuiPath"
   DeleteRegValue HKCU "Software\LV24\WhatIsThis" "MenuDllPath"
+  ; The sparse package was deregistered by `menu uninstall` in PREUNINSTALL.
+  ; AppX leaves `msix\microsoft.system.package.metadata` in the external
+  ; location, and Tauri's directory cleanup runs before this hook, so remove
+  ; the bundled manifest payload (and that metadata) explicitly.
+  RMDir /r "$INSTDIR\msix"
 !macroend

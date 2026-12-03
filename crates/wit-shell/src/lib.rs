@@ -59,9 +59,10 @@ pub const PACKAGE_NAME: &str = "LV24.WhatIsThis";
 /// Do not bump this unless the installer/release flow requires it: a signed
 /// package cannot be re-registered under the same identity with a lower
 /// version (`0x80073CF9`), and the dev `-Register` path has the same
-/// constraint. The workspace/Tauri app version (`0.1.0`) is a separate
-/// product version and is not the MSIX package version. `menu-cache.json`'s
-/// `version` is the cache schema version ([`wit_contract::menu`]), not this.
+/// constraint. The workspace/Tauri app version (`[workspace.package]` in
+/// `Cargo.toml`, mirrored in `tauri.conf.json`) is a separate product version
+/// and is not the MSIX package version. `menu-cache.json`'s `version` is the
+/// cache schema version ([`wit_contract::menu`]), not this.
 pub const PACKAGE_VERSION: &str = "1.0.0.0";
 
 /// Legacy `wit_menu.dll` build output, renamed into the external location.
@@ -228,9 +229,9 @@ pub fn install_with_config(
     #[cfg(not(windows))]
     {
         let _ = (dev, external_dir, manifest_path, top_level, config_file);
-        return Err(WitError::Config(
+        Err(WitError::Config(
             "shell menu install is only supported on Windows".to_string(),
-        ));
+        ))
     }
     #[cfg(windows)]
     install_windows(dev, external_dir, manifest_path, top_level, config_file)
@@ -284,7 +285,7 @@ fn install_windows(
 /// Make a path absolute against the working directory, resolving `.`/`..`
 /// lexically so no `\\?\` verbatim prefix ever leaks into registry values
 /// or PowerShell commands.
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 fn absolutize(path: &Path) -> Result<PathBuf> {
     let joined = if path.is_absolute() {
         path.to_path_buf()
@@ -327,9 +328,9 @@ pub fn uninstall_with_config(config_file: Option<&Path>) -> Result<MenuStatus> {
     #[cfg(not(windows))]
     {
         let _ = config_file;
-        return Err(WitError::Config(
+        Err(WitError::Config(
             "shell menu uninstall is only supported on Windows".to_string(),
-        ));
+        ))
     }
     #[cfg(windows)]
     uninstall_windows(config_file)
@@ -423,9 +424,9 @@ pub fn refresh_fallback_title(paths: &AppPaths) -> Result<String> {
     #[cfg(not(windows))]
     {
         let _ = paths;
-        return Err(WitError::Config(
+        Err(WitError::Config(
             "shell menu refresh is only supported on Windows".to_string(),
-        ));
+        ))
     }
     #[cfg(windows)]
     {

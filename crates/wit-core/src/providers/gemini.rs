@@ -8,7 +8,7 @@ use crate::config::ProviderConfig;
 use crate::error::{Result, WitError};
 use crate::providers::ModelInfo;
 use crate::providers::http;
-use crate::providers::sse::{SseDecoder, SseEvent};
+use crate::providers::sse::SseEvent;
 use crate::providers::{ChatEvent, ChatRequest, ChatRole, Usage};
 use crate::secrets::SecretString;
 
@@ -31,7 +31,7 @@ impl GeminiProvider {
             base_url: http::normalize_base_url(&cfg.base_url).to_string(),
             key,
             headers: cfg.headers.clone(),
-            client: http::http_client()?,
+            client: http::provider_http_client(cfg)?,
         })
     }
 
@@ -62,8 +62,7 @@ impl GeminiProvider {
             let mut request = self.client.get(url);
             request = self.apply_auth(request);
             request = http::apply_headers(request, &self.headers)?;
-            let response = request
-                .send()
+            let response = http::send_models(request)
                 .await
                 .map_err(|error| http::transport_error(error, self.key.as_ref()))?;
             let status = response.status();
@@ -71,7 +70,7 @@ impl GeminiProvider {
                 let body = http::read_body_capped(response, http::MAX_ERROR_BODY_BYTES).await?;
                 return Err(http::provider_http_error(status, &body, self.key.as_ref()));
             }
-            let body = http::read_body_capped(response, http::MAX_MODELS_BODY_BYTES).await?;
+            let body = http::read_body_strict(response, http::MAX_MODELS_BODY_BYTES).await?;
             let parsed: serde_json::Value = serde_json::from_slice(&body)
                 .map_err(|error| WitError::Provider(format!("invalid models response: {error}")))?;
             ids.extend(
@@ -137,6 +136,20 @@ impl GeminiProvider {
         req: ChatRequest,
         tx: mpsc::Sender<Result<ChatEvent>>,
     ) -> Result<()> {
+        // Cancellation must also interrupt connecting, waiting for headers,
+        // or an idle body, not just a later successful event send.
+        tokio::select! {
+            biased;
+            () = tx.closed() => Ok(()),
+            result = self.stream_chat_inner(req, tx.clone()) => result,
+        }
+    }
+
+    async fn stream_chat_inner(
+        &self,
+        req: ChatRequest,
+        tx: mpsc::Sender<Result<ChatEvent>>,
+    ) -> Result<()> {
         let mut url = url::Url::parse(&format!("{}/models", self.base_url))
             .map_err(|error| WitError::Provider(format!("invalid base URL: {error}")))?;
         {
@@ -174,7 +187,7 @@ impl GeminiProvider {
         let mut request = self.client.post(url).json(&body);
         request = self.apply_auth(request);
         request = http::apply_headers(request, &self.headers)?;
-        let mut response = request
+        let response = request
             .send()
             .await
             .map_err(|error| http::transport_error(error, self.key.as_ref()))?;
@@ -183,25 +196,13 @@ impl GeminiProvider {
             let body = http::read_body_capped(response, http::MAX_ERROR_BODY_BYTES).await?;
             return Err(http::provider_http_error(status, &body, self.key.as_ref()));
         }
-        let mut decoder = SseDecoder::default();
-        let mut budget = http::StreamBudget::new(http::MAX_STREAM_BODY_BYTES);
+        let mut stream = http::SseStream::new(response);
         let mut usage: Option<Usage> = None;
-        loop {
-            let chunk = response
-                .chunk()
-                .await
-                .map_err(|error| http::transport_error(error, self.key.as_ref()))?;
-            let Some(bytes) = chunk else { break };
-            budget.record(bytes.len())?;
-            for event in decoder.push(&bytes)? {
+        while let Some(events) = stream.next_batch(self.key.as_ref()).await? {
+            for event in events {
                 if handle_stream_event(&event, &tx, &mut usage, self.key.as_ref()).await? {
                     return Ok(());
                 }
-            }
-        }
-        for event in decoder.finish()? {
-            if handle_stream_event(&event, &tx, &mut usage, self.key.as_ref()).await? {
-                return Ok(());
             }
         }
         if tx.send(Ok(ChatEvent::Done { usage })).await.is_err() {
