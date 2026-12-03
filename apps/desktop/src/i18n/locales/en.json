@@ -304,5 +304,10 @@
   "voice.cancel": "Cancel",
   "voice.micUnavailable": "Microphone or supported recording format unavailable.",
   "voice.tooLarge": "Recording is empty or exceeds the audio limit.",
-  "voice.recordFailed": "Could not record audio."
+  "voice.recordFailed": "Could not record audio.",
+  "mcp.transport": "Transport",
+  "mcp.httpUrl": "HTTP endpoint",
+  "mcp.bearerEnv": "Bearer token environment variable (optional)",
+  "mcp.httpNotice": "HTTPS or explicit loopback HTTP. Requests go to this server only. OAuth and automatic reconnect are not supported.",
+  "mcp.httpConfigured": "Endpoint configured"
 }

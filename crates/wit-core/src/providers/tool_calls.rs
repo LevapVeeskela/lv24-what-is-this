@@ -565,6 +565,7 @@ rl.on('line',line=>{
             "fixture".into(),
             Server {
                 enabled: true,
+                http: None,
                 command: node.to_string_lossy().into_owned(),
                 args: vec![
                     script.to_string_lossy().into_owned(),
@@ -701,6 +702,7 @@ rl.on('line',line=>{
             "filesystem".into(),
             Server {
                 enabled: true,
+                http: None,
                 command: node.to_string_lossy().into_owned(),
                 args: vec![
                     script.to_string_lossy().into_owned(),

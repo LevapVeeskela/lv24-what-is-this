@@ -5,6 +5,7 @@ import { LoadingBlock } from "./Skeleton";
 
 interface Server {
   enabled: boolean;
+  http?: { url: string; bearer_env?: string };
   command: string;
   args: string[];
   env: string[];
@@ -115,11 +116,22 @@ export function McpManager({ t, onClose }: { t: Translate; onClose: () => void }
               <div className="mcp-card-actions">
                 <label><input type="checkbox" checked={server.enabled} disabled={busy !== null}
                   onChange={e=>patch(id,{enabled:e.target.checked})}/>{t("mcp.enable")}</label>
-                <span className="chip">{t(status?.installed ? "mcp.installed" : "mcp.notFound")}</span>
+                <span className="chip">{t(server.http ? (status?.installed ? "mcp.httpConfigured" : "mcp.notFound") : (status?.installed ? "mcp.installed" : "mcp.notFound"))}</span>
                 <button type="button" disabled={busy !== null || dirty || !server.enabled} onClick={()=>void probe(id)}>{t("mcp.probe")}</button>
               </div>
               <details>
                 <summary>{t("mcp.edit")}</summary>
+                <label>{t("mcp.transport")}<select value={server.http ? "http" : "stdio"} disabled={busy!==null}
+                  onChange={e=>patch(id,e.target.value==="http" ? {http:{url:""},command:"",args:[],env:[],cwd:null,enabled:false} : {http:undefined,enabled:false})}>
+                  <option value="stdio">stdio</option><option value="http">Streamable HTTP</option>
+                </select></label>
+                {server.http ? <>
+                  <label>{t("mcp.httpUrl")}<input value={server.http.url} disabled={busy!==null} placeholder="https://example.org/mcp"
+                    onChange={e=>patch(id,{http:{...server.http!,url:e.target.value}})}/></label>
+                  <label>{t("mcp.bearerEnv")}<input value={server.http.bearer_env??""} disabled={busy!==null}
+                    onChange={e=>patch(id,{http:{...server.http!,bearer_env:e.target.value.trim()||undefined}})}/></label>
+                  <p>{t("mcp.httpNotice")}</p>
+                </> : <>
                 <label>{t("mcp.command")}<input value={server.command} disabled={busy !== null}
                   placeholder={t("mcp.auto")} onChange={e=>patch(id,{command:e.target.value})}/></label>
                 <label>{t("mcp.args")}<textarea value={server.args.join("\n")} disabled={busy !== null}
@@ -128,6 +140,7 @@ export function McpManager({ t, onClose }: { t: Translate; onClose: () => void }
                   onChange={e=>patch(id,{env:e.target.value.split("\n").map(x=>x.trim()).filter(Boolean)})} rows={2}/></label>
                 <label>{t("mcp.cwd")}<input value={server.cwd ?? ""} disabled={busy !== null}
                   onChange={e=>patch(id,{cwd:e.target.value || null})}/></label>
+                </>}
                 <button type="button" disabled={busy !== null} onClick={() => {
                   setDraft(prev => prev ? {...prev, servers:Object.fromEntries(Object.entries(prev.servers).filter(([key])=>key!==id))} : prev);
                   setSaved(false);

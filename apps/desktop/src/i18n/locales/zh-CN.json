@@ -304,5 +304,10 @@
   "voice.cancel": "取消",
   "voice.micUnavailable": "麦克风或支持的录音格式不可用。",
   "voice.tooLarge": "录音为空或超出大小限制。",
-  "voice.recordFailed": "无法录制音频。"
+  "voice.recordFailed": "无法录制音频。",
+  "mcp.transport": "传输方式",
+  "mcp.httpUrl": "HTTP 服务地址",
+  "mcp.bearerEnv": "Bearer 令牌环境变量名（可选）",
+  "mcp.httpNotice": "使用 HTTPS 或显式回环 IP 的 HTTP。仅向此服务发送请求。不支持 OAuth 和自动重连。",
+  "mcp.httpConfigured": "地址已配置"
 }

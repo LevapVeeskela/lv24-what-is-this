@@ -168,3 +168,47 @@ Opt-in loopback STT and local read-aloud are implemented in Desktop; see
 microphone/voice playback checks remain outstanding. The filesystem package
 was installed in a temporary test prefix, not shipped or globally installed.
 The search preset requires the user's service/key and remains unverified.
+
+## Stage 6: Streamable HTTP (handshake revisions)
+
+Choose Streamable HTTP in the server card, set the endpoint, optionally
+name an environment variable containing a bearer token, enable and save.
+The server is never contacted just by opening the manager. For example:
+
+    {
+      "version": 1,
+      "servers": {
+        "remote-search": {
+          "enabled": true,
+          "http": {
+            "url": "https://example.org/mcp",
+            "bearer_env": "MY_MCP_TOKEN"
+          }
+        }
+      }
+    }
+
+Use the actual trusted server URL, not the example. This transport
+requires HTTPS or literal loopback HTTP. URL credentials, query strings,
+fragments and mixed stdio fields are rejected. Token values remain in
+the environment and are not serialized into configuration or model
+messages. No proxy, redirects, automatic reconnect or POST retries.
+The remote server sees the approved tool arguments; its results remain
+subject to the same review gate before disclosure to the model.
+
+Supports handshake-era MCP 2025-03-26, 2025-06-18 and 2025-11-25.
+POST supports JSON and SSE response bodies, optional negotiated
+session IDs, protocol headers and best-effort session DELETE on normal
+completion/error. Limits remain 1 MiB and 20 s per operation. There is
+no separate GET SSE subscription, resumability, OAuth flow or support
+for server-initiated sampling/elicitation. Abrupt cancellation/timeout
+can leave the remote session to expire on the server. The modern
+2026-07-28 stateless lifecycle is not implemented in this stage.
+
+Reference: https://modelcontextprotocol.io/specification/2025-06-18/basic/transports
+
+Tests: JSON discovery, SSE result, session and protocol headers, explicit
+call and termination; malformed configuration, response ID, unsolicited
+request and redirect rejection. Existing stdio and agent contracts are
+unchanged. Tests use loopback fixtures, not an arbitrary production
+remote server.

@@ -4,7 +4,7 @@ import type { Translate } from "./Header";
 import { LoadingBlock } from "./Skeleton";
 
 export interface AgentServer {
-  enabled: boolean; command: string; args: string[]; env: string[]; cwd?: string | null;
+  enabled: boolean; http?: {url:string;bearer_env?:string}; command: string; args: string[]; env: string[]; cwd?: string | null;
 }
 export interface AgentTool { name: string; description: string; inputSchema: unknown; readOnly: boolean }
 export interface AgentSelection { serverId: string; expected: AgentServer; tool: AgentTool }

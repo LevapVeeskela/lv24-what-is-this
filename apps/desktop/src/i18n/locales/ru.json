@@ -304,5 +304,10 @@
   "voice.cancel": "Отмена",
   "voice.micUnavailable": "Микрофон или поддерживаемый формат записи недоступен.",
   "voice.tooLarge": "Запись пуста или превышен допустимый размер.",
-  "voice.recordFailed": "Не удалось записать аудио."
+  "voice.recordFailed": "Не удалось записать аудио.",
+  "mcp.transport": "Транспорт",
+  "mcp.httpUrl": "HTTP-адрес сервера",
+  "mcp.bearerEnv": "Имя переменной окружения с Bearer-токеном (необязательно)",
+  "mcp.httpNotice": "HTTPS или HTTP с loopback IP. Запросы отправляются только этому серверу. OAuth и автоматическое переподключение не поддерживаются.",
+  "mcp.httpConfigured": "Адрес настроен"
 }

@@ -13,6 +13,10 @@ use std::{
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
+#[path = "mcp_http.rs"]
+mod http;
+pub use http::HttpConfig;
+
 const CONFIG_CAP: usize = 128 * 1024;
 const FRAME_CAP: usize = 1024 * 1024;
 const MAX_TOOLS: usize = 128;
@@ -26,8 +30,11 @@ fn err(message: &str) -> WitError {
 #[serde(deny_unknown_fields)]
 pub struct Server {
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http: Option<HttpConfig>,
     /// An absolute executable path, never a shell command or package installer.
     /// An empty string permits installed-runtime discovery for known presets.
+    #[serde(default)]
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
@@ -46,6 +53,7 @@ pub struct Registry {
 fn preset(args: Vec<String>, env: Vec<String>) -> Server {
     Server {
         enabled: false,
+        http: None,
         command: String::new(),
         args,
         env,
@@ -104,6 +112,17 @@ impl Registry {
                 return Err(err(
                     "invalid server id, executable, arguments, environment reference or working directory",
                 ));
+            }
+            if let Some(http) = &s.http {
+                http.endpoint()?;
+                if !s.command.is_empty()
+                    || !s.args.is_empty()
+                    || !s.env.is_empty()
+                    || s.cwd.is_some()
+                {
+                    return Err(err("HTTP MCP and stdio configuration must not be mixed"));
+                }
+                continue;
             }
             if !s.command.is_empty() {
                 validate_executable(Path::new(&s.command))?;
@@ -288,7 +307,15 @@ pub fn catalog(registry: &Registry) -> Vec<ServerInfo> {
         .map(|(id, s)| ServerInfo {
             id: id.clone(),
             enabled: s.enabled,
-            installed: resolve(id, s).is_ok(),
+            installed: s.http.as_ref().map_or_else(
+                || resolve(id, s).is_ok(),
+                |h| {
+                    h.endpoint().is_ok()
+                        && h.bearer_env
+                            .as_ref()
+                            .is_none_or(|n| std::env::var_os(n).is_some())
+                },
+            ),
         })
         .collect()
 }
@@ -300,13 +327,12 @@ pub struct Tool {
     pub input_schema: Value,
     pub read_only: bool,
 }
-struct Peer {
+struct StdioPeer {
     _child: Child,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
-    next: u64,
 }
-impl Peer {
+impl StdioPeer {
     async fn start(id: &str, s: &Server) -> Result<Self> {
         let (exe, args) = resolve(id, s)?;
         let mut command = Command::new(exe);
@@ -351,24 +377,11 @@ impl Peer {
             .map_err(|_| err("server process could not start"))?;
         let input = child.stdin.take().ok_or_else(|| err("missing stdin"))?;
         let output = BufReader::new(child.stdout.take().ok_or_else(|| err("missing stdout"))?);
-        let mut peer = Self {
+        Ok(Self {
             _child: child,
             input,
             output,
-            next: 1,
-        };
-        let init=peer.request("initialize",json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"what-is-this","version":crate::VERSION}})).await?;
-        let version = init["protocolVersion"]
-            .as_str()
-            .ok_or_else(|| err("missing protocol version"))?;
-        if !["2025-06-18", "2025-03-26", "2024-11-05", "2025-11-25"].contains(&version)
-            || !init["capabilities"]["tools"].is_object()
-        {
-            return Err(err("server did not negotiate a supported tools protocol"));
-        }
-        peer.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
-            .await?;
-        Ok(peer)
+        })
     }
     async fn send(&mut self, value: Value) -> Result<()> {
         let mut bytes = serde_json::to_vec(&value)?;
@@ -385,9 +398,7 @@ impl Peer {
             .await
             .map_err(|_| err("server flush failed"))
     }
-    async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
-        let id = self.next;
-        self.next += 1;
+    async fn request(&mut self, id: u64, method: &str, params: Value) -> Result<Value> {
         self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
             .await?;
         for _ in 0..64 {
@@ -424,6 +435,63 @@ impl Peer {
                 .ok_or_else(|| err("missing result"));
         }
         Err(err("too many unsolicited frames"))
+    }
+}
+
+enum Transport {
+    Stdio(Box<StdioPeer>),
+    Http(Box<http::HttpPeer>),
+}
+struct Peer {
+    transport: Transport,
+    next: u64,
+}
+impl Peer {
+    async fn start(id: &str, server: &Server) -> Result<Self> {
+        let transport = match &server.http {
+            Some(cfg) => Transport::Http(Box::new(http::HttpPeer::new(cfg)?)),
+            None => Transport::Stdio(Box::new(StdioPeer::start(id, server).await?)),
+        };
+        let mut peer = Self { transport, next: 1 };
+        let result = peer.initialize().await;
+        if let Err(error) = result {
+            peer.close().await;
+            return Err(error);
+        }
+        Ok(peer)
+    }
+    async fn initialize(&mut self) -> Result<()> {
+        let init=self.request("initialize",json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"what-is-this","version":crate::VERSION}})).await?;
+        let version = init["protocolVersion"]
+            .as_str()
+            .ok_or_else(|| err("missing protocol version"))?;
+        if !["2025-06-18", "2025-03-26", "2024-11-05", "2025-11-25"].contains(&version)
+            || !init["capabilities"]["tools"].is_object()
+        {
+            return Err(err("server did not negotiate a supported tools protocol"));
+        }
+        let notice = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
+        match &mut self.transport {
+            Transport::Stdio(p) => p.send(notice).await?,
+            Transport::Http(p) => {
+                p.negotiate(version)?;
+                p.notify(notice).await?;
+            }
+        }
+        Ok(())
+    }
+    async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+        let id = self.next;
+        self.next += 1;
+        match &mut self.transport {
+            Transport::Stdio(p) => p.request(id, method, params).await,
+            Transport::Http(p) => p.request(id, method, params).await,
+        }
+    }
+    async fn close(&self) {
+        if let Transport::Http(p) = &self.transport {
+            p.close().await;
+        }
     }
     async fn tools(&mut self) -> Result<Vec<Tool>> {
         let mut cursor: Option<String> = None;
@@ -482,7 +550,10 @@ pub async fn list_tools(registry: &Registry, id: &str) -> Result<Vec<Tool>> {
     registry.validate()?;
     let server = registry.enabled(id)?;
     tokio::time::timeout(DEADLINE, async {
-        Peer::start(id, server).await?.tools().await
+        let mut peer = Peer::start(id, server).await?;
+        let result = peer.tools().await;
+        peer.close().await;
+        result
     })
     .await
     .map_err(|_| err("server discovery timed out"))?
@@ -517,16 +588,21 @@ async fn call_tool_checked(
     }
     tokio::time::timeout(DEADLINE, async {
         let mut peer = Peer::start(id, server).await?;
-        if !peer
-            .tools()
-            .await?
-            .iter()
-            .any(|t| t.name == name && expected.is_none_or(|e| e == t))
-        {
-            return Err(err("tool not advertised or its metadata changed"));
+        let result = async {
+            if !peer
+                .tools()
+                .await?
+                .iter()
+                .any(|t| t.name == name && expected.is_none_or(|e| e == t))
+            {
+                return Err(err("tool not advertised or its metadata changed"));
+            }
+            peer.request("tools/call", json!({"name":name,"arguments":args}))
+                .await
         }
-        peer.request("tools/call", json!({"name":name,"arguments":args}))
-            .await
+        .await;
+        peer.close().await;
+        result
     })
     .await
     .map_err(|_| err("tool deadline exceeded"))?
@@ -592,6 +668,7 @@ rl.on('line', line => {
             "fixture".into(),
             Server {
                 enabled: true,
+                http: None,
                 command: installed("node")
                     .expect("node on PATH")
                     .to_string_lossy()
