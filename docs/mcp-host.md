@@ -135,3 +135,28 @@ only. This does not prove real LLM tool-call capability.
 Remaining: real model compatibility, real filesystem/search checks,
 Streamable HTTP, additional provider adapters, voice STT/TTS and
 multilingual release README refresh.
+
+## Stage 4: real model + real filesystem server
+
+Opt-in integration test live_filesystem_and_model_tool_call uses an
+explicitly installed filesystem MCP package and a loopback inference
+endpoint. On Windows, @modelcontextprotocol/server-filesystem 2.4.1
+advertised 16 tools. A synthetic file inside a temporary allowed root
+was read; a sibling file outside that root returned isError=true.
+Qwen3-1.7B Q4_K_M (existing GGUF, llama.cpp build 9294, GPU offload,
+4096 context, reasoning off) independently generated the correct
+read_text_file call with the exact path. The real result contained a
+fresh nonce, and the next model response reproduced that nonce. Test
+wall time 9.18 s; final 37-token generation 279 tok/s (not a sustained
+benchmark). The owned llama.cpp process was stopped after the test.
+No real user data was used. This proves one model/tool pair, not all
+OpenAI-compatible models or filesystem server security properties.
+
+To reproduce: install @modelcontextprotocol/server-filesystem@2.4.1
+in an isolated directory with Node 24+, set WIT_LIVE_FS_SCRIPT to its
+absolute dist/index.js path, WIT_LIVE_LLM_URL to a loopback /v1 endpoint
+and WIT_LIVE_LLM_MODEL to the loaded model ID. Run:
+    cargo test -p wit-core --lib live_filesystem_and_model_tool_call -- --ignored --nocapture
+
+The Brave web-search preset is still unverified against a live service:
+BRAVE_API_KEY was absent. No key was requested, copied or fabricated.

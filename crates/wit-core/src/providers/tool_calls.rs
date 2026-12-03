@@ -667,6 +667,141 @@ rl.on('line',line=>{
         http.verify().await;
     }
 
+    /// Opt-in real integration: only synthetic files in an isolated temporary
+    /// root, an explicitly installed filesystem server, and a loopback LLM.
+    #[tokio::test]
+    #[ignore = "requires WIT_LIVE_FS_SCRIPT and an explicitly started loopback LLM"]
+    async fn live_filesystem_and_model_tool_call() {
+        use crate::mcp_host::{Registry, Server, call_tool, list_tools};
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("allowed");
+        std::fs::create_dir(&folder).unwrap();
+        let file = folder.join("evidence.txt");
+        let outside = root.path().join("outside.txt");
+        let nonce = format!(
+            "WIT-LIVE-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        std::fs::write(&file, &nonce).unwrap();
+        std::fs::write(&outside, "outside fixture must not be read").unwrap();
+        let script = std::path::PathBuf::from(
+            std::env::var_os("WIT_LIVE_FS_SCRIPT").expect("explicit filesystem server path"),
+        );
+        let node_name = if cfg!(windows) { "node.exe" } else { "node" };
+        let node = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .filter(|p| p.is_absolute())
+            .map(|p| p.join(node_name))
+            .find(|p| p.is_file())
+            .expect("installed node");
+        let mut registry = Registry::default();
+        registry.servers.insert(
+            "filesystem".into(),
+            Server {
+                enabled: true,
+                command: node.to_string_lossy().into_owned(),
+                args: vec![
+                    script.to_string_lossy().into_owned(),
+                    folder.to_string_lossy().into_owned(),
+                ],
+                env: vec![],
+                cwd: None,
+            },
+        );
+        let tools = list_tools(&registry, "filesystem").await.unwrap();
+        println!("LIVE_FS_TOOLS={}", tools.len());
+        let read = tools
+            .iter()
+            .find(|t| t.name == "read_text_file")
+            .expect("read_text_file")
+            .clone();
+        let denied = call_tool(
+            &registry,
+            "filesystem",
+            &read.name,
+            json!({"path":outside.to_string_lossy()}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(denied["isError"], true);
+        let direct = call_tool(
+            &registry,
+            "filesystem",
+            &read.name,
+            json!({"path":file.to_string_lossy()}),
+        )
+        .await
+        .unwrap();
+        assert!(direct.to_string().contains(&nonce));
+        println!("LIVE_FS_SCOPE=PASS");
+        let base_url = std::env::var("WIT_LIVE_LLM_URL").expect("explicit loopback endpoint");
+        let cfg = ProviderConfig {
+            kind: ProviderKind::OpenAiCompat,
+            label: "local fixture".into(),
+            base_url,
+            model: std::env::var("WIT_LIVE_LLM_MODEL").expect("model alias"),
+            api_key: ApiKeySource::None,
+            context_window: Some(4096),
+            max_output_tokens: 512,
+            allow_insecure_http: false,
+            headers: Default::default(),
+        };
+        assert!(crate::providers::is_local_provider(&cfg));
+        let request = ChatRequest {
+            model: cfg.model.clone(),
+            messages: vec![ChatMessage {
+                role: ChatRole::User,
+                content: format!(
+                    "Use the supplied filesystem read_text_file tool exactly once to read {}. Do not guess the contents. After receiving the result, output its exact text and do not call the tool again.",
+                    file.display()
+                ),
+            }],
+            max_output_tokens: 512,
+            reasoning_effort: None,
+        };
+        let mut agent = McpAgentSession::new(
+            OpenAiProvider::new(&cfg, None).unwrap(),
+            request,
+            registry.clone(),
+            vec![SelectedTool {
+                server_id: "filesystem".into(),
+                tool: read,
+            }],
+        )
+        .unwrap();
+        let AgentStage::Approval { proposal: call } = agent.next_round().await.unwrap().clone()
+        else {
+            panic!("real model did not propose a tool")
+        };
+        assert_eq!(call.server_id, "filesystem");
+        assert_eq!(call.tool, "read_text_file");
+        assert_eq!(
+            call.arguments["path"]
+                .as_str()
+                .map(std::path::PathBuf::from)
+                .as_ref(),
+            Some(&file)
+        );
+        println!("LIVE_MODEL_PROPOSAL=PASS");
+        let AgentStage::Review { result, .. } =
+            agent.execute_approved(&registry, &call).await.unwrap()
+        else {
+            panic!("expected review")
+        };
+        assert!(result.to_string().contains(&nonce));
+        agent.forward_reviewed(&call).unwrap();
+        let AgentStage::Answer { text } = agent.next_round().await.unwrap() else {
+            panic!("expected final answer")
+        };
+        assert!(
+            text.contains(&nonce),
+            "model answer did not contain fixture nonce"
+        );
+        println!("LIVE_LLM_MCP_E2E=PASS");
+    }
+
     #[tokio::test]
     async fn wire_tool_request_approval_then_result_and_final_answer() {
         let server = MockServer::start().await;
