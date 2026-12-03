@@ -41,3 +41,37 @@ or cache file contents.
 - Context editing, drag/drop and native Desktop end-to-end smoke.
 - Exact tokenization and explicit history compression.
 - Broader IPC/security audit; semantic relevance; NDJSON and MCP structured results.
+
+
+## Stage 3: bounded file classification and local context editing
+
+Same-process controlled Windows debug benchmark, 2,560 small Rust files in
+20 directories, three runs per implementation with alternating order:
+
+    cargo test -p wit-core --lib --offline parallel_classification_benchmark -- --ignored --nocapture
+
+| Metric | Median |
+|---|---:|
+| Sequential classification + walk | 884,975 us |
+| Bounded parallel classification + walk | 650,539 us |
+| Elapsed-time reduction | 26.49% |
+| Relative speedup | 1.36x |
+
+The reference and parallel results matched exactly on every run. This is a
+warm-filesystem synthetic fixture, not a cold-cache or end-to-end LLM benchmark.
+At most three auxiliary workers are leased process-wide; batches contain at
+most 128 candidates. The caller performs classification too. Cancellation
+is cooperative and waits for the current batch to join.
+
+The extra-ignore matcher cache is keyed by the entire pattern vector, is
+single-slot and process-local, and retains no file bodies, mtimes or file
+classification. Immutable secret matchers are compiled once. Changed files
+are classified/read again when a context is refreshed. A prepared desktop
+bundle remains a session snapshot, not a live index.
+
+Desktop context-edit tests cover native-event payload handling through mocked
+Tauri events, duplicate roots, removing roots, clearing, transactional errors,
+stale replies, revision validation, refreshed file contents and config-driven
+invalidation. No actual Explorer drag/drop or native WebView smoke is claimed.
+Full incremental content indexing is deferred pending a trustworthy
+invalidation contract; metadata-only reuse is explicitly rejected.

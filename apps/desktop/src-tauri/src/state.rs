@@ -1423,6 +1423,112 @@ pub fn prepare_session(
     })
 }
 
+/// Transactional edit/refresh of the selected roots. The old bundle and
+/// history remain intact until the new selection has been fully prepared.
+pub fn edit_context(
+    state: &AppState,
+    expected_paths: &[PathBuf],
+    expected_revision: Option<&str>,
+    paths: Vec<PathBuf>,
+) -> Result<PreparedSession, String> {
+    use wit_contract::request::{MAX_PATH_LEN, MAX_REQUEST_BYTES, MAX_REQUEST_PATHS};
+    if paths.len() > MAX_REQUEST_PATHS || expected_paths.len() > MAX_REQUEST_PATHS {
+        return Err(format!(
+            "too many selected paths; maximum is {MAX_REQUEST_PATHS}"
+        ));
+    }
+    for selection in [expected_paths, paths.as_slice()] {
+        if selection.iter().any(|path| {
+            !path.is_absolute()
+                || path.as_os_str().as_encoded_bytes().len() > MAX_PATH_LEN
+                || path.as_os_str().as_encoded_bytes().contains(&0)
+        }) {
+            return Err("selected paths must be absolute and within the path length limit".into());
+        }
+        if serde_json::to_vec(selection)
+            .map_err(|_| "invalid selection")?
+            .len() as u64
+            > MAX_REQUEST_BYTES
+        {
+            return Err("selected paths exceed the request byte limit".into());
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    let paths: Vec<_> = paths
+        .into_iter()
+        .filter(|path| seen.insert(path.clone()))
+        .collect();
+    let (epoch, config, stored) = {
+        let mut inner = state.lock()?;
+        let revision = inner
+            .session_summary
+            .as_ref()
+            .and_then(|info| info.context_revision.as_deref());
+        if inner.session_paths != expected_paths || revision != expected_revision {
+            return Err(STALE_PREPARE_MESSAGE.to_string());
+        }
+        if inner.active_request_id.is_some() {
+            return Err("stop the active chat before editing context".into());
+        }
+        let epoch = next_epoch(&mut inner);
+        (epoch, inner.config.clone(), inner.session_selection.clone())
+    };
+    let stored_ref = stored.as_ref().map(|(p, m)| (p.as_str(), m.as_str()));
+    let (provider_id, model_id) = resolve_session_selection(&config, None, None, stored_ref)?;
+    let cancelled = || {
+        state
+            .lock()
+            .map_or(true, |inner| inner.prepare_epoch != epoch)
+    };
+    for path in &paths {
+        if cancelled() {
+            return Err(STALE_PREPARE_MESSAGE.to_string());
+        }
+        let meta = std::fs::symlink_metadata(path)
+            .map_err(|_| "a selected path is no longer accessible")?;
+        if !(meta.is_file() || meta.is_dir() || meta.file_type().is_symlink()) {
+            return Err("selection must contain only files, directories or symbolic links".into());
+        }
+    }
+    let (bundle, mut info) = if paths.is_empty() {
+        (
+            None,
+            SessionInfo {
+                provider: provider_id.clone(),
+                model: model_id.clone(),
+                files: 0,
+                total_bytes: 0,
+                estimated_tokens: 0,
+                truncated: false,
+                context_revision: None,
+            },
+        )
+    } else {
+        let (bundle, info) =
+            assemble_for_cancellable(&config, &paths, &provider_id, &model_id, &cancelled)?;
+        (Some(bundle), info)
+    };
+    let Some(mut inner) = lock_current_session(state, epoch, expected_paths)? else {
+        return Err(STALE_PREPARE_MESSAGE.to_string());
+    };
+    if inner.config.context != config.context
+        || inner.config.providers != config.providers
+        || inner.config.default_provider != config.default_provider
+    {
+        return Err(STALE_PREPARE_MESSAGE.to_string());
+    }
+    info.context_revision = bundle.as_ref().map(|_| epoch.to_string());
+    inner.session_paths = paths.clone();
+    inner.session_selection = Some((provider_id, model_id));
+    inner.session = None;
+    inner.session_bundle = bundle.map(|bundle| (paths, bundle));
+    inner.session_summary = Some(info.clone());
+    Ok(PreparedSession {
+        request_id: epoch.to_string(),
+        info,
+    })
+}
+
 /// Switch the session provider/model and rebuild the bundle over the current
 /// session paths (replace semantics). Aborts any in-flight chat first. No
 /// network.
@@ -1595,6 +1701,25 @@ pub fn mutate_user_config(
     mutate(&mut user).map_err(|e| sanitize_error(&e))?;
     let loaded = persist_user_config(&paths, &cwd, &user).map_err(|e| sanitize_error(&e))?;
     let mut inner = state.lock()?;
+    if inner.config.context != loaded.config.context
+        || inner.config.providers != loaded.config.providers
+        || inner.config.default_provider != loaded.config.default_provider
+    {
+        // A snapshot may contain bytes or provider budgets forbidden by the
+        // new configuration. Never reuse it, including for a pending turn.
+        abort_chat_locked(&mut inner);
+        next_epoch(&mut inner);
+        inner.session_bundle = None;
+        inner.session_summary = None;
+        inner.session = None;
+        if inner
+            .session_selection
+            .as_ref()
+            .is_some_and(|(id, _)| !loaded.config.providers.contains_key(id))
+        {
+            inner.session_selection = None;
+        }
+    }
     inner.user_config = loaded.user_config;
     inner.config = loaded.config;
     inner.project_overlay = loaded.project_overlay;
@@ -2052,6 +2177,89 @@ mod tests {
         let (_, fresh_bundle, _, _) = ensure_session_bundle(&state, epoch, None, None).unwrap();
         let third = start_turn(&state, "r3", &fresh_bundle, "new session", "a", "model-a").unwrap();
         assert_eq!(third.len(), 3);
+    }
+
+    #[test]
+    fn context_edit_is_transactional_refreshes_bytes_and_clears_history_on_commit() {
+        let (state, dir) = test_state(two_provider_config());
+        let file = write_sample(dir.path());
+        let paths = vec![file.clone()];
+        let prepared = prepare_paths(&state, paths.clone(), None, None).unwrap();
+        let revision = prepared.info.context_revision.as_deref();
+        let epoch = reserve_session_epoch(&state).unwrap();
+        let (_, bundle, provider_id, model_id) =
+            ensure_session_bundle(&state, epoch, None, None).unwrap();
+        start_turn(&state, "edit", &bundle, "question", &provider_id, &model_id).unwrap();
+        assert!(edit_context(&state, &paths, revision, paths.clone()).is_err());
+        complete_turn(&state, "edit", "answer".into());
+        let missing = dir.path().join("missing.txt");
+        assert!(edit_context(&state, &paths, revision, vec![missing]).is_err());
+        {
+            let inner = state.lock().unwrap();
+            assert_eq!(inner.session_paths, paths);
+            assert_eq!(inner.session.as_ref().unwrap().messages().len(), 4);
+            assert_eq!(inner.session_bundle.as_ref().unwrap().1, bundle);
+        }
+        std::fs::write(&file, "updated content").unwrap();
+        let updated = edit_context(&state, &paths, revision, vec![file.clone(), file]).unwrap();
+        assert_ne!(updated.info.context_revision.as_deref(), revision);
+        assert!(edit_context(&state, &paths, revision, vec![]).is_err());
+        {
+            let inner = state.lock().unwrap();
+            assert!(inner.session.is_none());
+            assert_eq!(inner.session_paths, paths);
+            assert!(
+                inner
+                    .session_bundle
+                    .as_ref()
+                    .unwrap()
+                    .1
+                    .text
+                    .contains("updated content")
+            );
+        }
+        let cleared = edit_context(
+            &state,
+            &paths,
+            updated.info.context_revision.as_deref(),
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(cleared.info.files, 0);
+        let inner = state.lock().unwrap();
+        assert!(inner.session_bundle.is_none());
+        assert!(inner.session_paths.is_empty());
+    }
+
+    #[test]
+    fn settings_change_invalidates_prepared_snapshot_but_locale_does_not() {
+        let (state, dir) = test_state(two_provider_config());
+        let file = write_sample(dir.path());
+        prepare_paths(&state, vec![file], None, None).unwrap();
+        // Persist the test configuration before mutating it, so a locale-only
+        // edit really is locale-only.
+        {
+            let inner = state.lock().unwrap();
+            persist_user_config(&inner.paths, &inner.cwd, &inner.config).unwrap();
+        }
+        mutate_user_config(&state, |cfg| {
+            cfg.ui.locale = "ru".into();
+            Ok(())
+        })
+        .unwrap();
+        assert!(state.lock().unwrap().session_bundle.is_some());
+        let prior = reserve_session_epoch(&state).unwrap();
+        mutate_user_config(&state, |cfg| {
+            cfg.context.extra_ignore.push("a.txt".into());
+            Ok(())
+        })
+        .unwrap();
+        assert!(state.lock().unwrap().session_bundle.is_none());
+        assert!(ensure_session_bundle(&state, prior, None, None).is_err());
+        let epoch = reserve_session_epoch(&state).unwrap();
+        let err = ensure_session_bundle(&state, epoch, None, None).unwrap_err();
+        assert!(err.contains("no usable context"), "{err}");
+        assert!(state.lock().unwrap().session_bundle.is_none());
     }
 
     #[test]

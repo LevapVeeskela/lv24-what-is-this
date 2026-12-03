@@ -127,3 +127,13 @@ checks. Optional path ranking runs on classified metadata, without reading
 file bodies. Model-list GET requests may retry once on selected transient
 statuses or a connection failure; Retry-After is honored only up to two
 seconds. Chat POSTs are never automatically retried or rerouted.
+
+
+## Bounded classification (Wave 5 stage 3)
+
+Directory enumeration retains the original ignore walker. Classification
+processes bounded batches in up to four participants (caller plus three
+auxiliary workers leased globally within the process). It joins in chunk
+order before final deterministic sorting and canonical deduplication. A
+one-slot cache reuses only compiled exact-key extra-ignore matchers and an
+immutable compiled secret matcher. No file-body or mtime-only cache is used.

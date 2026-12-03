@@ -129,8 +129,17 @@ pub async fn chat_start(
     // provider switch that lands during the bundle walk invalidates the turn
     // instead of answering over the previous selection (review F1).
     let epoch = reserve_session_epoch(&state)?;
-    let (config, bundle, provider_id, model_id) =
-        ensure_session_bundle(&state, epoch, provider.as_deref(), model.as_deref())?;
+    let state_for_bundle = state.clone_handle();
+    let (config, bundle, provider_id, model_id) = tauri::async_runtime::spawn_blocking(move || {
+        ensure_session_bundle(
+            &state_for_bundle,
+            epoch,
+            provider.as_deref(),
+            model.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("prepare task failed: {e}"))??;
     let provider_cfg = config
         .providers
         .get(&provider_id)
@@ -193,6 +202,31 @@ pub async fn prepare_session(
     })
     .await
     .map_err(|e| format!("prepare task failed: {e}"))??;
+    Ok(SessionEpochDto {
+        request_id: prepared.request_id,
+        session: prepared.info,
+    })
+}
+
+/// Edit/refresh context without exposing file bodies or automatically calling a model.
+#[tauri::command(async)]
+pub async fn edit_context(
+    state: State<'_, AppState>,
+    expected_paths: Vec<std::path::PathBuf>,
+    expected_revision: Option<String>,
+    paths: Vec<std::path::PathBuf>,
+) -> Result<SessionEpochDto, String> {
+    let state_owned = state.clone_handle();
+    let prepared = tauri::async_runtime::spawn_blocking(move || {
+        crate::state::edit_context(
+            &state_owned,
+            &expected_paths,
+            expected_revision.as_deref(),
+            paths,
+        )
+    })
+    .await
+    .map_err(|e| format!("context edit task failed: {e}"))??;
     Ok(SessionEpochDto {
         request_id: prepared.request_id,
         session: prepared.info,

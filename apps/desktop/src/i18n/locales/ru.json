@@ -206,5 +206,12 @@
   "settings.discoveryHttp": "Ошибка HTTP",
   "settings.discoveryModels": "Моделей: {count}",
   "settings.discoveryConfigure": "Настроить",
-  "chat.historyOmitted": "Из запроса исключено старых сообщений: {count} (лимит контекста)."
+  "chat.historyOmitted": "Из запроса исключено старых сообщений: {count} (лимит контекста).",
+  "context.dropHint": "Перетащите файлы или папки в окно. Изменение контекста начинает новый диалог.",
+  "context.removeRoot": "Убрать {path}",
+  "context.remove": "Убрать",
+  "context.refreshSelection": "Обновить файлы",
+  "context.clearSelection": "Очистить выбор",
+  "context.editing": "Подготовка файлов...",
+  "context.editComplete": "Контекст обновлён. Начат новый диалог."
 }

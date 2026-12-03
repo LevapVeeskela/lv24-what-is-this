@@ -206,5 +206,12 @@
   "settings.discoveryHttp": "HTTP error",
   "settings.discoveryModels": "{count} models",
   "settings.discoveryConfigure": "Configure",
-  "chat.historyOmitted": "{count} older history messages were omitted from this request to fit the context window."
+  "chat.historyOmitted": "{count} older history messages were omitted from this request to fit the context window.",
+  "context.dropHint": "Drop files or folders into this window to add context. Editing starts a new conversation.",
+  "context.removeRoot": "Remove {path}",
+  "context.remove": "Remove",
+  "context.refreshSelection": "Refresh files",
+  "context.clearSelection": "Clear selection",
+  "context.editing": "Preparing selected files...",
+  "context.editComplete": "Context updated. Started a new conversation."
 }

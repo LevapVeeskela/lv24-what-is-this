@@ -112,6 +112,15 @@ export function prepareSession(
   });
 }
 
+/** Atomic local selection replacement; the old snapshot is the precondition. */
+export function editContext(
+  expectedPaths: string[],
+  expectedRevision: string | null,
+  paths: string[],
+): Promise<PreparedSession> {
+  return invoke<PreparedSession>("edit_context", { expectedPaths, expectedRevision, paths });
+}
+
 /** Switch-session response: the summary plus an optional backend epoch (2A).
  * Older builds return only the summary; the UI falls back to its token and
  * launch-epoch guard. */

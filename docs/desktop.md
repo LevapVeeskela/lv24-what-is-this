@@ -168,3 +168,19 @@ and stored; the UI reports how many messages were omitted from that request.
 If even system context and question do not fit, reduce context or shorten
 the question. Unknown model windows retain the previous behavior; estimates
 are not exact tokenization.
+
+
+## Edit or refresh selected context
+
+Drop files or directories into the chat window to append roots. Expand the
+sidebar context details to remove an individual root; use Refresh files to
+re-read the selection, or Clear selection to remove every root. A successful
+edit starts a fresh conversation. The previous selection and conversation
+are retained on a failed edit, and an intervening Explorer launch supersedes
+a pending edit. These operations do not call a provider. During an edit, chat
+sending and provider/model switching are disabled.
+
+The prepared context is a snapshot of the selected files at preparation time.
+Use Refresh files after changing a file on disk. Context and provider setting
+changes invalidate the snapshot, so a later request cannot reuse bytes
+admitted under older filters or budgets.

@@ -12,6 +12,10 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::{
+    Mutex, OnceLock,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 
@@ -202,6 +206,49 @@ pub fn walk_cancellable(
     cfg: &ContextConfig,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<WalkResult> {
+    walk_with_workers(paths, cfg, cancelled, default_workers())
+}
+
+const CLASSIFY_BATCH: usize = 128;
+const MAX_AUX_WORKERS: usize = 3;
+static ACTIVE_AUX_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+fn default_workers() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get().min(MAX_AUX_WORKERS + 1))
+}
+
+/// Limit auxiliary workers across simultaneous walks. Never wait on a permit.
+struct WorkerLease(usize);
+impl WorkerLease {
+    fn acquire(wanted: usize) -> Self {
+        let mut active = ACTIVE_AUX_WORKERS.load(Ordering::Relaxed);
+        loop {
+            let granted = wanted.min(MAX_AUX_WORKERS.saturating_sub(active));
+            match ACTIVE_AUX_WORKERS.compare_exchange_weak(
+                active,
+                active + granted,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Self(granted),
+                Err(current) => active = current,
+            }
+        }
+    }
+}
+impl Drop for WorkerLease {
+    fn drop(&mut self) {
+        ACTIVE_AUX_WORKERS.fetch_sub(self.0, Ordering::Relaxed);
+    }
+}
+
+fn walk_with_workers(
+    paths: &[PathBuf],
+    cfg: &ContextConfig,
+    cancelled: &dyn Fn() -> bool,
+    workers: usize,
+) -> Result<WalkResult> {
+    // Validate once here so the reference and parallel paths share all checks.
     super::checkpoint(cancelled)?;
     for path in paths {
         super::checkpoint(cancelled)?;
@@ -212,8 +259,7 @@ pub fn walk_cancellable(
             )));
         }
     }
-
-    let extra = build_matcher(&cfg.extra_ignore)?;
+    let extra = cached_extra_matcher(&cfg.extra_ignore)?;
     let secrets = build_secret_matcher()?;
 
     let mut files: Vec<WalkedFile> = Vec::new();
@@ -249,7 +295,7 @@ pub fn walk_cancellable(
             // An explicitly selected secret directory yields no files.
             continue;
         }
-        files.extend(walk_dir(root, cfg, &extra, &secrets, cancelled)?);
+        files.extend(walk_dir(root, cfg, &extra, &secrets, cancelled, workers)?);
     }
 
     super::checkpoint(cancelled)?;
@@ -298,6 +344,7 @@ fn walk_dir(
     extra: &GlobSet,
     secrets: &GlobSet,
     cancelled: &dyn Fn() -> bool,
+    workers: usize,
 ) -> Result<Vec<WalkedFile>> {
     let extra = extra.clone();
     let secrets = secrets.clone();
@@ -367,6 +414,7 @@ fn walk_dir(
         });
 
     let mut out = Vec::new();
+    let mut batch = Vec::with_capacity(CLASSIFY_BATCH);
     for next in builder.build() {
         super::checkpoint(cancelled)?;
         let entry = match next {
@@ -377,18 +425,10 @@ fn walk_dir(
             continue;
         }
         let path = entry.path();
-        if is_symlink(path) && !follow {
-            out.push(WalkedFile {
-                absolute: absolutize(path),
-                relative: rel_string(path, root),
-                bytes: std::fs::symlink_metadata(path)
-                    .map(|meta| meta.len())
-                    .unwrap_or(0),
-                status: WalkStatus::Symlink,
-            });
-            continue;
-        }
-        let is_dir = if follow {
+        let non_followed_link = is_symlink(path) && !follow;
+        let is_dir = if non_followed_link {
+            false
+        } else if follow {
             std::fs::metadata(path).is_ok_and(|meta| meta.is_dir())
         } else {
             entry.file_type().is_some_and(|kind| kind.is_dir())
@@ -398,9 +438,69 @@ fn walk_dir(
         }
         let absolute = absolutize(path);
         let relative = rel_string(path, root);
-        out.push(classify_file(&absolute, &relative, cfg, &extra, &secrets));
+        batch.push((absolute, relative));
+        if batch.len() == CLASSIFY_BATCH {
+            super::checkpoint(cancelled)?;
+            out.extend(classify_batch(&batch, cfg, &extra, &secrets, workers)?);
+            batch.clear();
+            super::checkpoint(cancelled)?;
+        }
     }
+    super::checkpoint(cancelled)?;
+    if !batch.is_empty() {
+        out.extend(classify_batch(&batch, cfg, &extra, &secrets, workers)?);
+    }
+    super::checkpoint(cancelled)?;
     Ok(out)
+}
+
+/// Batch work has a bounded number of candidates and threads. Joining
+/// in chunk order preserves deterministic enumeration order.
+fn classify_batch(
+    batch: &[(PathBuf, String)],
+    cfg: &ContextConfig,
+    extra: &GlobSet,
+    secrets: &GlobSet,
+    workers: usize,
+) -> Result<Vec<WalkedFile>> {
+    let lease = WorkerLease::acquire(if batch.len() >= 32 {
+        workers.saturating_sub(1)
+    } else {
+        0
+    });
+    let classify = |entries: &[(PathBuf, String)]| -> Vec<WalkedFile> {
+        entries
+            .iter()
+            .map(|(absolute, relative)| classify_file(absolute, relative, cfg, extra, secrets))
+            .collect()
+    };
+    if lease.0 == 0 {
+        return Ok(classify(batch));
+    }
+    let chunk_size = batch.len().div_ceil(lease.0 + 1);
+    std::thread::scope(|scope| {
+        let mut chunks = batch.chunks(chunk_size);
+        let first = chunks.next().expect("nonempty batch");
+        let mut handles = Vec::new();
+        for chunk in chunks {
+            handles.push(scope.spawn(|| classify(chunk)));
+        }
+        let mut output = classify(first);
+        let mut failed = false;
+        for handle in handles {
+            match handle.join() {
+                Ok(files) => output.extend(files),
+                Err(_) => failed = true,
+            }
+        }
+        if failed {
+            Err(WitError::Context(
+                "file classification worker failed".into(),
+            ))
+        } else {
+            Ok(output)
+        }
+    })
 }
 
 /// Classify a single file at `absolute` with precomputed `relative`.
@@ -496,6 +596,29 @@ fn secret_components(path: &Path, secrets: &GlobSet) -> bool {
         .any(|component| secrets.is_match(component.as_os_str().to_string_lossy().as_ref()))
 }
 
+// Exact-key, one-slot cache: no filesystem metadata or file content.
+type MatcherCache = Option<(Vec<String>, GlobSet)>;
+static EXTRA_MATCHER: OnceLock<Mutex<MatcherCache>> = OnceLock::new();
+
+fn cached_extra_matcher(patterns: &[String]) -> Result<GlobSet> {
+    let cache = EXTRA_MATCHER.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((key, matcher)) = guard.as_ref()
+        && key == patterns
+    {
+        return Ok(matcher.clone());
+    }
+    let matcher = build_matcher(patterns)?;
+    // Avoid retaining unusually large caller-supplied configurations.
+    if patterns.len() <= 256
+        && patterns.iter().map(String::len).sum::<usize>() <= 65_536
+        && let Ok(mut guard) = cache.lock()
+    {
+        *guard = Some((patterns.to_vec(), matcher.clone()));
+    }
+    Ok(matcher)
+}
+
 /// Build a [`GlobSet`] from glob pattern strings.
 fn build_matcher(patterns: &[String]) -> Result<GlobSet> {
     let mut builder = GlobSetBuilder::new();
@@ -512,6 +635,15 @@ fn build_matcher(patterns: &[String]) -> Result<GlobSet> {
 
 /// Build the fixed secret-name matcher.
 pub(super) fn build_secret_matcher() -> Result<GlobSet> {
+    static MATCHER: OnceLock<std::result::Result<GlobSet, String>> = OnceLock::new();
+    MATCHER
+        .get_or_init(|| compile_secret_matcher().map_err(|e| e.to_string()))
+        .as_ref()
+        .cloned()
+        .map_err(|error| WitError::Context(error.clone()))
+}
+
+fn compile_secret_matcher() -> Result<GlobSet> {
     // Secret-name protection should not depend on the case sensitivity of
     // the current filesystem (e.g. .ENV on Windows).
     let mut builder = GlobSetBuilder::new();
@@ -753,6 +885,113 @@ mod tests {
                 root: 0,
                 is_root: true
             })]
+        );
+    }
+
+    #[test]
+    fn bounded_parallel_classification_matches_sequential_and_rechecks_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let cfg = ContextConfig {
+            max_file_bytes: 256,
+            ..ContextConfig::default()
+        };
+        for i in 0..300 {
+            fs::write(root.join(format!("file-{i:03}.txt")), b"fixture").unwrap();
+        }
+        fs::write(root.join(".ENV"), b"PRIVATE_FIXTURE").unwrap();
+        fs::write(root.join("bin"), b"binary\0").unwrap();
+        fs::write(root.join("big.txt"), vec![b'x'; 300]).unwrap();
+        fs::create_dir(root.join("target")).unwrap();
+        fs::write(root.join("target").join("ignored.txt"), b"ignored").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("file-000.txt"), root.join("alias.txt")).unwrap();
+        let paths = [root.clone(), root.join("file-003.txt"), root.clone()];
+        let a = walk_with_workers(&paths, &cfg, &|| false, 1).unwrap();
+        let b = walk_with_workers(&paths, &cfg, &|| false, 4).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(
+            crate::assemble(&a, &cfg, None, 0).unwrap(),
+            crate::assemble(&b, &cfg, None, 0).unwrap()
+        );
+        // The matcher may be reused, never the file classification or bytes.
+        fs::write(root.join("file-000.txt"), b"\0").unwrap();
+        let mut changed = cfg.clone();
+        changed.extra_ignore.push("file-001.txt".to_string());
+        let current = walk_with_workers(&paths, &changed, &|| false, 4).unwrap();
+        assert_eq!(
+            status_of(&current, "file-000.txt"),
+            Some(WalkStatus::Binary)
+        );
+        assert_eq!(
+            status_of(&current, "file-001.txt"),
+            Some(WalkStatus::Ignored)
+        );
+        let original = walk_with_workers(&paths, &cfg, &|| false, 4).unwrap();
+        assert_eq!(status_of(&original, "file-001.txt"), Some(WalkStatus::Text));
+    }
+
+    #[test]
+    fn auxiliary_leases_never_overcommit() {
+        std::thread::scope(|scope| {
+            for _ in 0..16 {
+                scope.spawn(|| {
+                    for _ in 0..10 {
+                        let lease = WorkerLease::acquire(MAX_AUX_WORKERS);
+                        assert!(ACTIVE_AUX_WORKERS.load(Ordering::Relaxed) <= MAX_AUX_WORKERS);
+                        std::thread::yield_now();
+                        drop(lease);
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "controlled filesystem benchmark; run explicitly"]
+    fn parallel_classification_benchmark() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        for group in 0..20 {
+            let sub = root.join(format!("module-{group:02}"));
+            fs::create_dir(&sub).unwrap();
+            for file in 0..128 {
+                fs::write(
+                    sub.join(format!("file-{file:03}.rs")),
+                    "fn sample() {}\n".repeat(24),
+                )
+                .unwrap();
+            }
+        }
+        let paths = [root];
+        let cfg = ContextConfig::default();
+        let mut sequential = Vec::new();
+        let mut parallel = Vec::new();
+        for i in 0..3 {
+            let run = |workers| {
+                let started = std::time::Instant::now();
+                let result = walk_with_workers(&paths, &cfg, &|| false, workers).unwrap();
+                (started.elapsed().as_micros(), result)
+            };
+            let ((a, reference), (b, accelerated)) = if i % 2 == 0 {
+                let a = run(1);
+                let b = run(4);
+                (a, b)
+            } else {
+                let b = run(4);
+                let a = run(1);
+                (a, b)
+            };
+            assert_eq!(reference, accelerated);
+            assert_eq!(reference.files.len(), 2560);
+            sequential.push(a);
+            parallel.push(b);
+        }
+        sequential.sort_unstable();
+        parallel.sort_unstable();
+        eprintln!(
+            "files=2560 sequential_median_us={} parallel_median_us={}",
+            sequential[1], parallel[1]
         );
     }
 

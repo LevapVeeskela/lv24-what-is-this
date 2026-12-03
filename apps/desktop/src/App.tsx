@@ -19,9 +19,10 @@
 
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { listen, TauriEvent } from "@tauri-apps/api/event";
 import {
   cancelChat,
+  editContext,
   newChat as backendNewChat,
   popTurn,
   prepareSession,
@@ -122,6 +123,8 @@ export function App() {
   const [localeChoice, setLocaleChoice] = useState<LocaleChoice>("system");
   const [chat, dispatch] = useReducer(chatReducer, initialChatState);
   const [sessionPaths, setSessionPaths] = useState<string[]>([]);
+  const [contextEditing, setContextEditing] = useState(false);
+  const editInFlight = useRef<string | null>(null);
   const [summary, setSummary] = useState<ContextSummary | null>(null);
   const [sessionProvider, setSessionProviderId] = useState<string | null>(null);
   const [sessionModel, setSessionModel] = useState<string>("");
@@ -432,6 +435,8 @@ export function App() {
     (payload: RequestPayload) => {
       const requestId = payload.requestId ?? makeRequestId();
       latestPrepareToken.current = requestId;
+      editInFlight.current = null;
+      setContextEditing(false);
       // The launch epoch orders every prepare: anything built for an older
       // replacement is stale even if it finishes later.
       const launchEpoch = parsePrepareEpoch(payload.requestId);
@@ -638,7 +643,7 @@ export function App() {
 
   const send = useCallback(
     (prompt: string) => {
-      if (activeRequestId.current !== null || sessionPaths.length === 0) {
+      if (editInFlight.current !== null || activeRequestId.current !== null || sessionPaths.length === 0) {
         return;
       }
       const id = makeRequestId();
@@ -676,7 +681,7 @@ export function App() {
    * completed exchange is never duplicated in the backend history. */
   const reaskLast = useCallback(
     (includeReply: boolean) => {
-      if (activeRequestId.current !== null || sessionPaths.length === 0) {
+      if (editInFlight.current !== null || activeRequestId.current !== null || sessionPaths.length === 0) {
         return;
       }
       let prompt: string | null = null;
@@ -724,7 +729,7 @@ export function App() {
    * the current estimate when unset), persist it to the config, rebuild the
    * bundle under the new cap and restart the chat over the smaller context. */
   const reduceContext = useCallback(() => {
-    if (state === null || !state.configWritable || sessionPaths.length === 0) {
+    if (editInFlight.current !== null || state === null || !state.configWritable || sessionPaths.length === 0) {
       return;
     }
     if (activeRequestId.current !== null) {
@@ -787,7 +792,76 @@ export function App() {
       });
   }, [state, sessionPaths, providerId, model, summary, t, acceptPrepare]);
 
+  const applyContextEdit = useCallback(
+    (paths: string[]) => {
+      if (editInFlight.current !== null || activeRequestId.current !== null ||
+          view !== "chat" || providerId === null) {
+        return;
+      }
+      const token = makeRequestId();
+      editInFlight.current = token;
+      latestPrepareToken.current = token;
+      setContextEditing(true);
+      setNotice(null);
+      setStatusNote(null);
+      const unique = [...new Set(paths)];
+      void editContext(sessionPaths, summary?.contextRevision ?? null, unique)
+        .then((info) => {
+          if (!acceptPrepare(token, info.requestId)) return;
+          setSessionPaths(unique);
+          setSummary(summaryFromSession(info));
+          setSessionProviderId(info.provider);
+          setSessionModel(info.model);
+          dispatch({ type: "reset" });
+          setReasoning(null);
+          setTurnDuration(null);
+          setEffort(DEFAULT_EFFORT);
+          setStatusNote(translateRef.current("context.editComplete"));
+          composerRef.current?.focus();
+        })
+        .catch((err: unknown) => {
+          if (latestPrepareToken.current !== token) return;
+          const message = err instanceof Error ? err.message : String(err);
+          if (isStalePrepareError(message)) {
+            setStatusNote(translateRef.current("chat.staleResult"));
+          } else {
+            setNotice(message);
+          }
+        })
+        .finally(() => {
+          if (editInFlight.current === token) {
+            editInFlight.current = null;
+            setContextEditing(false);
+          }
+        });
+    },
+    [acceptPrepare, providerId, sessionPaths, summary?.contextRevision, view],
+  );
+
+  const dropHandlerRef = useRef<(paths: string[]) => void>(() => undefined);
+  useEffect(() => {
+    dropHandlerRef.current = (paths) => {
+      if (paths.length > 0) applyContextEdit([...sessionPaths, ...paths]);
+    };
+  }, [applyContextEdit, sessionPaths]);
+  // Native Tauri event: the OS supplies paths (browser File objects do not).
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen<{ paths: string[] }>(TauriEvent.DRAG_DROP, ({ payload }) => {
+      if (!disposed && Array.isArray(payload?.paths) &&
+          payload.paths.every((path) => typeof path === "string")) {
+        dropHandlerRef.current(payload.paths);
+      }
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    }).catch(() => undefined);
+    return () => { disposed = true; unlisten?.(); };
+  }, []);
+
   const newChat = useCallback(() => {
+    if (editInFlight.current !== null) return;
     stopTurn();
     dispatch({ type: "reset" });
     setNotice(null);
@@ -808,6 +882,7 @@ export function App() {
 
   const changeProvider = useCallback(
     (id: string) => {
+      if (editInFlight.current !== null) return;
       // Switching mid-stream terminates the UI turn first: the backend
       // aborts the handle, and `stopTurn` emits the terminal cancelled
       // event so the composer never sticks in "Thinking…".
@@ -821,7 +896,7 @@ export function App() {
 
   const changeModel = useCallback(
     (next: string) => {
-      if (providerId === null) {
+      if (editInFlight.current !== null || providerId === null) {
         return;
       }
       if (activeRequestId.current !== null) {
@@ -880,12 +955,22 @@ export function App() {
 
   const applyState = useCallback((dto: AppStateDto) => {
     setState({ ...dto, pendingView: null });
+    if (summary?.contextRevision != null && dto.contextSummary.contextRevision == null &&
+        dto.sessionPaths.length > 0 &&
+        JSON.stringify(dto.sessionPaths) === JSON.stringify(sessionPaths)) {
+      stopTurn();
+      dispatch({ type: "reset" });
+      setReasoning(null);
+      setTurnDuration(null);
+      setSummary({ files: dto.sessionPaths.length, totalBytes: 0, estimatedTokens: 0, truncated: false });
+      prepare(makeRequestId(), dto.sessionPaths, dto.sessionProvider, dto.sessionModel);
+    }
     setLocaleChoice(
       dto.localeSetting === "en" || dto.localeSetting === "ru" || dto.localeSetting === "zh-CN"
         ? dto.localeSetting
         : "system",
     );
-  }, []);
+  }, [prepare, sessionPaths, stopTurn, summary?.contextRevision]);
 
   const pendingViewBanner = (pending: PendingView): MessageKey =>
     pending === "settings" ? "settings.needed" : "setup.needed";
@@ -946,7 +1031,7 @@ export function App() {
     summary ?? { files: 0, totalBytes: 0, estimatedTokens: 0, truncated: false };
   const lastMessage = chat.messages[chat.messages.length - 1] ?? null;
   const canRegenerate =
-    !streaming &&
+    !streaming && !contextEditing &&
     lastMessage !== null &&
     lastMessage.role === "assistant" &&
     !lastMessage.pending &&
@@ -974,7 +1059,9 @@ export function App() {
         summary={contextSummary}
         paths={sessionPaths}
         maxContextTokens={state.maxContextTokens}
-        canReduceContext={state.configWritable && !streaming}
+        canReduceContext={state.configWritable && !streaming && !contextEditing}
+        contextEditing={contextEditing}
+        onEditContext={providerId === null ? undefined : applyContextEdit}
         onNewChat={newChat}
         onProviderChange={changeProvider}
         onReduceContext={reduceContext}
@@ -990,7 +1077,7 @@ export function App() {
           modelsLoading={modelsLoading}
           modelsError={modelsError}
           summary={contextSummary}
-          streaming={streaming}
+          streaming={streaming || contextEditing}
           effort={effort}
           localeChoice={localeChoice}
           systemLocale={systemLocale}
@@ -1139,7 +1226,7 @@ export function App() {
           ref={composerRef}
           t={t}
           streaming={streaming}
-          disabled={sessionPaths.length === 0}
+          disabled={sessionPaths.length === 0 || contextEditing}
           onSend={send}
           onStop={stopTurn}
         />

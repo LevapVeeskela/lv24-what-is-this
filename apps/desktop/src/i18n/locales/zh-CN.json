@@ -206,5 +206,12 @@
   "settings.discoveryHttp": "HTTP 错误",
   "settings.discoveryModels": "{count} 个模型",
   "settings.discoveryConfigure": "配置",
-  "chat.historyOmitted": "为适应上下文窗口，本次请求已省略 {count} 条旧消息。"
+  "chat.historyOmitted": "为适应上下文窗口，本次请求已省略 {count} 条旧消息。",
+  "context.dropHint": "将文件或文件夹拖入窗口以添加上下文。编辑将开始新对话。",
+  "context.removeRoot": "移除 {path}",
+  "context.remove": "移除",
+  "context.refreshSelection": "刷新文件",
+  "context.clearSelection": "清除选择",
+  "context.editing": "正在准备文件...",
+  "context.editComplete": "上下文已更新，已开始新对话。"
 }

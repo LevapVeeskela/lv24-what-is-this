@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { mockIPC } from "@tauri-apps/api/mocks";
 import {
   cancelChat,
+  editContext,
   effortOptionsFor,
   getContextFiles,
   keepEffort,
@@ -31,6 +32,13 @@ describe("chat invoke keys", () => {
   it("requests a bounded context page with the exact bundle revision", async () => {
     await getContextFiles("17", 100);
     expect(lastCall).toEqual({ cmd: "get_context_files", args: { contextRevision: "17", offset: 100 } });
+  });
+
+  it("sends the exact prior selection and revision when editing context", async () => {
+    await editContext(["C:\\a.txt"], "42", ["C:\\b.txt"]);
+    expect(lastCall).toEqual({ cmd: "edit_context", args: {
+      expectedPaths: ["C:\\a.txt"], expectedRevision: "42", paths: ["C:\\b.txt"],
+    } });
   });
 
   it("sends camelCase requestId for chat_start", async () => {

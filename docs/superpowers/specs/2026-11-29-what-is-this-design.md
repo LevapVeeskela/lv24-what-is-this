@@ -739,3 +739,32 @@ containment rule, most-specific root, first-root tie breaking, and input order.
 Use the reference scan for unusual relative path components and Windows
 verbatim paths, where joining semantics may differ. The index contains only
 path metadata, is rebuilt on every call and never caches file contents.
+
+
+### Wave 5 bounded file classification and cache safety (5A)
+Directory enumeration and ignore pruning retain the existing sequential walker.
+File classification uses batches of at most 128 candidates, with at most four
+participants (including the caller) per batch and three auxiliary workers
+process-wide. Small batches and busy worker pools fall back to sequential
+classification. Results retain enumeration order before the existing sort and
+canonical deduplication. Cancellation is checked before and after each batch;
+an in-progress bounded batch must join before returning. Existing secret,
+symlink and regular-file checks remain in the classification and read paths.
+The compiled extra-ignore matcher may be cached in a single process-local
+slot keyed by the exact glob vector; secret globs are immutable. No persistent
+file-content or mtime-only classification cache is introduced.
+
+### Wave 5 desktop context editing (5G)
+A local context edit accepts the expected current paths and context revision
+plus a replacement selection of absolute files/directories/symlinks, bounded
+by the launch path count, length and serialized-size caps. It prepares a new
+bundle without modifying the old one, then atomically commits only if its
+reserved epoch and configuration are still current. Failed or superseded
+edits leave the prior context and history intact. Successful edits (including
+refresh with unchanged paths) reset the conversation; an empty selection
+clears context. The UI supports OS drag-and-drop, individual root removal,
+clear and explicit refresh, and disables chat/provider changes during edits.
+No file bodies cross IPC. Editing or refreshing is a local action, not an
+automatic model request. The prepared bundle is a deliberate session snapshot,
+not a live filesystem cache. Changes to context or provider configuration
+invalidate stored bundles before their next use.
