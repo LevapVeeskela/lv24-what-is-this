@@ -309,5 +309,6 @@
   "mcp.httpUrl": "HTTP endpoint",
   "mcp.bearerEnv": "Bearer token environment variable (optional)",
   "mcp.httpNotice": "HTTPS or explicit loopback HTTP. Requests go to this server only. OAuth and automatic reconnect are not supported.",
-  "mcp.httpConfigured": "Endpoint configured"
+  "mcp.httpConfigured": "Endpoint configured",
+  "mcp.searxng": "Keyless SearXNG search. Run a trusted JSON-enabled instance and configure its /search URL as the second argument."
 }

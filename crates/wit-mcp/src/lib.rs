@@ -6,7 +6,9 @@
 //! `wit_list_models` and `wit_context_preview` over stdio. See
 //! [`server::run`].
 
+mod search;
 mod server;
+pub use search::run_search;
 mod tools;
 
 pub use server::{AppContext, run};

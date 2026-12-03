@@ -3,7 +3,7 @@
 The Desktop integrations page is an MCP client. It is independent of the
 existing wit-mcp server used by external assistants.
 
-The four default cards are available without installing or launching anything:
+The default cards are available without installing or launching anything:
 
 | ID | Executable/package | Default arguments |
 |---|---|---|
@@ -11,6 +11,7 @@ The four default cards are available without installing or launching anything:
 | lv24-diagram | installed lv24-diagram npm package via node | mcp |
 | filesystem | installed @modelcontextprotocol/server-filesystem | explicit absolute non-root directories required |
 | web-search | installed @brave/brave-search-mcp-server | BRAVE_API_KEY environment reference required |
+| web-search-searxng | bundled what-is-this-mcp | --searxng http://127.0.0.1:8088/search |
 
 Enable the relevant trusted software and save, then Connect & list tools.
 A manual call requires the exact JSON object and an explicit approval.
@@ -212,3 +213,38 @@ call and termination; malformed configuration, response ID, unsolicited
 request and redirect rejection. Existing stdio and agent contracts are
 unchanged. Tests use loopback fixtures, not an arbitrary production
 remote server.
+
+## Stage 7: native keyless search MCP
+
+A fifth preset, web-search-searxng, is available in new default registries.
+It uses the shipped what-is-this-mcp executable in dedicated search mode,
+without loading project files or inference-provider keys. Existing custom
+registries are preserved; add the following entry to servers if needed:
+
+    "web-search-searxng": {
+      "enabled": false,
+      "command": "",
+      "args": ["--searxng", "http://127.0.0.1:8088/search"],
+      "env": [],
+      "cwd": null
+    }
+
+Configure a trusted SearXNG instance with search.formats including json
+(see https://docs.searxng.org/dev/search_api.html). Adjust the second
+argument to its actual /search URL and enable. The default URL is a
+configuration example, not a running service. If the bundled executable
+cannot be found, set command to its absolute path. No npm/Python MCP
+package or paid search API key is required for this adapter; the SearXNG
+service itself must be set up separately and may have upstream limits.
+
+The web_search tool sends an approved query to that configured service
+and returns up to ten title/URL/snippet results. It does not fetch result
+pages. Treat snippets as untrusted data. The normal review gate applies.
+HTTPS or loopback HTTP only, no credentials in URL, proxy or redirects,
+1 MiB upstream response, 12-second timeout, 1024-byte query, bounded
+UTF-8 text and deduplicated HTTP(S) result URLs. No automatic retries.
+
+Validation: two Core search tests plus real shipped binary stdio MCP
+integration test against a synthetic local SearXNG JSON response passed.
+No live upstream search results were retrieved; Docker/SearXNG was not
+available as a running local service. Brave still requires its API key.

@@ -309,5 +309,6 @@
   "mcp.httpUrl": "HTTP-адрес сервера",
   "mcp.bearerEnv": "Имя переменной окружения с Bearer-токеном (необязательно)",
   "mcp.httpNotice": "HTTPS или HTTP с loopback IP. Запросы отправляются только этому серверу. OAuth и автоматическое переподключение не поддерживаются.",
-  "mcp.httpConfigured": "Адрес настроен"
+  "mcp.httpConfigured": "Адрес настроен",
+  "mcp.searxng": "Поиск SearXNG без API-ключа. Запустите доверенный сервис с JSON и укажите URL /search вторым аргументом."
 }

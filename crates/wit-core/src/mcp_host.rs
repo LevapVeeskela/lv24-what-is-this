@@ -72,6 +72,13 @@ impl Default for Registry {
                 ("lv24-diagram".into(), preset(vec!["mcp".into()], vec![])),
                 ("filesystem".into(), preset(vec![], vec![])),
                 (
+                    "web-search-searxng".into(),
+                    preset(
+                        vec!["--searxng".into(), "http://127.0.0.1:8088/search".into()],
+                        vec![],
+                    ),
+                ),
+                (
                     "web-search".into(),
                     preset(vec![], vec!["BRAVE_API_KEY".into()]),
                 ),
@@ -128,10 +135,24 @@ impl Registry {
                 validate_executable(Path::new(&s.command))?;
             }
             if s.command.is_empty()
-                && !["lv24-brain", "lv24-diagram", "filesystem", "web-search"]
-                    .contains(&id.as_str())
+                && ![
+                    "lv24-brain",
+                    "lv24-diagram",
+                    "filesystem",
+                    "web-search",
+                    "web-search-searxng",
+                ]
+                .contains(&id.as_str())
             {
                 return Err(err("custom servers require an absolute executable"));
+            }
+            if id == "web-search-searxng" && s.enabled && s.command.is_empty() {
+                if s.args.len() != 2 || s.args[0] != "--searxng" {
+                    return Err(err(
+                        "SearXNG preset requires --searxng and a search endpoint",
+                    ));
+                }
+                crate::searxng::SearchClient::new(&s.args[1])?;
             }
             // Never implicitly offer the whole filesystem as a root.
             if id == "filesystem"
@@ -269,6 +290,29 @@ fn resolve(id: &str, server: &Server) -> Result<(PathBuf, Vec<String>)> {
             return Err(err("configured executable not found"));
         }
         return Ok((path, args));
+    }
+    if id == "web-search-searxng" {
+        if args.len() != 2 || args[0] != "--searxng" {
+            return Err(err(
+                "SearXNG preset requires --searxng and the search endpoint",
+            ));
+        }
+        crate::searxng::SearchClient::new(&args[1])?;
+        let name = if cfg!(windows) {
+            "what-is-this-mcp.exe"
+        } else {
+            "what-is-this-mcp"
+        };
+        let sibling = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|dir| dir.join(name)))
+            .filter(|p| p.is_file());
+        let exe = sibling
+            .or_else(|| installed("what-is-this-mcp"))
+            .ok_or_else(|| {
+                err("bundled search MCP executable not found; configure its absolute path")
+            })?;
+        return Ok((exe, args));
     }
     if id == "lv24-brain" {
         return Ok((
@@ -614,7 +658,7 @@ mod tests {
     #[test]
     fn default_catalog_is_visible_but_not_executable_without_enable() {
         let registry = Registry::default();
-        assert_eq!(registry.servers.len(), 4);
+        assert_eq!(registry.servers.len(), 5);
         assert!(registry.servers.values().all(|s| !s.enabled));
         assert!(registry.enabled("lv24-brain").is_err());
         assert_eq!(registry.servers["lv24-brain"].args, ["mcp", "--read-only"]);

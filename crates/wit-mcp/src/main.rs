@@ -15,7 +15,7 @@ use wit_mcp::{AppContext, run};
 /// Parse `--config <FILE>` / `--config=<FILE>` (plus `-h`/`--help`) with
 /// std-only parsing: this binary deliberately avoids a `clap` dependency.
 fn config_file_arg(args: &[String]) -> anyhow::Result<Option<PathBuf>> {
-    const USAGE: &str = "usage: what-is-this-mcp [--config <FILE>]";
+    const USAGE: &str = "usage: what-is-this-mcp [--config <FILE>] or --searxng <SEARCH_URL>";
     let mut out = None;
     let mut iter = args.iter().skip(1);
     while let Some(arg) = iter.next() {
@@ -50,7 +50,16 @@ async fn main() {
 }
 
 async fn real_main() -> anyhow::Result<()> {
-    let config_arg = config_file_arg(&env::args().collect::<Vec<_>>())?;
+    let args = env::args().collect::<Vec<_>>();
+    if args.get(1).is_some_and(|a| a == "--searxng") {
+        if args.len() != 3 {
+            return Err(anyhow::anyhow!(
+                "usage: what-is-this-mcp --searxng <SEARCH_URL>"
+            ));
+        }
+        return wit_mcp::run_search(&args[2]).await;
+    }
+    let config_arg = config_file_arg(&args)?;
     let paths = match config_arg {
         Some(path) => AppPaths::from_config_file(path),
         None => AppPaths::discover()?,

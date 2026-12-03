@@ -13,6 +13,7 @@ pub mod mcp_host;
 pub mod menu;
 pub mod paths;
 pub mod providers;
+pub mod searxng;
 pub mod secrets;
 pub mod voice;
 

@@ -23,6 +23,7 @@ const descriptions = {
   "lv24-diagram": "mcp.diagram",
   "filesystem": "mcp.filesystem",
   "web-search": "mcp.web",
+  "web-search-searxng": "mcp.searxng",
 } as const;
 function message(error: unknown) { return error instanceof Error ? error.message : String(error); }
 

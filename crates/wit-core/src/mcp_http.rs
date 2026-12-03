@@ -19,7 +19,7 @@ pub struct HttpConfig {
     pub bearer_env: Option<String>,
 }
 impl HttpConfig {
-    pub(super) fn endpoint(&self) -> Result<Url> {
+    pub(crate) fn endpoint(&self) -> Result<Url> {
         if !clean(&self.url, 2048) {
             return Err(err("invalid HTTP endpoint"));
         }

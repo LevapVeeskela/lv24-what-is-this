@@ -309,5 +309,6 @@
   "mcp.httpUrl": "HTTP 服务地址",
   "mcp.bearerEnv": "Bearer 令牌环境变量名（可选）",
   "mcp.httpNotice": "使用 HTTPS 或显式回环 IP 的 HTTP。仅向此服务发送请求。不支持 OAuth 和自动重连。",
-  "mcp.httpConfigured": "地址已配置"
+  "mcp.httpConfigured": "地址已配置",
+  "mcp.searxng": "SearXNG 无需 API 密钥的搜索。配置支持 JSON 的可信实例，将 /search 地址设为第二个参数。"
 }
