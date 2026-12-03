@@ -8,6 +8,7 @@ import { formatBytes, formatTokens, LARGE_CONTEXT_TOKENS } from "./ContextBar";
 import type { ContextSummary } from "./ContextBar";
 import type { Translate } from "./Header";
 import { ContextFiles } from "./ContextFiles";
+import { Skeleton } from "./Skeleton";
 
 interface SidebarProps {
   t: Translate;
@@ -64,7 +65,7 @@ export function Sidebar({
         {t("header.newChat")}
       </button>
 
-      <section className="sidebar-section" aria-label="context">
+      <section className="sidebar-section" aria-label="context" aria-busy={contextEditing}>
         <h2 className="sidebar-heading">{t("sidebar.context")}</h2>
         {summary.files === 0 && paths.length === 0 ? (
           <p className="sidebar-empty">{t("context.empty")}</p>
@@ -137,7 +138,7 @@ export function Sidebar({
               <button type="button" className="link-button" disabled={editDisabled || paths.length === 0}
                 onClick={() => onEditContext([])}>{t("context.clearSelection")}</button>
             </div>
-            {contextEditing && <p role="status">{t("context.editing")}</p>}
+            {contextEditing && <div className="context-progress" role="status"><span>{t("context.editing")}</span><Skeleton lines={2} /></div>}
           </div>
         )}
       </section>

@@ -4,6 +4,7 @@
 
 import { useEffect, useState } from "react";
 import type { Translate } from "./Header";
+import { LoadingBlock } from "./Skeleton";
 import type { AppStateDto, ModelInfoDto, ProviderDto } from "../api/state";
 import { listModels } from "../api/chat";
 import {
@@ -405,8 +406,8 @@ export function Settings({ t, dto, onState, onClose }: SettingsProps) {
               {p.kind} · {p.model}
               {p.local ? " · local" : ""}
             </span>
-            <span className={`key-badge ${p.hasKey ? "key-ok" : "key-missing"}`}>
-              {p.hasKey ? t("settings.keyPresent") : t("settings.keyMissing")}
+            <span className={`key-badge ${p.apiKeySource === "none" || p.hasKey ? "key-ok" : "key-missing"}`}>
+              {p.apiKeySource === "none" ? t("settings.keyNotRequired") : p.hasKey ? t("settings.keyPresent") : t("settings.keyMissing")}
             </span>
             {defaultProvider === p.id && (
               <span className="default-badge">{t("settings.isDefault")}</span>
@@ -495,6 +496,7 @@ export function Settings({ t, dto, onState, onClose }: SettingsProps) {
         >
           {t(discoveryBusy ? "settings.discovering" : "settings.discoverLocal")}
         </button>
+        {discoveryBusy && <LoadingBlock label={t("settings.discoveryProgress")} lines={4} />}
         {discoveryFailed && <p role="alert">{t("settings.discoveryFailed")}</p>}
         {discovered !== null && (
           <div>

@@ -5,6 +5,7 @@ import type { ContextFileDto, ContextFilesPage, ContextSkipReason } from "../api
 import type { MessageKey } from "../i18n";
 import { formatBytes } from "./ContextBar";
 import type { Translate } from "./Header";
+import { LoadingBlock } from "./Skeleton";
 
 const REASONS: Record<ContextSkipReason, MessageKey> = {
   binary: "context.reason.binary",
@@ -46,7 +47,7 @@ export function ContextFiles({ t, revision }: { t: Translate; revision: string }
     result.attempt === attempt ? result : null;
   const page = current?.page;
   if (current === null) {
-    return <p role="status" className="context-line">{t("context.detailsLoading")}</p>;
+    return <LoadingBlock label={t("context.detailsLoading")} />;
   }
   if (page == null) {
     return (
@@ -69,7 +70,7 @@ export function ContextFiles({ t, revision }: { t: Translate; revision: string }
         {page.files.map(file => (
           <li key={file.path} title={file.path}>
             <span className="context-file-path">{file.path}</span>
-            <span className="context-file-status">
+            <span className={`context-file-status file-state-${typeof file.status === "string" ? file.status : "skipped"}`}>
               {statusLabel(t, file)} · {formatBytes(file.included_bytes)} / {formatBytes(file.bytes)}
             </span>
           </li>

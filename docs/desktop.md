@@ -184,3 +184,28 @@ The prepared context is a snapshot of the selected files at preparation time.
 Use Refresh files after changing a file on disk. Context and provider setting
 changes invalidate the snapshot, so a later request cannot reuse bytes
 admitted under older filters or budgets.
+
+## Workspace refresh and loading states
+
+The current source tree uses a shared light/dark visual palette, a file-aware
+welcome view and keyboard-focusable quick prompts. Selecting a prompt fills
+the composer; it never sends a question automatically. The composer expands
+up to 160px and retains Enter/Shift+Enter and IME behavior.
+
+The shared skeleton system covers bootstrap, context preparation and editing,
+model listing, paged file accounting, first-run presets, local discovery and
+the first streamed assistant token. Skeletons are decorative and hidden from
+assistive technologies; the surrounding status announces the actual operation.
+Reduced-motion preferences disable continuous shimmer. Context preparation
+locks the visible composer and selection controls; outdated prepare results
+cannot clear a newer loading state.
+
+Screenshots in docs/screenshots are from actual Tauri/WebView2 with synthetic
+fixture data and a deterministic local provider. Reproduce them with
+scripts/capture_desktop_docs.mjs, using a debug executable and no other
+running instance.
+
+The release candidate also tests 640, 760, 900, 1100 and 1200 CSS-pixel
+viewports in all three locales. Long code and wide tables stay within
+independent scroll regions. The real screenshot harness clears viewport
+emulation before attempting native window input.

@@ -7,6 +7,7 @@ import type { ReasoningEffort } from "../api/chat";
 import { effortOptionsFor } from "../api/chat";
 import type { ModelInfoDto, ProviderDto } from "../api/state";
 import { ContextBar } from "./ContextBar";
+import { Skeleton } from "./Skeleton";
 import type { ContextSummary } from "./ContextBar";
 import type { Locale, MessageKey } from "../i18n";
 
@@ -174,6 +175,9 @@ export function Header(props: HeaderProps) {
           </label>
         </div>
       </div>
+      {modelsLoading && <div className="model-loading" role="status" aria-busy="true">
+        <span>{t("header.modelsLoading")}</span><Skeleton lines={1} />
+      </div>}
       {modelsError !== null && (
         <div className="inline-error" role="alert">
           <span>{t("header.modelsFailed")}</span>

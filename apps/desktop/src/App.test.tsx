@@ -294,6 +294,30 @@ describe("App history budget", () => {
 });
 
 describe("App context edits", () => {
+  it("shows drop feedback without changing selection until drop, and clears it on leave", async () => {
+    const backend = mockBackend(dto());
+    render(<App />);
+    await screen.findByText("Ask about the selected files.");
+    await flushEffectQueue();
+    await act(async () => {
+      await emit(TauriEvent.DRAG_ENTER, { paths: ["C:\\new.txt"] });
+    });
+    await screen.findByText("Drop to add files to context");
+    expect(backend.editCalls).toHaveLength(0);
+    await act(async () => { await emit(TauriEvent.DRAG_LEAVE, null); });
+    expect(screen.queryByText("Drop to add files to context")).toBeNull();
+    await act(async () => {
+      await emit(TauriEvent.DRAG_ENTER, { paths: ["C:\\new.txt"] });
+      await emit(TauriEvent.DRAG_DROP, { paths: ["C:\\new.txt"] });
+    });
+    expect(screen.queryByText("Drop to add files to context")).toBeNull();
+    await waitFor(() => expect(backend.editCalls).toHaveLength(1));
+    await act(async () => backend.resolveEdit[0]?.({
+      requestId: "4", contextRevision: "4", provider: "p", model: "saved-model",
+      files: 1, totalBytes: 20, estimatedTokens: 5, truncated: false,
+    }));
+  });
+
   it("appends dropped roots, preserves old selection on failure, and allows removal", async () => {
     const backend = mockBackend(dto());
     const user = userEvent.setup();

@@ -46,6 +46,8 @@ import { saveSettings, settingsFromDto } from "./api/settings";
 import { applyUpdate, updateStatus } from "./api/update";
 import type { UpdateCheckDto } from "./api/update";
 import { Composer } from "./components/Composer";
+import { AppSkeleton } from "./components/Skeleton";
+import { Welcome } from "./components/Welcome";
 import type { ContextSummary } from "./components/ContextBar";
 import { isNearBottom } from "./components/autoscroll";
 import { ErrorBanner } from "./components/ErrorBanner";
@@ -124,6 +126,9 @@ export function App() {
   const [chat, dispatch] = useReducer(chatReducer, initialChatState);
   const [sessionPaths, setSessionPaths] = useState<string[]>([]);
   const [contextEditing, setContextEditing] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  const [preparing, setPreparing] = useState(false);
+  const [suggestion, setSuggestion] = useState<{ text: string; id: string } | null>(null);
   const editInFlight = useRef<string | null>(null);
   const [summary, setSummary] = useState<ContextSummary | null>(null);
   const [sessionProvider, setSessionProviderId] = useState<string | null>(null);
@@ -218,6 +223,7 @@ export function App() {
   const prepare = useCallback(
     (token: string, paths: string[], provider: string | null, model: string | null) => {
       latestPrepareToken.current = token;
+      setPreparing(true);
       void prepareSession(paths, provider, model, token)
         .then((prepared) => {
           if (!acceptPrepare(token, prepared.requestId)) {
@@ -238,6 +244,9 @@ export function App() {
           } else {
             setNotice(message);
           }
+        })
+        .finally(() => {
+          if (latestPrepareToken.current === token) setPreparing(false);
         });
     },
     [acceptPrepare],
@@ -252,6 +261,7 @@ export function App() {
       completedRequestId.current = null;
       const token = makeRequestId();
       latestPrepareToken.current = token;
+      setPreparing(true);
       const epochAtStart = latestPrepareEpoch.current;
       void setSessionProvider(provider, nextModel)
         .then((info) => {
@@ -283,6 +293,9 @@ export function App() {
           } else {
             setNotice(message);
           }
+        })
+        .finally(() => {
+          if (latestPrepareToken.current === token) setPreparing(false);
         });
     },
     [acceptPrepare],
@@ -443,6 +456,8 @@ export function App() {
       completedRequestId.current = null;
       editInFlight.current = null;
       setContextEditing(false);
+      setPreparing(false);
+      setSuggestion(null);
       // The launch epoch orders every prepare: anything built for an older
       // replacement is stale even if it finishes later.
       const launchEpoch = parsePrepareEpoch(payload.requestId);
@@ -659,6 +674,7 @@ export function App() {
       completedRequestId.current = null;
       activeRequestId.current = id;
       dispatch({ type: "start", requestId: id, prompt });
+      setSuggestion(null);
       setNotice(null);
       setStatusNote(null);
       setReasoning({ requestId: id, text: "" });
@@ -757,6 +773,7 @@ export function App() {
     const prepareId = makeRequestId();
     completedRequestId.current = null;
     latestPrepareToken.current = prepareId;
+    setPreparing(true);
     const epochAtStart = latestPrepareEpoch.current;
     void saveSettings(settingsFromDto(state, { maxContextTokens: next }))
       .then((dto) => {
@@ -803,6 +820,9 @@ export function App() {
         } else {
           setNotice(message);
         }
+      })
+      .finally(() => {
+        if (latestPrepareToken.current === prepareId) setPreparing(false);
       });
   }, [state, sessionPaths, providerId, model, summary, t, acceptPrepare]);
 
@@ -817,6 +837,7 @@ export function App() {
       editInFlight.current = token;
       latestPrepareToken.current = token;
       setContextEditing(true);
+      setPreparing(false);
       setNotice(null);
       setStatusNote(null);
       const unique = [...new Set(paths)];
@@ -824,6 +845,7 @@ export function App() {
         .then((info) => {
           if (!acceptPrepare(token, info.requestId)) return;
           setSessionPaths(unique);
+          setSuggestion(null);
           setSummary(summaryFromSession(info));
           setSessionProviderId(info.provider);
           setSessionModel(info.model);
@@ -862,23 +884,33 @@ export function App() {
   // Native Tauri event: the OS supplies paths (browser File objects do not).
   useEffect(() => {
     let disposed = false;
-    let unlisten: (() => void) | undefined;
-    void listen<{ paths: string[] }>(TauriEvent.DRAG_DROP, ({ payload }) => {
-      if (!disposed && Array.isArray(payload?.paths) &&
-          payload.paths.every((path) => typeof path === "string")) {
+    const unlisteners: Array<() => void> = [];
+    const retain = (registration: Promise<() => void>) => {
+      void registration.then(fn => {
+        if (disposed) fn();
+        else unlisteners.push(fn);
+      }).catch(() => undefined);
+    };
+    retain(listen<{ paths: string[] }>(TauriEvent.DRAG_ENTER, ({ payload }) => {
+      if (!disposed && Array.isArray(payload?.paths) && payload.paths.length > 0 &&
+          payload.paths.every(path => typeof path === "string")) setDragging(true);
+    }));
+    retain(listen(TauriEvent.DRAG_LEAVE, () => { if (!disposed) setDragging(false); }));
+    retain(listen<{ paths: string[] }>(TauriEvent.DRAG_DROP, ({ payload }) => {
+      if (disposed) return;
+      setDragging(false);
+      if (Array.isArray(payload?.paths) && payload.paths.every(path => typeof path === "string")) {
         dropHandlerRef.current(payload.paths);
       }
-    }).then((fn) => {
-      if (disposed) fn();
-      else unlisten = fn;
-    }).catch(() => undefined);
-    return () => { disposed = true; unlisten?.(); };
+    }));
+    return () => { disposed = true; unlisteners.forEach(fn => fn()); };
   }, []);
 
   const newChat = useCallback(() => {
     if (editInFlight.current !== null) return;
     stopTurn();
     dispatch({ type: "reset" });
+    setSuggestion(null);
     setNotice(null);
     setStatusNote(null);
     setMenuWarningVisible(false);
@@ -992,12 +1024,7 @@ export function App() {
   }
 
   if (state === null) {
-    return (
-      <main className="page">
-        <h1>{FALLBACK_TITLE}</h1>
-        <p>{t("app.loading")}</p>
-      </main>
-    );
+    return <AppSkeleton t={t} />;
   }
 
   if (view === "settings") {
@@ -1058,6 +1085,12 @@ export function App() {
 
   return (
     <div className="app">
+      {dragging && providerId !== null && !streaming && !contextEditing && !preparing &&
+        <div className="drop-overlay" role="status"><div className="drop-overlay-card">
+          <span className="drop-overlay-icon" aria-hidden="true">+</span>
+          <strong>{t("context.dropActive")}</strong>
+          <span>{t("context.dropHint")}</span>
+        </div></div>}
       <Sidebar
         t={t}
         providers={providers}
@@ -1067,7 +1100,7 @@ export function App() {
         paths={sessionPaths}
         maxContextTokens={state.maxContextTokens}
         canReduceContext={state.configWritable && !streaming && !contextEditing}
-        contextEditing={contextEditing}
+        contextEditing={contextEditing || preparing}
         onEditContext={providerId === null ? undefined : applyContextEdit}
         onNewChat={newChat}
         onProviderChange={changeProvider}
@@ -1084,7 +1117,7 @@ export function App() {
           modelsLoading={modelsLoading}
           modelsError={modelsError}
           summary={contextSummary}
-          streaming={streaming || contextEditing}
+          streaming={streaming || contextEditing || preparing}
           effort={effort}
           localeChoice={localeChoice}
           systemLocale={systemLocale}
@@ -1189,13 +1222,17 @@ export function App() {
             }
           >
             <div className="conversation">
-              <MessageList
+              {chat.messages.length === 0 ? <Welcome
+                t={t} hasContext={sessionPaths.length > 0} busy={preparing || contextEditing}
+                onPrompt={text => setSuggestion({ text, id: makeRequestId() })}
+                onSettings={openSettings}
+              /> : <MessageList
                 t={t}
                 messages={chat.messages}
                 thinking={streaming}
                 elapsed={elapsedSeconds}
                 reasoning={reasoningView}
-              />
+              />}
               {canRegenerate && (
                 <div className="message-actions">
                   <button type="button" className="ghost-button" onClick={() => reaskLast(true)}>
@@ -1233,7 +1270,8 @@ export function App() {
           ref={composerRef}
           t={t}
           streaming={streaming}
-          disabled={sessionPaths.length === 0 || contextEditing}
+          disabled={sessionPaths.length === 0 || contextEditing || preparing || providerId === null}
+          suggestion={suggestion}
           onSend={send}
           onStop={stopTurn}
         />
