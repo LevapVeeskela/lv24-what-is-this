@@ -45,6 +45,31 @@ pub struct ChatProjection {
     pub omitted_messages: usize,
 }
 
+/// Upper bound for an individual question in UTF-8 bytes.
+pub const MAX_QUESTION_BYTES: usize = 65_536;
+
+pub fn validate_question(question: &str) -> crate::Result<()> {
+    if question.len() > MAX_QUESTION_BYTES || question.trim().is_empty() {
+        return Err(crate::WitError::Context(format!(
+            "question must be nonblank and at most {MAX_QUESTION_BYTES} UTF-8 bytes"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate one-shot input using the same estimate and reserve as desktop.
+/// Keep build_messages itself a pure formatter for existing callers.
+pub fn checked_opening_messages(
+    bundle: &ContextBundle,
+    question: &str,
+    window: Option<u32>,
+    output: u32,
+) -> crate::Result<Vec<ChatMessage>> {
+    validate_question(question)?;
+    let messages = build_messages(bundle, question);
+    Ok(project_chat_turn(&messages[..messages.len() - 1], question, window, output)?.messages)
+}
+
 const CHAT_FRAMING_RESERVE: usize = 256;
 const MESSAGE_OVERHEAD: usize = 8;
 
@@ -223,6 +248,18 @@ mod tests {
             .filter(|m| m.content.contains("a.txt"))
             .count();
         assert_eq!(context_hits, 1);
+    }
+
+    #[test]
+    fn question_and_opening_budget_are_checked_before_network() {
+        assert!(validate_question("  \n ").is_err());
+        assert!(validate_question(&"x".repeat(MAX_QUESTION_BYTES)).is_ok());
+        assert!(validate_question(&"x".repeat(MAX_QUESTION_BYTES + 1)).is_err());
+        assert!(checked_opening_messages(&bundle(), &"x".repeat(3000), Some(700), 128).is_err());
+        assert_eq!(
+            checked_opening_messages(&bundle(), "short", None, 128).unwrap(),
+            build_messages(&bundle(), "short")
+        );
     }
 
     #[test]

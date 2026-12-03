@@ -39,6 +39,7 @@ pub async fn dispatch(cli: &Cli) -> wit_core::Result<()> {
             provider,
             model,
             json,
+            ndjson,
             relevant,
             paths,
         } => {
@@ -46,7 +47,13 @@ pub async fn dispatch(cli: &Cli) -> wit_core::Result<()> {
                 question,
                 provider.as_deref(),
                 model.as_deref(),
-                *json,
+                if *ndjson {
+                    ask::OutputMode::Ndjson
+                } else if *json {
+                    ask::OutputMode::Json
+                } else {
+                    ask::OutputMode::Plain
+                },
                 *relevant,
                 paths,
                 cli,

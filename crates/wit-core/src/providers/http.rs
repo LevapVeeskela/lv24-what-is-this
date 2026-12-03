@@ -65,7 +65,12 @@ const TOO_MANY_REDIRECTS: &str = "too many redirects";
 
 /// Build the shared HTTP client: `user_agent("what-is-this/<VERSION>")`,
 /// [`CONNECT_TIMEOUT`], [`READ_TIMEOUT`], same-origin redirects only.
-pub(crate) fn http_client() -> Result<reqwest::Client> {
+pub(crate) fn provider_http_client(cfg: &crate::ProviderConfig) -> Result<reqwest::Client> {
+    build_http_client(CONNECT_TIMEOUT, READ_TIMEOUT, super::is_local_provider(cfg))
+}
+
+#[cfg(test)]
+fn http_client() -> Result<reqwest::Client> {
     http_client_with_timeouts(CONNECT_TIMEOUT, READ_TIMEOUT)
 }
 
@@ -73,15 +78,19 @@ pub(crate) fn http_client() -> Result<reqwest::Client> {
 ///
 /// Split out so tests can use a short read timeout to prove that a server
 /// which accepts and never answers cannot stall a request forever.
-pub(crate) fn http_client_with_timeouts(
-    connect: Duration,
-    read: Duration,
-) -> Result<reqwest::Client> {
-    reqwest::Client::builder()
+#[cfg(test)]
+fn http_client_with_timeouts(connect: Duration, read: Duration) -> Result<reqwest::Client> {
+    build_http_client(connect, read, true)
+}
+
+fn build_http_client(connect: Duration, read: Duration, local: bool) -> Result<reqwest::Client> {
+    let builder = reqwest::Client::builder()
         .user_agent(format!("what-is-this/{VERSION}"))
         .connect_timeout(connect)
         .read_timeout(read)
-        .redirect(same_origin_redirect_policy())
+        .redirect(same_origin_redirect_policy());
+    let builder = if local { builder.no_proxy() } else { builder };
+    builder
         .build()
         .map_err(|error| WitError::Provider(format!("cannot build HTTP client: {error}")))
 }

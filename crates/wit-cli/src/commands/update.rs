@@ -136,7 +136,15 @@ fn resolve_channel(flag: Option<&str>, config: &wit_core::Config) -> wit_core::R
 pub fn should_run_daily_check(command: &Command) -> bool {
     !matches!(
         command,
-        Command::Mcp | Command::Update(_) | Command::Menu { .. } | Command::Open { .. }
+        Command::Mcp
+            | Command::Update(_)
+            | Command::Menu { .. }
+            | Command::Open { .. }
+            | Command::Context { .. }
+            | Command::Providers {
+                action: crate::cli::ProvidersAction::Discover
+            }
+            | Command::Ask { ndjson: true, .. }
     )
 }
 
@@ -265,6 +273,25 @@ mod tests {
     #[test]
     fn daily_check_targets() {
         assert!(!should_run_daily_check(&Command::Mcp));
+        assert!(!should_run_daily_check(&Command::Providers {
+            action: crate::cli::ProvidersAction::Discover
+        }));
+        assert!(!should_run_daily_check(&Command::Context {
+            action: crate::cli::ContextAction::Preview {
+                provider: None,
+                question: None,
+                paths: vec!["a.txt".into()],
+            }
+        }));
+        assert!(!should_run_daily_check(&Command::Ask {
+            question: "q".into(),
+            provider: None,
+            model: None,
+            json: false,
+            ndjson: true,
+            relevant: false,
+            paths: vec!["a.txt".into()],
+        }));
         assert!(!should_run_daily_check(&Command::Menu {
             action: crate::cli::MenuAction::Status
         }));

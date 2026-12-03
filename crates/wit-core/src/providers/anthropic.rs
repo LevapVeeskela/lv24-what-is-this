@@ -34,7 +34,7 @@ impl AnthropicProvider {
             base_url: http::normalize_base_url(&cfg.base_url).to_string(),
             key,
             headers: cfg.headers.clone(),
-            client: http::http_client()?,
+            client: http::provider_http_client(cfg)?,
         })
     }
 

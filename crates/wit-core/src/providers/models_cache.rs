@@ -268,7 +268,25 @@ fn update_cache(path: &Path, id: String, entry: CachedModels) -> Result<()> {
         .create(true)
         .truncate(false)
         .open(lock_path)?;
-    lock.lock()?;
+    let started = std::time::Instant::now();
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock)
+                if started.elapsed() < std::time::Duration::from_millis(500) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "model-list cache lock busy",
+                )
+                .into());
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
     let mut file = load_cache(path);
     file.version = MODELS_CACHE_VERSION;
     // An older in-flight refresh must not replace a newer snapshot.
@@ -342,6 +360,24 @@ mod tests {
                 },
             )]),
         }
+    }
+
+    #[test]
+    fn busy_cache_lock_does_not_wait_indefinitely() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("models-cache.json");
+        let lock = std::fs::File::create(dir.path().join("models-cache.json.lock")).unwrap();
+        lock.lock().unwrap();
+        let started = std::time::Instant::now();
+        let err = update_cache(&cache_path, "main".into(), CachedModels::default()).unwrap_err();
+        assert!(
+            matches!(err, crate::WitError::Io(ref e) if e.kind() == std::io::ErrorKind::TimedOut)
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(!cache_path.exists());
+        drop(lock);
+        update_cache(&cache_path, "main".into(), CachedModels::default()).unwrap();
+        assert!(cache_path.exists());
     }
 
     #[tokio::test]

@@ -205,18 +205,11 @@ pub enum ChatEvent {
 /// and the desktop backend.
 #[must_use]
 pub fn is_local_provider(cfg: &ProviderConfig) -> bool {
-    let url = cfg.base_url.trim().to_ascii_lowercase();
-    let Some((_, rest)) = url.split_once("://") else {
+    let Ok(url) = url::Url::parse(&cfg.base_url) else {
         return false;
     };
-    let authority = rest.split('/').next().unwrap_or("");
-    let authority = authority.split('@').next_back().unwrap_or("");
-    let host = if let Some(after_bracket) = authority.strip_prefix('[') {
-        after_bracket.split(']').next().unwrap_or("")
-    } else {
-        authority.split(':').next().unwrap_or("")
-    };
-    matches!(host, "localhost" | "127.0.0.1" | "::1")
+    matches!(url.scheme(), "http" | "https")
+        && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
 }
 
 /// Client for a configured provider.

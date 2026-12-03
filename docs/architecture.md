@@ -137,3 +137,15 @@ auxiliary workers leased globally within the process). It joins in chunk
 order before final deterministic sorting and canonical deduplication. A
 one-slot cache reuses only compiled exact-key extra-ignore matchers and an
 immutable compiled secret matcher. No file-body or mtime-only cache is used.
+
+
+## Provider and machine-output hardening
+
+Loopback locality uses parsed HTTP(S) URLs. Loopback provider requests bypass
+automatic proxies. A contended model-cache lock is retried for approximately
+500 ms, then caching is skipped rather than blocking a fresh result.
+CLI and MCP validate opening messages against the desktop input-budget
+estimate. NDJSON forwards answer deltas without accumulating a second copy
+of the answer; successful completion requires the adapter's Done event and
+successful task completion. MCP keeps its text compatibility representation
+alongside structured object results.

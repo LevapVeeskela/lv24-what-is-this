@@ -94,8 +94,11 @@ pub enum Command {
         #[arg(long, value_name = "MODEL")]
         model: Option<String>,
         /// Print exactly one JSON object instead of streaming text.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "ndjson")]
         json: bool,
+        /// Stream versioned newline-delimited JSON records.
+        #[arg(long, conflicts_with = "json")]
+        ndjson: bool,
         /// Prefer files whose paths match the question.
         #[arg(long)]
         relevant: bool,

@@ -361,6 +361,25 @@ pub async fn collect_stream(
     req: ChatRequest,
     echo: bool,
 ) -> wit_core::Result<(String, Option<Usage>)> {
+    collect_stream_with(client, req, true, |piece| {
+        if echo {
+            use std::io::Write as _;
+            let mut stdout = std::io::stdout().lock();
+            stdout.write_all(piece.as_bytes())?;
+            stdout.flush()?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Forward answer deltas without retaining them when collect is false.
+pub async fn collect_stream_with(
+    client: ProviderClient,
+    req: ChatRequest,
+    collect: bool,
+    mut on_delta: impl FnMut(&str) -> wit_core::Result<()>,
+) -> wit_core::Result<(String, Option<Usage>)> {
     let (tx, mut rx) = mpsc::channel::<wit_core::Result<ChatEvent>>(32);
     // JoinSet aborts its tasks on drop, including on an I/O error or
     // cancellation of this collector.
@@ -368,6 +387,7 @@ pub async fn collect_stream(
     tasks.spawn(async move { client.stream_chat(req, tx).await });
     let mut text = String::new();
     let mut usage = None;
+    let mut completed = false;
     let deadline = tokio::time::sleep(STREAM_TOTAL_TIMEOUT);
     tokio::pin!(deadline);
     loop {
@@ -382,12 +402,10 @@ pub async fn collect_stream(
                 let Some(event) = event else { break };
                 match event? {
                     ChatEvent::Delta(piece) => {
-                        if echo {
-                            use std::io::Write as _;
-                            print!("{piece}");
-                            std::io::stdout().flush()?;
+                        on_delta(&piece)?;
+                        if collect {
+                            text.push_str(&piece);
                         }
-                        text.push_str(&piece);
                     }
                     // Reasoning is the model's scratch output, never the answer:
                     // drop it so it cannot reach stdout (plain or `--json`) and is
@@ -395,6 +413,7 @@ pub async fn collect_stream(
                     ChatEvent::Reasoning(_) => {}
                     ChatEvent::Done { usage: done_usage } => {
                         usage = done_usage;
+                        completed = true;
                     }
                 }
             }
@@ -406,6 +425,9 @@ pub async fn collect_stream(
             result
                 .ok_or_else(|| WitError::Provider("missing chat task".into()))?
                 .map_err(|err| WitError::Provider(format!("chat task failed: {err}")))??;
+            if !completed {
+                return Err(WitError::Provider("chat stream ended without completion".into()));
+            }
             Ok((text, usage))
         }
         _ = &mut deadline => Err(WitError::Provider(format!(

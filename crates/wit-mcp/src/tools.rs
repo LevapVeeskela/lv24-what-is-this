@@ -64,7 +64,7 @@ use tokio::sync::{Semaphore, mpsc};
 use wit_core::{
     ApiKeySource, ChatEvent, ChatRequest, Config, ContextBundle, KEYRING_SERVICE, KeyringStore,
     ProviderClient, ProviderConfig, ProviderKind, SecretStore, SecretString, Usage, WalkResult,
-    WitError, assemble_cancellable, build_messages, list_models_cached, prioritize_paths,
+    WitError, assemble_cancellable, list_models_cached, prioritize_paths,
     resolve_api_key as core_resolve_api_key, walk_cancellable,
 };
 
@@ -207,6 +207,7 @@ pub struct PreviewParams {
 pub async fn ask_tool(app: &AppContext, params: AskParams) -> Result<String, String> {
     let config = app.config.clone();
     let question = params.question;
+    wit_core::validate_question(&question).map_err(|e| e.to_string())?;
     let ranking_question = params.relevant.then(|| question.clone());
     // Validate and resolve inputs in the same bounded blocking job as the
     // filesystem walk, so OS keychain and metadata calls cannot block an
@@ -249,7 +250,13 @@ pub async fn ask_tool(app: &AppContext, params: AskParams) -> Result<String, Str
         Ok((provider_id, pcfg, model, key, bundle))
     })
     .await?;
-    let messages = build_messages(&bundle, &question);
+    let messages = wit_core::checked_opening_messages(
+        &bundle,
+        &question,
+        pcfg.context_window,
+        pcfg.max_output_tokens,
+    )
+    .map_err(|err| err.to_string())?;
     let client = ProviderClient::build(&pcfg, key).map_err(|err| err.to_string())?;
     let req = ChatRequest {
         model: model.clone(),

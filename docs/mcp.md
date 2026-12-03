@@ -237,3 +237,12 @@ before applying existing caps. The response schema does not change.
 Dropping a running tool future signals its blocking worker to stop at
 the next cooperative checkpoint. OS calls already in progress may finish.
 A cancelled walk or assembly never returns a partial bundle as success.
+
+
+## Structured results (Wave 5)
+
+Successful wit_ask and wit_context_preview responses include structuredContent
+with the same object as the existing JSON text content block. The legacy
+text block remains available. Provider/model listing arrays retain their
+previous text-block format, and failures retain the tool-error contract.
+Question size and estimated opening-window limits match the CLI.

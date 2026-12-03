@@ -395,3 +395,22 @@ no keys are resolved and no provider is created. All four probes use a
 two-second deadline, no proxies or redirects, and no chat requests. Status
 reports whether the model-list endpoint responded with a compatible list;
 it does not identify the server software or verify generation support.
+
+
+## Versioned NDJSON streaming
+
+    what-is-this ask --ndjson -q "Explain the parser" ./src
+
+Stdout contains a version 1 start record with provider/model/context
+metadata, ordered delta records containing answer text, and a done record
+with usage after a successful stream. Every record is flushed. The final
+record does not repeat the accumulated answer. Neither reasoning nor full
+file bodies are serialized as metadata. As with plain streaming, a provider
+can quote file contents in the generated answer.
+
+A failed stream exits nonzero and writes its diagnostic to stderr; if
+start/delta records were already emitted, they remain readable but there
+is no done record. --ndjson and --json are mutually exclusive. Offline
+context preview, local discovery and NDJSON skip the daily update notifier.
+Questions are nonblank and limited to 64 KiB UTF-8; a known provider
+window is checked against the complete estimated opening messages.

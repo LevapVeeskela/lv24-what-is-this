@@ -14,7 +14,10 @@ pub mod paths;
 pub mod providers;
 pub mod secrets;
 
-pub use chat::{ChatProjection, ChatSession, SYSTEM_PROMPT, build_messages, project_chat_turn};
+pub use chat::{
+    ChatProjection, ChatSession, MAX_QUESTION_BYTES, SYSTEM_PROMPT, build_messages,
+    checked_opening_messages, project_chat_turn, validate_question,
+};
 pub use config::{
     ApiKeySource, Config, ContextConfig, LoadedConfig, MenuConfig, ProviderConfig, ProviderKind,
     UiConfig, UpdateConfig,

@@ -435,6 +435,7 @@ async fn mcp_lists_tools_and_previews_context() {
         "preview must never include file contents, got: {text}"
     );
     let summary: Value = serde_json::from_str(&text).expect("preview text must be a JSON summary");
+    assert_eq!(response["result"]["structuredContent"], summary);
     for key in [
         "roots",
         "files",

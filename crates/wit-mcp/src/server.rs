@@ -12,7 +12,8 @@
 use std::sync::Arc;
 
 use rmcp::{
-    ServiceExt, handler::server::wrapper::Parameters, tool, tool_router, transport::io::stdio,
+    ServiceExt, handler::server::wrapper::Parameters, model::CallToolResult, tool, tool_router,
+    transport::io::stdio,
 };
 use wit_core::{AppPaths, Config};
 
@@ -40,8 +41,11 @@ impl WitMcp {
         name = "wit_ask",
         description = "Ask a question about the selected files or directories."
     )]
-    async fn ask(&self, Parameters(params): Parameters<AskParams>) -> Result<String, String> {
-        tools::ask_tool(&self.app, params).await
+    async fn ask(
+        &self,
+        Parameters(params): Parameters<AskParams>,
+    ) -> Result<CallToolResult, String> {
+        structured(tools::ask_tool(&self.app, params).await?)
     }
 
     /// List configured providers with their key state (never key values).
@@ -77,13 +81,21 @@ impl WitMcp {
     async fn context_preview(
         &self,
         Parameters(params): Parameters<PreviewParams>,
-    ) -> Result<String, String> {
+    ) -> Result<CallToolResult, String> {
         let app = Arc::clone(&self.app);
-        tools::blocking_job_cancellable(move |cancelled| {
+        let result = tools::blocking_job_cancellable(move |cancelled| {
             tools::context_preview_cancellable(&app, params, cancelled)
         })
-        .await
+        .await?;
+        structured(result)
     }
+}
+
+/// Preserve the legacy JSON text block and add its structured equivalent.
+fn structured(text: String) -> Result<CallToolResult, String> {
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|_| "internal tool result serialization failed".to_string())?;
+    Ok(CallToolResult::structured(value))
 }
 
 /// Serve the MCP server over stdio until the client disconnects.

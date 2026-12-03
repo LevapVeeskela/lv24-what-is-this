@@ -124,6 +124,7 @@ pub async fn chat_start(
 ) -> Result<ChatStartDto, String> {
     // Validate before touching session state: a bad effort must not abort a
     // running stream or consume a turn.
+    wit_core::validate_question(&prompt).map_err(|e| sanitize_error(&e))?;
     let reasoning_effort = normalize_reasoning_effort(reasoning_effort)?;
     // Reserve the turn's session epoch first: any replacement, prepare or
     // provider switch that lands during the bundle walk invalidates the turn

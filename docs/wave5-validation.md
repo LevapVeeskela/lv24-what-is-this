@@ -75,3 +75,31 @@ stale replies, revision validation, refreshed file contents and config-driven
 invalidation. No actual Explorer drag/drop or native WebView smoke is claimed.
 Full incremental content indexing is deferred pending a trustworthy
 invalidation contract; metadata-only reuse is explicitly rejected.
+
+
+## Stage 4: provider and machine-interface hardening
+
+Release boundary: the published v0.1.1 tag remains the wave-3 baseline
+(2f3541b); subsequent wave-4/5 changes are development candidates for a
+future release. No release/tag mutation belongs to this stage.
+
+New regression coverage: a contended model-list cache lock, nonblank and
+bounded questions, estimated full opening-message budget, NDJSON framing
+and partial failure, no reasoning in NDJSON, loopback requests with a
+configured fake proxy, structured MCP preview and CLI/MCP parity. Offline
+preview, loopback discovery and NDJSON no longer run the daily update
+notifier.
+
+Remaining index contract: any future persistent or incremental content
+index must not trust size or modification time alone. It must key derived
+data on verified current bytes, enforce the current ignore/secret policy
+before reuse, remove deleted/renamed entries, bound retained memory and
+avoid persisting untrusted file bodies by default. The cache should be
+measured against cold and warm filesystem baselines, including same-size
+replacement and restored-mtime tests. No incremental file-content cache
+is introduced by this stage.
+
+Residual security work: race-resistant handle-based filesystem opening,
+provider cache identity migration, IPC authorization audit and prompt-
+injection defense-in-depth. Name-based secret filtering is not a general
+DLP guarantee. Token counts are estimates, not exact tokenizers.

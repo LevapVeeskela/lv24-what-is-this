@@ -132,6 +132,7 @@ fn cli_and_mcp_agree_on_context_answer_and_usage() {
         assert_ne!(result["isError"], true, "{result}");
         let payload: Value =
             serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(result["structuredContent"], payload);
         send(
             &mut stdin,
             json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{

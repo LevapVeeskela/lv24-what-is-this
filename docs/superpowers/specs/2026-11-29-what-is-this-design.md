@@ -768,3 +768,27 @@ No file bodies cross IPC. Editing or refreshing is a local action, not an
 automatic model request. The prepared bundle is a deliberate session snapshot,
 not a live filesystem cache. Changes to context or provider configuration
 invalidate stored bundles before their next use.
+
+
+### Wave 5 network and input hardening (5D/5I)
+Locality is determined by the parsed HTTP(S) URL host, not string splitting.
+All three provider clients disable automatic system proxies for loopback
+endpoints; remote endpoints retain normal proxy behavior. Model cache writes
+try to acquire the interprocess lock for at most 500 ms, then return the
+fresh response without caching on contention. Ask/chat questions must be nonblank
+and at most 64 KiB UTF-8 on CLI, MCP and desktop, before expensive work.
+CLI/MCP one-shot requests also validate the full estimated input against a
+known provider window with the same framing/output reserve as desktop.
+This remains an estimate, not exact model-specific tokenization.
+
+### Wave 5 NDJSON and structured MCP results (5E/5F)
+CLI ask --ndjson conflicts with --json. Stdout is exclusively newline-
+delimited JSON, version 1, with a start record (provider/model/context
+summary), ordered delta records (answer text only) and one done record
+(usage) after successful provider completion. A failure after start leaves
+a partial stream with no done; stderr and exit code report failure.
+Every record is flushed, no full answer is repeated at completion, and
+provider reasoning never appears. Existing plain and JSON output unchanged.
+MCP ask and context preview expose the same successful JSON object as both
+structuredContent and the existing single text block. Existing list arrays
+remain text-only for compatibility. Tool errors remain tool-level errors.
