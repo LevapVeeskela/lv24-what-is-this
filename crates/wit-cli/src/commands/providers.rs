@@ -18,6 +18,11 @@ use crate::cli::{Cli, ProvidersAction};
 /// Run a `providers` action.
 pub async fn run(action: &ProvidersAction, cli: &Cli) -> wit_core::Result<()> {
     match action {
+        ProvidersAction::Discover => {
+            let discovered = wit_core::discover_local_providers().await?;
+            println!("{}", serde_json::to_string(&discovered)?);
+            Ok(())
+        }
         ProvidersAction::List => cmd_list(cli),
         ProvidersAction::Models { id, refresh } => cmd_models(cli, id, *refresh).await,
         ProvidersAction::Test { id, chat } => cmd_test(cli, id, *chat).await,

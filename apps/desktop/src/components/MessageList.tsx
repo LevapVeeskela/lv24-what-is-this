@@ -9,6 +9,7 @@ import ReactMarkdown, { type ExtraProps } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { ChatMessage } from "../api/chatReducer";
 import type { Translate } from "./Header";
+import { Skeleton } from "./Skeleton";
 
 /** Reasoning stream for one request, derived from `chat://reasoning` events. */
 export interface ReasoningView {
@@ -157,6 +158,8 @@ const MarkdownBody = memo(function MarkdownBody({
   const markdownComponents = useMemo(
     () => ({
       pre: (props: PreProps) => <CodeBlock t={t} {...props} />,
+      table: ({ children }: ComponentProps<"table">) =>
+        <div className="markdown-table-scroll" tabIndex={0}><table>{children}</table></div>,
     }),
     [t],
   );
@@ -212,7 +215,7 @@ export function MessageList({ t, messages, thinking, elapsed, reasoning }: Messa
                 <p>{m.text}</p>
               )}
               {m.pending && m.text === "" && thinking && reasoningForMessage === null && (
-                <p className="thinking">{thinkingLabel}</p>
+                <div className="response-loading" aria-busy="true"><p className="thinking">{thinkingLabel}</p><Skeleton lines={3} /></div>
               )}
             </div>
             {!m.pending && m.text !== "" && <CopyButton t={t} text={m.text} />}

@@ -1,293 +1,152 @@
-# What Is This?
+# What is this?
 
-Ask an LLM about your files and folders — from the terminal or from any MCP client.
+**Ask questions about your files. Right from Explorer, your terminal, or an MCP-enabled assistant.**
 
-`what-is-this` is a small headless tool: point it at files or directories, ask a question,
-and get a streaming answer from the provider you configured (hosted APIs, local runtimes,
-or any OpenAI-compatible endpoint). The same engine is also exposed as an MCP server
-(`wit_ask`, `wit_list_providers`, `wit_list_models`, `wit_context_preview`) for
-Claude, Codex, OpenCode and other MCP clients.
+[English](README.md) · [Русский](README.ru.md) · [简体中文](README.zh-CN.md)
 
-> Status: this build includes the core CLI + MCP server (v0.1.1), the Windows
-> desktop chat window (`WhatIsThis.exe`, Tauri 2), the Windows 11 Explorer
-> context menu (`WhatIsThis.Menu.dll` + dev-mode sparse MSIX + registry fallback)
-> and signed auto-update for the CLI and the desktop app (`what-is-this update`,
-> the in-app banner). macOS/Linux integrations are separate plans. See
-> [Not yet included](#not-yet-included).
+[![CI](https://github.com/LevapVeeskela/lv24-what-is-this/actions/workflows/ci.yml/badge.svg)](https://github.com/LevapVeeskela/lv24-what-is-this/actions/workflows/ci.yml)
+[![Releases](https://img.shields.io/github/v/release/LevapVeeskela/lv24-what-is-this)](https://github.com/LevapVeeskela/lv24-what-is-this/releases)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE-APACHE)
 
-## Requirements
+What is this? turns a selection of local files and directories into a bounded, reviewable context for a language model. Use your own cloud API or local runtime; there is no required account, subscription, or proprietary model service.
 
-- Rust toolchain **1.95** (pinned in `rust-toolchain.toml`; `rustup` picks it up automatically).
-- Network access to your provider (or a local runtime such as Ollama).
-- OS keychain for API keys — or environment variables (see [API keys](#api-keys)).
+> This README describes the current source tree. The published release may be behind it; check the [release notes](https://github.com/LevapVeeskela/lv24-what-is-this/releases) before expecting new flags or UI features in an installed binary.
 
-## Build from source
+![Light workspace with selected files and quick prompts](docs/screenshots/welcome-light.png)
 
-```sh
-cargo build --release
-```
+## What you can do
 
-Binaries land in `target/release/`:
+| Interface | Capabilities |
+|---|---|
+| Windows desktop | Explorer launch, drag-and-drop, context inspection and editing, provider/model selection, streaming Markdown chat, cancel/retry/regenerate, light/dark/system themes |
+| CLI | One-shot answers, interactive chat, JSON or versioned NDJSON, offline context preview, shell completions, provider setup and diagnostics |
+| MCP | Four tools over stdio, structured ask/preview results, progress notifications and cancellation |
+| Core | Parallel file classification, bounded context, verified lexical index, optional local embeddings, history projection and compaction, provider retries for model listing |
+| Local inference | Discover Ollama, LM Studio, vLLM and llama.cpp; explicitly opt into local semantic ranking or server tokenization |
 
-- `what-is-this` — the CLI (also serves MCP via the `mcp` subcommand).
-- `what-is-this-mcp` — standalone MCP server over stdio (same tools, no CLI).
+## Screenshots
 
-Or install the CLI with Cargo:
+Actual Tauri/WebView2 screenshots using synthetic local files and a deterministic demonstration provider. The example answer is a fixture, not a quality benchmark for a model.
 
-```sh
-cargo install --path crates/wit-cli
-```
+| Dark chat | Loading skeleton |
+|---|---|
+| ![Streaming chat in dark theme](docs/screenshots/chat-dark.png) | ![Response skeleton while waiting for the first token](docs/screenshots/loading-dark.png) |
 
-Check the installation:
+![Provider settings and local server discovery](docs/screenshots/settings-light.png)
+
+The redesigned interface includes quick prompts (fill the composer without sending), accessible loading indicators, stable context cards, readable Markdown tables and code, and reduced-motion support. English, Russian and Simplified Chinese share the same features.
+
+## Install
+
+Download an archive from [GitHub Releases](https://github.com/LevapVeeskela/lv24-what-is-this/releases). Extract it to a trusted folder; keep the GUI bundle's files together. Add the CLI directory to PATH if desired.
+
+| Platform | Release artifact |
+|---|---|
+| Windows x86_64 desktop + CLI + MCP | `what-is-this-windows-x86_64-gui.zip` |
+| Windows x86_64 headless | `what-is-this-windows-x86_64.zip` |
+| Linux x86_64 headless | `what-is-this-linux-x86_64.zip` |
+
+Windows desktop needs WebView2. Published binaries and installers are not Authenticode-signed; a signed release manifest is a different mechanism. SmartScreen may warn. Native macOS/Linux desktop integrations and ARM64 release packages are not currently published.
 
 ```sh
 what-is-this --version
-what-is-this config validate   # exit 0 with built-in defaults; exit 3 only when the config is invalid
+what-is-this config validate
 ```
 
-## Setup
+## Quick start
 
-Interactive wizard (preset picker, base-URL prompt, key prompt, model picker):
+**Desktop:** start `WhatIsThis.exe`, complete the setup wizard, choose a provider and model, then drop files/folders into the window or use the Explorer menu. Expand **Show files** to check inclusion, truncation and skip reasons before sending.
 
-```sh
-what-is-this setup
-```
-
-Non-interactive (scripts, CI, MCP-only machines) — requires `--preset`, `--provider`
-and `--model`:
+**Local model:** start your runtime and make sure the desired model is available. Example with Ollama:
 
 ```sh
-# Local runtime: no key needed
+what-is-this providers discover
 what-is-this setup --preset ollama --provider ollama --model qwen3:8b --skip-verify
+what-is-this doctor --network
+what-is-this ask -q "What does this project do?" .
+what-is-this chat --provider ollama .
+```
 
-# Hosted provider with the key in an env var (no keychain touch)
-export OPENAI_API_KEY=<your-key>
+In chat, one input line is a question; `:reset` clears history, `:quit` exits. History is bounded and not persisted.
+
+**Cloud model:** run `what-is-this setup` for the interactive wizard or set an environment variable in your shell before using `--key-env`. For example:
+
+```sh
 what-is-this setup --preset openai --provider openai --model gpt-4o --key-env OPENAI_API_KEY --skip-verify
 ```
 
-`setup` prints exactly two lines on success (what was saved, and the next step).
-Without `--skip-verify` it fetches the provider's model list to verify the model;
-with it, the model is kept as-is. `--no-menu` skips refreshing the secret-free menu
-cache. The success output ends with
-`Next: run \`what-is-this doctor\` to verify the setup` on every platform.
+Use your actual available model ID. The wizard or `providers models <id> --refresh` can check the list.
 
-### Provider presets
+## Providers
 
-Built in (`setup --preset <id>`):
+Three adapter types: `openai_compat`, `anthropic` and `gemini`. Built-in presets:
 
-| Preset | Kind | Base URL | Key |
-|---|---|---|---|
-| `openai` | `openai_compat` | `https://api.openai.com/v1` | `env:OPENAI_API_KEY` |
-| `anthropic` | `anthropic` | `https://api.anthropic.com/v1` | `env:ANTHROPIC_API_KEY` |
-| `gemini` | `gemini` | `https://generativelanguage.googleapis.com/v1beta` | `env:GEMINI_API_KEY` |
-| `openrouter` | `openai_compat` | `https://openrouter.ai/api/v1` | `env:OPENROUTER_API_KEY` |
-| `groq` | `openai_compat` | `https://api.groq.com/openai/v1` | `env:GROQ_API_KEY` |
-| `mistral` | `openai_compat` | `https://api.mistral.ai/v1` | `env:MISTRAL_API_KEY` |
-| `deepseek` | `openai_compat` | `https://api.deepseek.com/v1` | `env:DEEPSEEK_API_KEY` |
-| `xai` | `openai_compat` | `https://api.x.ai/v1` | `env:XAI_API_KEY` |
-| `together` | `openai_compat` | `https://api.together.xyz/v1` | `env:TOGETHER_API_KEY` |
-| `fireworks` | `openai_compat` | `https://api.fireworks.ai/inference/v1` | `env:FIREWORKS_API_KEY` |
-| `ollama` | `openai_compat` (local) | `http://127.0.0.1:11434/v1` | none |
-| `lm-studio` | `openai_compat` (local) | `http://127.0.0.1:1234/v1` | none |
-| `vllm` | `openai_compat` (local) | `http://127.0.0.1:8000/v1` | none |
-| `llama-cpp` | `openai_compat` (local) | `http://127.0.0.1:8080/v1` | none |
-| `custom` | `openai_compat` | — (pass `--base-url`) | `env:VAR` / keyring |
+| Preset | Default endpoint | Credential reference |
+|---|---|---|
+| ollama | http://127.0.0.1:11434/v1 | none |
+| lm-studio | http://127.0.0.1:1234/v1 | none |
+| vllm | http://127.0.0.1:8000/v1 | none |
+| llama-cpp | http://127.0.0.1:8080/v1 | none |
+| openai | https://api.openai.com/v1 | OPENAI_API_KEY |
+| anthropic | https://api.anthropic.com/v1 | ANTHROPIC_API_KEY |
+| gemini | https://generativelanguage.googleapis.com/v1beta | GEMINI_API_KEY |
+| openrouter | https://openrouter.ai/api/v1 | OPENROUTER_API_KEY |
+| groq | https://api.groq.com/openai/v1 | GROQ_API_KEY |
+| mistral | https://api.mistral.ai/v1 | MISTRAL_API_KEY |
+| deepseek | https://api.deepseek.com/v1 | DEEPSEEK_API_KEY |
+| xai | https://api.x.ai/v1 | XAI_API_KEY |
+| together | https://api.together.xyz/v1 | TOGETHER_API_KEY |
+| fireworks | https://api.fireworks.ai/inference/v1 | FIREWORKS_API_KEY |
+| custom | supply --base-url | keyring / env / none |
 
-Local presets need no API key. `custom` requires `--base-url <URL>` in non-interactive
-mode. Only three adapter kinds exist: `openai_compat`, `anthropic`, `gemini` —
-everything else is a preset over `openai_compat`.
+Presets are configuration defaults, not bundled models or free API access. Local discovery probes the four standard loopback addresses without credentials; a successful model listing alone does not prove generation works.
 
-## Ask
+## Context and advanced CLI
 
 ```sh
-what-is-this ask -q "What does this project do?" .
-what-is-this ask -q "Where is error handling?" src/ Cargo.toml
-what-is-this ask -q "Summarize this" . --provider ollama --model qwen3:8b
+what-is-this context preview --provider ollama .
+what-is-this context preview --provider ollama --content-relevant -q "authentication" .
+what-is-this ask --relevant -q "Where is error handling?" src/
+what-is-this ask --content-relevant -q "Where are credentials validated?" src/
+what-is-this ask --json -q "Summarize this" .
+what-is-this ask --ndjson -q "Summarize this" .
+what-is-this completions powershell
 ```
 
-Plain mode streams the answer text to stdout. `--json` prints exactly one JSON object
-(answer, provider, model, usage, and a per-file context *summary* — never file contents):
+Preview is offline. JSON includes the answer, model, optional usage and per-file accounting; NDJSON emits start/delta/done records. Context accounting includes sizes and statuses, not file bodies. Plain mode streams answer text, with diagnostics on stderr.
+
+**Optional local semantic search:** configure a separate keyless/headerless OpenAI-compatible embedding provider on literal loopback `/v1`. Use a dedicated embedding model such as BGE-M3, not an arbitrary chat model.
 
 ```sh
-what-is-this ask -q "What does this project do?" . --json
+what-is-this ask --embedding-provider local-embedding -q "Where are credentials validated?" src/
+what-is-this ask --provider llama-cpp --local-tokenizer -q "Explain this" src/
+what-is-this chat --provider llama-cpp --local-tokenizer --compact-history src/
 ```
+
+Semantic mode reranks up to 32 non-direct lexical candidates with bounded UTF-8 excerpts, cosine similarity and weighted reciprocal rank fusion. Requires secret filtering and no symlink following; no implicit cloud fallback. The embedding server receives the question and excerpts and is trusted to handle them. Local tokenization requires one matching model, a known context window, and llama.cpp-compatible template/tokenize endpoints. Initial context assembly uses an estimate. History compaction uses marked verbatim excerpts, not model-generated summaries.
+
+## MCP integration
+
+Claude Code / Claude Desktop and clients with an `mcpServers` config:
 
 ```json
-{"version":1,"provider":"ollama","model":"qwen3:8b","answer":"…","usage":{"input_tokens":120,"output_tokens":45},"context":{"files":[{"path":"README.md","bytes":1200,"included_bytes":1200,"status":"included"}],"total_bytes":1200,"estimated_tokens":400,"truncated":false}}
+{
+  "mcpServers": {
+    "what-is-this": {
+      "command": "C:\\path\\to\\what-is-this.exe",
+      "args": ["mcp"]
+    }
+  }
+}
 ```
 
-Plain mode prints exactly one `warn: context: …` summary line to stderr when the
-assembled context has skipped or truncated items (counts by outcome and skip reason);
-`--json` prints no warning and carries the per-file details. An empty (or fully pruned)
-directory, or a selection of only directly selected files that are all skipped,
-exits `5` before any provider call. A missing or inaccessible selected path, and other
-selection/context input errors, exit `3`. A directory that lists entries — even skipped
-ones — still answers from its tree and skip reasons. Context paths are relative to
-their root; with several roots each is qualified by a short root label so they stay
-unique (never absolute).
-
-## Open in the desktop app
-
-```sh
-what-is-this open src/main.rs              # chat about files in the desktop window
-what-is-this open --provider ollama src/   # pick the provider for this chat
-what-is-this open --settings               # open Settings instead of a chat
-```
-
-Writes a secret-free request file to `%TEMP%\what-is-this\` and launches
-`WhatIsThis.exe` with `--request-file <path>` (`WIT_GUI_PATH` override,
-registry `HKCU\Software\LV24\WhatIsThis\GuiPath`, else next to the CLI).
-Nothing is printed on success; exits `3` with an install hint when the
-desktop app is missing.
-
-## Desktop and Explorer menu (Windows)
-
-```sh
-cargo build --release -p wit-cli -p wit-mcp -p wit-menu -p wit-update   # GUI payload first
-pnpm --filter what-is-this-desktop tauri build            # NSIS installer (current user)
-```
-
-The installer bundles `WhatIsThis.exe`, `what-is-this.exe`,
-`what-is-this-mcp.exe`, `wit-menu-open.exe` (GUI-subsystem fallback launcher),
-`wit-update-helper.exe` (detached apply helper), `WhatIsThis.Menu.dll` and
-`packaging/windows/msix/*`, and writes the HKCU registry fallback (localized
-title) on install — no elevation. The top-level
-Windows 11 menu stays opt-in (one-time Developer Mode for the dev path, or a
-signed package):
-
-```powershell
-what-is-this menu install --dev --external-dir target\release  # dev top-level
-what-is-this menu status                                       # installed/top-level(+probe)/fallback/cache/gui
-what-is-this menu uninstall                                    # package → verbs → cache
-```
-
-Restart Explorer once if the item does not appear immediately
-(`Stop-Process -Name explorer -Force`). Full guide: `docs/desktop.md`,
-`docs/windows-menu.md`, `packaging/windows/README.md`.
-
-## Providers and config
-
-```sh
-what-is-this providers list            # id, kind, label, model, key state (never values)
-what-is-this providers models ollama   # cached model ids; --refresh refetches
-what-is-this providers test ollama     # reachability; --chat sends a test prompt
-```
-
-```sh
-what-is-this config path               # print the config file path (works when broken)
-what-is-this config show               # merged config as TOML (no validation)
-what-is-this config get context.max_files
-what-is-this config set context.max_files 500
-what-is-this config validate           # exits 3 with a reason when invalid
-```
-
-Config file resolution: `--config <FILE>` > `WIT_CONFIG_DIR` (`<dir>/config.toml`) >
-platform config dir (`%APPDATA%\LV24\WhatIsThis\config.toml` on Windows).
-A `.what-is-this.toml` in the nearest ancestor is merged **on top of** that file,
-but it is deliberately limited: it may choose an existing `default_provider`,
-override an existing provider's `label`, `model`, `context_window` and
-`max_output_tokens`, and only **tighten** context budgets (`extra_ignore` adds
-entries). It cannot add or re-point a provider (`kind`, `base_url`, `headers`),
-carry `api_key`, or relax `skip_secret_files`, `follow_symlinks` or `use_gitignore`.
-`config show` and `doctor` name the applied overlay file.
-
-**A repository cannot redirect your key.** Project files cannot change provider
-endpoints or auth, and provider requests refuse cross-origin redirects, so
-`Authorization`, `x-api-key`, `x-goog-api-key` and custom headers are never
-forwarded to another host. Secret-file and symlink protections can only be
-loosened in your own user config.
-
-## Doctor
-
-```sh
-what-is-this doctor            # config, project overlay, providers, keys, keychain/menu state
-what-is-this doctor --network  # additionally fetches each provider's model list
-```
-
-`ok:` / `warn:` / `fail:` lines on stdout; a broken keychain is a warning
-(use `env:NAME` keys instead), never a failure. Exit `0` when usable, `3` on
-config/key problems, `4` when `--network` finds an unreachable provider.
-
-## Updates
-
-```sh
-what-is-this update            # report only (same as --check)
-what-is-this update --yes      # download, verify and apply
-what-is-this update --rollback # restore the *.previous files
-what-is-this update --channel beta
-```
-
-Releases are published on GitHub Releases from `v*` tags with a signed
-`release.json`; selection is by semantic version (`stable` skips prereleases,
-`beta` accepts them). Only a manifest signed by a key embedded in the build is
-trusted, and every artifact's SHA-256 is verified before it is staged. Ordinary
-commands run a notify-only check at most once per 24 h (3 s timeout, 30 min
-backoff after a failure); `WIT_NO_UPDATE=1` disables it.
-
-The release public key is embedded in `TRUSTED_RELEASE_KEYS`; the private seed
-stays in the Actions secret and never in the repository - see
-`docs/release-signing.md`.
-
-The desktop app checks for updates at launch under the same 24 h lock and shows
-a banner when a newer signed release is available. **Install and restart**
-downloads and verifies the `gui` asset, applies the desktop bundle and
-relaunches the app. `[update] check = false` or truthy `WIT_NO_UPDATE` also
-suppress the launch check; an explicit `what-is-this update` still runs. If a
-file is held by a running process (an MCP server, the Explorer surrogate or the
-app itself), the detached `wit-update-helper.exe` retries for up to 120 s; a
-failed apply leaves the current build in place and keeps the `.previous` copies
-for `update --rollback`. `what-is-this update --yes` applies the `cli` asset
-in-process: if an MCP server holds a CLI binary, that apply fails and restores
-the current build, so use the app's banner on a desktop install.
-
-## API keys
-
-API keys are **never** stored in `config.toml`, logs, the menu cache or MCP output.
-`config.toml` holds only a reference:
-
-```toml
-[providers.openai]
-api_key = "keyring"            # OS keychain, service by.lv24.what-is-this
-# api_key = "env:OPENAI_API_KEY"  # or: read from an environment variable
-# api_key = "none"                # local runtimes that need no key
-```
-
-- `keyring` (default for hosted presets): read from the OS keychain at use time.
-- `env:NAME`: read from the process environment at use time; the value is never printed
-  (commands show `env:NAME` as the key state, never the secret).
-- Never commit keys, never paste them into chat; examples use `env:NAME`/`<your-key>`.
-- A GUI or service launched from Explorer/the OS may not see variables exported in a
-  terminal: for the CLI and MCP, env keys work; `doctor` reports
-  `env var not visible to this process` when one is missing.
-- `WIT_KEYRING_DISABLED=1` disables keychain access: reads resolve to no key and
-  `setup --api-key-stdin` refuses to store one. It is a **test/CI seam**, not a user
-  feature — never set it in production.
-- Plain HTTP is rejected for non-loopback hosts unless the provider sets
-  `allow_insecure_http = true` (trusted private networks only; prefer HTTPS).
-
-## MCP clients
-
-Point your client at the `mcp` subcommand (or the standalone `what-is-this-mcp`
-binary, which takes only `--config <FILE>`). Stdout is protocol-only; diagnostics go
-to stderr. Four tools: `wit_ask`, `wit_list_providers`, `wit_list_models`,
-`wit_context_preview` (see `docs/mcp.md` for exact schemas). All are read-only except
-the model-list cache that `wit_list_models` refreshes.
-
-Claude Code (`.claude.json` / MCP settings):
-
-```json
-{"mcpServers":{"what-is-this":{"command":"C:\\path\\to\\what-is-this.exe","args":["mcp"]}}}
-```
-
-Claude Desktop (`claude_desktop_config.json`): same `mcpServers` object.
-
-OpenCode (`opencode.json`):
+OpenCode:
 
 ```json
 {"mcp":{"what-is-this":{"type":"local","command":["C:\\path\\to\\what-is-this.exe","mcp"]}}}
 ```
 
-Codex (`config.toml`):
+Codex:
 
 ```toml
 [mcp_servers.what-is-this]
@@ -295,44 +154,106 @@ command = "C:\\path\\to\\what-is-this.exe"
 args = ["mcp"]
 ```
 
-On macOS/Linux use the forward-slash binary path. A headless `what-is-this setup` is
-enough for an MCP-only machine — no GUI install needed.
+Use the actual executable path (forward slashes on Linux/macOS). The standalone `what-is-this-mcp` is also available. See [MCP schemas](docs/mcp.md).
 
-## Privacy
+| Tool | Purpose |
+|---|---|
+| wit_ask | Answer using selected paths; optional ranking, embedding provider and local tokenizer |
+| wit_context_preview | Inspect context without calling a model |
+| wit_list_providers | List configured providers, not credential values |
+| wit_list_models | Fetch/cache the provider's model list |
 
-- Selected file contents are sent to the provider you configured so it can answer.
-  There is no other network traffic (except an explicit `--network`/`--refresh`/setup
-  verification fetch, or the provider call itself).
-- Secret-looking files (`.env`, `*.pem`, keys, `.aws/`, …) are **skipped by default**
-  (`[context] skip_secret_files = true`) and listed with a reason — a project overlay
-  cannot disable this. But treat the selection as public to the provider anyway, and
-  review `--json` context summaries before sharing them.
-- Keys never leave the machine except to the provider's API; key values never appear in
-  stdout, logs or MCP results (presence only: `keyring`, `env:NAME`, `missing`, …).
-- No telemetry, no accounts, no history persistence.
+Example arguments for `wit_ask`:
 
-## Not yet included
+```json
+{"paths":["src","Cargo.toml"],"question":"Explain the architecture","provider":"ollama","content_relevant":true}
+```
 
-- **MSIX and code signing** — the Windows installers and binaries are unsigned in
-  this build; SmartScreen warnings are expected until a certificate is in place.
-  The top-level Explorer menu still needs a signed sparse package, and the
-  updater does not publish or re-register a signed MSIX after an update: that
-  step waits on the owner's certificate. Until then an update replaces the
-  binaries; the package identity and its `msix/` payload are not part of it.
-- **macOS / Linux integrations** — Quick Action / file-manager scripts, and the
-  macOS release runner (deferred to phase 2 by the CI cost policy).
+Stdio stdout is JSON-RPC only; diagnostics go to stderr. Relative paths resolve on the MCP server machine, not a remote client's filesystem.
 
-Details live in `docs/superpowers/specs/2026-11-29-what-is-this-design.md`.
+## Configuration, privacy and safety
 
-## Docs
+- Config precedence: `--config <FILE>` → `WIT_CONFIG_DIR/config.toml` → platform config directory (Windows: `%APPDATA%\LV24\WhatIsThis\config.toml`).
+- `.what-is-this.toml` can tighten budgets and adjust permitted fields of existing providers; it cannot change endpoints/authentication or relax secret/symlink rules.
+- Store keys in the OS keychain or reference `env:NAME`; use `none` for keyless loopback. Key values do not belong in config or custom headers committed to Git.
+- File contents are sent to the configured provider. The default policy skips secret-looking paths, respects ignore rules and bounds context size. It cannot guarantee all secrets are detected. Review the preview and select only data you trust the provider to receive.
+- No telemetry, required account or persistent transcript. Explicit provider calls, discovery, setup verification, model refresh and signed update checks can use the network.
+- Cross-origin redirects are refused; local semantic/tokenizer modes refuse proxies and redirects. Non-loopback HTTP is rejected unless explicitly allowed. No-follow file access hardening differs by OS; complete race freedom is not guaranteed.
 
-- `docs/cli.md` — every command, flag and exit code.
-- `docs/mcp.md` — MCP tool schemas and client config.
-- `docs/desktop.md` — chat, settings, wizard, updates, localization, request-file/single-instance, privacy.
-- `docs/windows-menu.md` — top-level vs fallback, Developer Mode/UAC, install/status/uninstall, localization, troubleshooting.
-- `docs/release-signing.md` — release keys, `release.json`, the GitHub release workflow and updater policy.
-- `docs/architecture.md` — crates, layering, data flow.
+```sh
+what-is-this config path
+what-is-this config show
+what-is-this config get context.max_files
+what-is-this config set context.max_files 500
+what-is-this config validate
+what-is-this providers list
+what-is-this providers models ollama --refresh
+what-is-this providers test ollama --chat
+what-is-this doctor
+```
+
+## Windows Explorer and updates
+
+```powershell
+what-is-this open src/main.rs
+what-is-this open --provider ollama src
+what-is-this open --settings
+what-is-this menu status
+what-is-this menu install --dev --external-dir target\release
+what-is-this menu uninstall
+```
+
+The current-user registry fallback does not require elevation; the top-level Windows 11 sparse MSIX menu is opt-in (Developer Mode for development or a signed package). See [Windows menu](docs/windows-menu.md). A downloaded GUI archive is not the NSIS installer.
+
+```sh
+what-is-this update --check
+what-is-this update --yes
+what-is-this update --rollback
+what-is-this update --channel beta
+```
+
+The updater verifies a signed release manifest and artifact SHA-256 before staging. The desktop banner can install and restart using a detached helper; previous binaries support rollback. The CLI updater can fail if files are held open; use the desktop updater for a GUI installation. Set `WIT_NO_UPDATE=1` or `[update] check = false` to disable automatic checks. Explicit update remains available. Authenticode and signed MSIX publishing/re-registration are separate outstanding tasks.
+
+## Build and test
+
+Rust 1.95 (pinned), Node.js, pnpm 9.15.0; Windows GUI build also needs the Tauri/Windows SDK toolchain and WebView2.
+
+```sh
+cargo build --release -p wit-cli -p wit-mcp
+cargo install --path crates/wit-cli
+pnpm install --frozen-lockfile
+pnpm --filter what-is-this-desktop build
+```
+
+Windows desktop bundle from source:
+
+```powershell
+cargo build --release -p wit-cli -p wit-mcp -p wit-menu -p wit-update
+pnpm --filter what-is-this-desktop tauri build
+```
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo deny check
+pnpm --filter what-is-this-desktop lint
+pnpm --filter what-is-this-desktop typecheck
+pnpm --filter what-is-this-desktop test
+```
+
+On Linux headless, exclude the desktop crate from workspace Clippy/tests if the Tauri system dependencies are unavailable. The [validation report](docs/wave5-validation.md) describes real llama.cpp/Qwen and BGE-M3 smoke tests, native WebView2 E2E and targeted mutations. Screenshots can be reproduced on Windows with a debug desktop executable using `node scripts/capture_desktop_docs.mjs` (close other app instances first).
+
+## Documentation
+
+- [CLI](docs/cli.md) — commands, flags, exit codes
+- [MCP](docs/mcp.md) — schemas and integrations
+- [Desktop](docs/desktop.md) — UI, setup, privacy and updates
+- [Windows menu](docs/windows-menu.md) — integration and troubleshooting
+- [Architecture](docs/architecture.md) — Rust crates and data flow
+- [Release signing](docs/release-signing.md) — update security
+- [Validation](docs/wave5-validation.md) — evidence and residual limitations
 
 ## License
 
-Licensed under `Apache-2.0`. See `LICENSE-APACHE`.
+[Apache-2.0](LICENSE-APACHE).

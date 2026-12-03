@@ -16,7 +16,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
-use wit_core::{AppPaths, ChatMessage, ChatRole, ChatSession, Config, ContextBundle, WitError};
+#[cfg(test)]
+use wit_core::ChatMessage;
+use wit_core::{AppPaths, ChatRole, ChatSession, Config, ContextBundle, WitError};
 
 /// Env var disabling OS-keychain access: a test/CI seam shared with the CLI
 /// (`wit-cli` `common::KEYRING_DISABLED_ENV`).
@@ -59,6 +61,9 @@ pub struct SessionInfo {
     pub total_bytes: usize,
     pub estimated_tokens: usize,
     pub truncated: bool,
+    /// Identifies the assembled bundle, independent of chat-turn epochs.
+    #[serde(default)]
+    pub context_revision: Option<String>,
 }
 
 /// Secret-free provider summary for the webview.
@@ -92,6 +97,51 @@ pub struct ContextSummaryDto {
     pub file_count: usize,
     pub total_bytes: usize,
     pub estimated_tokens: usize,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub context_revision: Option<String>,
+}
+
+/// One bounded page of secret-free per-file accounting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextFilesPage {
+    pub offset: usize,
+    pub total: usize,
+    pub files: Vec<wit_core::ContextFile>,
+}
+
+const CONTEXT_PAGE_SIZE: usize = 100;
+
+/// Read the immutable accounting of the exact prepared bundle. A stale
+/// WebView request must not read the newly selected bundle's metadata.
+pub fn context_files_page(
+    state: &AppState,
+    revision: &str,
+    offset: usize,
+) -> Result<ContextFilesPage, String> {
+    let inner = state.lock()?;
+    if inner
+        .session_summary
+        .as_ref()
+        .and_then(|info| info.context_revision.as_deref())
+        != Some(revision)
+    {
+        return Err("context selection changed; reload file details".to_string());
+    }
+    let (_, bundle) = inner
+        .session_bundle
+        .as_ref()
+        .ok_or_else(|| "no prepared context".to_string())?;
+    let total = bundle.files.len();
+    let offset = offset.min(total);
+    let end = offset.saturating_add(CONTEXT_PAGE_SIZE).min(total);
+    Ok(ContextFilesPage {
+        offset,
+        total,
+        files: bundle.files[offset..end].to_vec(),
+    })
 }
 
 /// Secret-free menu status for the webview.
@@ -743,11 +793,15 @@ pub fn snapshot(state: &AppState) -> Result<AppStateDto, String> {
             file_count: data.session_paths.len(),
             total_bytes: 0,
             estimated_tokens: 0,
+            truncated: false,
+            context_revision: None,
         },
         |summary| ContextSummaryDto {
             file_count: summary.files,
             total_bytes: summary.total_bytes,
             estimated_tokens: summary.estimated_tokens,
+            truncated: summary.truncated,
+            context_revision: summary.context_revision,
         },
     );
     let user_config = UserConfigDto {
@@ -978,6 +1032,7 @@ pub fn take_chat(state: &AppState) -> Result<Option<tauri::async_runtime::JoinHa
 /// otherwise a new session is started (the opening messages carry the context
 /// exactly once). The prompt is appended; the returned messages are what the
 /// provider call sends.
+#[cfg(test)]
 pub fn begin_turn(
     state: &AppState,
     epoch: u64,
@@ -987,11 +1042,36 @@ pub fn begin_turn(
     provider_id: &str,
     model_id: &str,
 ) -> Result<Vec<ChatMessage>, String> {
+    begin_turn_projected(
+        state,
+        epoch,
+        request_id,
+        bundle,
+        prompt,
+        provider_id,
+        model_id,
+    )
+    .map(|projected| projected.messages)
+}
+
+pub fn begin_turn_projected(
+    state: &AppState,
+    epoch: u64,
+    request_id: &str,
+    bundle: &ContextBundle,
+    prompt: &str,
+    provider_id: &str,
+    model_id: &str,
+) -> Result<wit_core::ChatProjection, String> {
     let mut inner = state.lock()?;
     if inner.prepare_epoch != epoch {
         return Err(STALE_SELECTION_MESSAGE.to_string());
     }
-    inner.active_request_id = Some(request_id.to_string());
+    let (window, output) = inner
+        .config
+        .providers
+        .get(provider_id)
+        .map_or((None, 0), |cfg| (cfg.context_window, cfg.max_output_tokens));
     let reuse = match (&inner.session, &inner.session_bundle) {
         (Some(session), Some((_, stored))) => {
             session.provider_id == provider_id
@@ -1000,15 +1080,22 @@ pub fn begin_turn(
         }
         _ => false,
     };
-    if reuse {
+    let projected = if reuse {
         let session = inner.session.as_mut().expect("session checked above");
+        let projected = wit_core::project_chat_turn(session.messages(), prompt, window, output)
+            .map_err(|e| sanitize_error(&e))?;
         session.push_user(prompt);
-        Ok(session.messages().to_vec())
+        projected
     } else {
         let messages = wit_core::build_messages(bundle, prompt);
-        inner.session = Some(ChatSession::new(provider_id, model_id, messages.clone()));
-        Ok(messages)
-    }
+        let projected =
+            wit_core::project_chat_turn(&messages[..messages.len() - 1], prompt, window, output)
+                .map_err(|e| sanitize_error(&e))?;
+        inner.session = Some(ChatSession::new(provider_id, model_id, messages));
+        projected
+    };
+    inner.active_request_id = Some(request_id.to_string());
+    Ok(projected)
 }
 
 /// Finish a turn: append the full assistant text when `request_id` is still
@@ -1126,24 +1213,44 @@ fn default_or_singleton(config: &Config) -> Result<String, String> {
 
 /// Walk and assemble `paths` for `provider_id`, returning the summary. The
 /// bundle text stays in memory; only [`SessionInfo`] crosses to the webview.
+#[cfg(test)]
 fn assemble_for(
     config: &Config,
     paths: &[PathBuf],
     provider_id: &str,
     model: &str,
 ) -> Result<(wit_core::ContextBundle, SessionInfo), String> {
+    assemble_for_cancellable(config, paths, provider_id, model, &|| false)
+}
+
+fn assemble_for_cancellable(
+    config: &Config,
+    paths: &[PathBuf],
+    provider_id: &str,
+    model: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(wit_core::ContextBundle, SessionInfo), String> {
     let provider_cfg = config
         .providers
         .get(provider_id)
         .ok_or_else(|| format!("unknown provider {provider_id:?}"))?;
-    let walked = wit_core::walk(paths, &config.context).map_err(|e| sanitize_error(&e))?;
-    let bundle = wit_core::assemble(
+    let map_error = |e: WitError| {
+        if cancelled() {
+            STALE_SELECTION_MESSAGE.to_string()
+        } else {
+            sanitize_error(&e)
+        }
+    };
+    let walked =
+        wit_core::walk_cancellable(paths, &config.context, cancelled).map_err(map_error)?;
+    let bundle = wit_core::assemble_cancellable(
         &walked,
         &config.context,
         provider_cfg.context_window,
         provider_cfg.max_output_tokens,
+        cancelled,
     )
-    .map_err(|e| sanitize_error(&e))?;
+    .map_err(map_error)?;
     let info = SessionInfo {
         provider: provider_id.to_string(),
         model: model.to_string(),
@@ -1151,6 +1258,7 @@ fn assemble_for(
         total_bytes: bundle.total_bytes,
         estimated_tokens: bundle.estimated_tokens,
         truncated: bundle.truncated,
+        context_revision: None,
     };
     Ok((bundle, info))
 }
@@ -1291,7 +1399,13 @@ pub fn prepare_session(
     let stored_ref = stored.as_ref().map(|(p, m)| (p.as_str(), m.as_str()));
     let (provider_id, model_id) =
         resolve_session_selection(&config, provider.as_deref(), model.as_deref(), stored_ref)?;
-    let (bundle, info) = assemble_for(&config, &paths, &provider_id, &model_id)?;
+    let (bundle, mut info) =
+        assemble_for_cancellable(&config, &paths, &provider_id, &model_id, &|| {
+            state
+                .lock()
+                .map_or(true, |inner| inner.prepare_epoch != epoch)
+        })?;
+    info.context_revision = Some(epoch.to_string());
     if !store_prepared_session(
         state,
         epoch,
@@ -1303,6 +1417,112 @@ pub fn prepare_session(
     )? {
         return Err(STALE_PREPARE_MESSAGE.to_string());
     }
+    Ok(PreparedSession {
+        request_id: epoch.to_string(),
+        info,
+    })
+}
+
+/// Transactional edit/refresh of the selected roots. The old bundle and
+/// history remain intact until the new selection has been fully prepared.
+pub fn edit_context(
+    state: &AppState,
+    expected_paths: &[PathBuf],
+    expected_revision: Option<&str>,
+    paths: Vec<PathBuf>,
+) -> Result<PreparedSession, String> {
+    use wit_contract::request::{MAX_PATH_LEN, MAX_REQUEST_BYTES, MAX_REQUEST_PATHS};
+    if paths.len() > MAX_REQUEST_PATHS || expected_paths.len() > MAX_REQUEST_PATHS {
+        return Err(format!(
+            "too many selected paths; maximum is {MAX_REQUEST_PATHS}"
+        ));
+    }
+    for selection in [expected_paths, paths.as_slice()] {
+        if selection.iter().any(|path| {
+            !path.is_absolute()
+                || path.as_os_str().as_encoded_bytes().len() > MAX_PATH_LEN
+                || path.as_os_str().as_encoded_bytes().contains(&0)
+        }) {
+            return Err("selected paths must be absolute and within the path length limit".into());
+        }
+        if serde_json::to_vec(selection)
+            .map_err(|_| "invalid selection")?
+            .len() as u64
+            > MAX_REQUEST_BYTES
+        {
+            return Err("selected paths exceed the request byte limit".into());
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    let paths: Vec<_> = paths
+        .into_iter()
+        .filter(|path| seen.insert(path.clone()))
+        .collect();
+    let (epoch, config, stored) = {
+        let mut inner = state.lock()?;
+        let revision = inner
+            .session_summary
+            .as_ref()
+            .and_then(|info| info.context_revision.as_deref());
+        if inner.session_paths != expected_paths || revision != expected_revision {
+            return Err(STALE_PREPARE_MESSAGE.to_string());
+        }
+        if inner.active_request_id.is_some() {
+            return Err("stop the active chat before editing context".into());
+        }
+        let epoch = next_epoch(&mut inner);
+        (epoch, inner.config.clone(), inner.session_selection.clone())
+    };
+    let stored_ref = stored.as_ref().map(|(p, m)| (p.as_str(), m.as_str()));
+    let (provider_id, model_id) = resolve_session_selection(&config, None, None, stored_ref)?;
+    let cancelled = || {
+        state
+            .lock()
+            .map_or(true, |inner| inner.prepare_epoch != epoch)
+    };
+    for path in &paths {
+        if cancelled() {
+            return Err(STALE_PREPARE_MESSAGE.to_string());
+        }
+        let meta = std::fs::symlink_metadata(path)
+            .map_err(|_| "a selected path is no longer accessible")?;
+        if !(meta.is_file() || meta.is_dir() || meta.file_type().is_symlink()) {
+            return Err("selection must contain only files, directories or symbolic links".into());
+        }
+    }
+    let (bundle, mut info) = if paths.is_empty() {
+        (
+            None,
+            SessionInfo {
+                provider: provider_id.clone(),
+                model: model_id.clone(),
+                files: 0,
+                total_bytes: 0,
+                estimated_tokens: 0,
+                truncated: false,
+                context_revision: None,
+            },
+        )
+    } else {
+        let (bundle, info) =
+            assemble_for_cancellable(&config, &paths, &provider_id, &model_id, &cancelled)?;
+        (Some(bundle), info)
+    };
+    let Some(mut inner) = lock_current_session(state, epoch, expected_paths)? else {
+        return Err(STALE_PREPARE_MESSAGE.to_string());
+    };
+    if inner.config.context != config.context
+        || inner.config.providers != config.providers
+        || inner.config.default_provider != config.default_provider
+    {
+        return Err(STALE_PREPARE_MESSAGE.to_string());
+    }
+    info.context_revision = bundle.as_ref().map(|_| epoch.to_string());
+    inner.session_paths = paths.clone();
+    inner.session_selection = Some((provider_id, model_id));
+    inner.session = None;
+    inner.session_bundle = bundle.map(|bundle| (paths, bundle));
+    inner.session_summary = Some(info.clone());
     Ok(PreparedSession {
         request_id: epoch.to_string(),
         info,
@@ -1346,6 +1566,7 @@ pub fn set_session_provider(
             total_bytes: 0,
             estimated_tokens: 0,
             truncated: false,
+            context_revision: None,
         };
         let Some(mut inner) = lock_current_session(state, epoch, &session_paths)? else {
             return Err(STALE_SELECTION_MESSAGE.to_string());
@@ -1359,7 +1580,13 @@ pub fn set_session_provider(
             info,
         });
     }
-    let (bundle, info) = assemble_for(&config, &session_paths, &provider_id, &model_id)?;
+    let (bundle, mut info) =
+        assemble_for_cancellable(&config, &session_paths, &provider_id, &model_id, &|| {
+            state
+                .lock()
+                .map_or(true, |inner| inner.prepare_epoch != epoch)
+        })?;
+    info.context_revision = Some(epoch.to_string());
     let Some(mut inner) = lock_current_session(state, epoch, &session_paths)? else {
         return Err(STALE_SELECTION_MESSAGE.to_string());
     };
@@ -1390,6 +1617,9 @@ pub fn ensure_session_bundle(
 ) -> Result<(Config, wit_core::ContextBundle, String, String), String> {
     let (config, session_paths, stored, reuse) = {
         let inner = state.lock()?;
+        if inner.prepare_epoch != epoch {
+            return Err(STALE_SELECTION_MESSAGE.to_string());
+        }
         let stored = inner
             .session_selection
             .as_ref()
@@ -1422,7 +1652,13 @@ pub fn ensure_session_bundle(
     if let Some(bundle) = reuse {
         return Ok((config, bundle, provider_id, model_id));
     }
-    let (bundle, info) = assemble_for(&config, &session_paths, &provider_id, &model_id)?;
+    let (bundle, mut info) =
+        assemble_for_cancellable(&config, &session_paths, &provider_id, &model_id, &|| {
+            state
+                .lock()
+                .map_or(true, |inner| inner.prepare_epoch != epoch)
+        })?;
+    info.context_revision = Some(epoch.to_string());
     let Some(mut inner) = lock_current_session(state, epoch, &session_paths)? else {
         return Err(STALE_SELECTION_MESSAGE.to_string());
     };
@@ -1465,6 +1701,25 @@ pub fn mutate_user_config(
     mutate(&mut user).map_err(|e| sanitize_error(&e))?;
     let loaded = persist_user_config(&paths, &cwd, &user).map_err(|e| sanitize_error(&e))?;
     let mut inner = state.lock()?;
+    if inner.config.context != loaded.config.context
+        || inner.config.providers != loaded.config.providers
+        || inner.config.default_provider != loaded.config.default_provider
+    {
+        // A snapshot may contain bytes or provider budgets forbidden by the
+        // new configuration. Never reuse it, including for a pending turn.
+        abort_chat_locked(&mut inner);
+        next_epoch(&mut inner);
+        inner.session_bundle = None;
+        inner.session_summary = None;
+        inner.session = None;
+        if inner
+            .session_selection
+            .as_ref()
+            .is_some_and(|(id, _)| !loaded.config.providers.contains_key(id))
+        {
+            inner.session_selection = None;
+        }
+    }
     inner.user_config = loaded.user_config;
     inner.config = loaded.config;
     inner.project_overlay = loaded.project_overlay;
@@ -1786,6 +2041,37 @@ mod tests {
     }
 
     #[test]
+    fn context_details_are_bounded_secret_free_and_revision_scoped() {
+        let (state, _dir) = test_state(two_provider_config());
+        let work = tempfile::tempdir().unwrap();
+        for index in 0..105 {
+            std::fs::write(work.path().join(format!("f{index:03}.txt")), "FIXTURE_BODY").unwrap();
+        }
+        std::fs::write(work.path().join(".env"), "PRIVATE_FIXTURE_BODY").unwrap();
+        let prepared = prepare_paths(&state, vec![work.path().to_path_buf()], None, None).unwrap();
+        let revision = prepared.info.context_revision.unwrap();
+        let first = context_files_page(&state, &revision, 0).unwrap();
+        let second = context_files_page(&state, &revision, 100).unwrap();
+        assert_eq!(first.total, 106);
+        assert_eq!(first.files.len(), 100);
+        assert_eq!(second.files.len(), 6);
+        assert_eq!(
+            first.files[0].status,
+            wit_core::ContextFileStatus::Skipped(wit_core::SkipReason::Secret)
+        );
+        let serialized = serde_json::to_string(&first).unwrap();
+        assert!(!serialized.contains("FIXTURE_BODY"));
+        assert!(!serialized.contains(&work.path().to_string_lossy().replace('\\', "\\\\")));
+        // Starting a turn over the same bundle does not invalidate the page.
+        let epoch = reserve_session_epoch(&state).unwrap();
+        ensure_session_bundle(&state, epoch, None, None).unwrap();
+        assert_eq!(context_files_page(&state, &revision, 0).unwrap(), first);
+        // Replacing the selection invalidates the previous page immediately.
+        replace_session(&state, vec![]).unwrap();
+        assert!(context_files_page(&state, &revision, 0).is_err());
+    }
+
+    #[test]
     fn prepare_session_honors_the_request_provider() {
         let (state, dir) = test_state(two_provider_config());
         let file = write_sample(dir.path());
@@ -1891,6 +2177,89 @@ mod tests {
         let (_, fresh_bundle, _, _) = ensure_session_bundle(&state, epoch, None, None).unwrap();
         let third = start_turn(&state, "r3", &fresh_bundle, "new session", "a", "model-a").unwrap();
         assert_eq!(third.len(), 3);
+    }
+
+    #[test]
+    fn context_edit_is_transactional_refreshes_bytes_and_clears_history_on_commit() {
+        let (state, dir) = test_state(two_provider_config());
+        let file = write_sample(dir.path());
+        let paths = vec![file.clone()];
+        let prepared = prepare_paths(&state, paths.clone(), None, None).unwrap();
+        let revision = prepared.info.context_revision.as_deref();
+        let epoch = reserve_session_epoch(&state).unwrap();
+        let (_, bundle, provider_id, model_id) =
+            ensure_session_bundle(&state, epoch, None, None).unwrap();
+        start_turn(&state, "edit", &bundle, "question", &provider_id, &model_id).unwrap();
+        assert!(edit_context(&state, &paths, revision, paths.clone()).is_err());
+        complete_turn(&state, "edit", "answer".into());
+        let missing = dir.path().join("missing.txt");
+        assert!(edit_context(&state, &paths, revision, vec![missing]).is_err());
+        {
+            let inner = state.lock().unwrap();
+            assert_eq!(inner.session_paths, paths);
+            assert_eq!(inner.session.as_ref().unwrap().messages().len(), 4);
+            assert_eq!(inner.session_bundle.as_ref().unwrap().1, bundle);
+        }
+        std::fs::write(&file, "updated content").unwrap();
+        let updated = edit_context(&state, &paths, revision, vec![file.clone(), file]).unwrap();
+        assert_ne!(updated.info.context_revision.as_deref(), revision);
+        assert!(edit_context(&state, &paths, revision, vec![]).is_err());
+        {
+            let inner = state.lock().unwrap();
+            assert!(inner.session.is_none());
+            assert_eq!(inner.session_paths, paths);
+            assert!(
+                inner
+                    .session_bundle
+                    .as_ref()
+                    .unwrap()
+                    .1
+                    .text
+                    .contains("updated content")
+            );
+        }
+        let cleared = edit_context(
+            &state,
+            &paths,
+            updated.info.context_revision.as_deref(),
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(cleared.info.files, 0);
+        let inner = state.lock().unwrap();
+        assert!(inner.session_bundle.is_none());
+        assert!(inner.session_paths.is_empty());
+    }
+
+    #[test]
+    fn settings_change_invalidates_prepared_snapshot_but_locale_does_not() {
+        let (state, dir) = test_state(two_provider_config());
+        let file = write_sample(dir.path());
+        prepare_paths(&state, vec![file], None, None).unwrap();
+        // Persist the test configuration before mutating it, so a locale-only
+        // edit really is locale-only.
+        {
+            let inner = state.lock().unwrap();
+            persist_user_config(&inner.paths, &inner.cwd, &inner.config).unwrap();
+        }
+        mutate_user_config(&state, |cfg| {
+            cfg.ui.locale = "ru".into();
+            Ok(())
+        })
+        .unwrap();
+        assert!(state.lock().unwrap().session_bundle.is_some());
+        let prior = reserve_session_epoch(&state).unwrap();
+        mutate_user_config(&state, |cfg| {
+            cfg.context.extra_ignore.push("a.txt".into());
+            Ok(())
+        })
+        .unwrap();
+        assert!(state.lock().unwrap().session_bundle.is_none());
+        assert!(ensure_session_bundle(&state, prior, None, None).is_err());
+        let epoch = reserve_session_epoch(&state).unwrap();
+        let err = ensure_session_bundle(&state, epoch, None, None).unwrap_err();
+        assert!(err.contains("no usable context"), "{err}");
+        assert!(state.lock().unwrap().session_bundle.is_none());
     }
 
     #[test]

@@ -21,6 +21,8 @@ export interface ContextSummaryDto {
   fileCount: number;
   totalBytes: number;
   estimatedTokens: number;
+  truncated?: boolean;
+  contextRevision?: string | null;
 }
 
 /** A listed model and the reasoning-effort levels it accepts. Empty

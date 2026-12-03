@@ -32,10 +32,10 @@ CLI + GUI ──► wit-update (signed release.json, staging, apply/rollback, sh
 ```
 
 `wit-core` owns the logic; `wit-cli` and `wit-mcp` are clients over it. Both currently
-carry small policy wrappers (provider selection, key-state mapping, loopback detection,
-stream collection) that are duplicated between `wit-cli::commands::common` and
+carry small policy wrappers (provider selection, key-state mapping, stream collection)
+that are duplicated between `wit-cli::commands::common` and
 `wit-mcp::tools`; they must be hoisted into `wit-core` before the desktop client
-becomes a third copy. `#![forbid(unsafe_code)]` holds workspace-wide.
+becomes a third copy. Loopback detection and SSE transport are already shared. `#![forbid(unsafe_code)]` holds workspace-wide.
 
 ## Config and secrets
 
@@ -117,3 +117,79 @@ by serde and redacted in `Debug`, so agents must not pay for the files twice. Ex
 (`NoUsableContext`) when no inlinable content remains (e.g. only directly selected
 secret or binary files); a selected directory stays usable through its tree and skip
 reasons even when every file inside it was skipped.
+
+## Wave 5 runtime extensions
+
+Core exposes walk_cancellable and assemble_cancellable with a cancellation
+predicate. The original entry points use a never-cancel predicate and preserve
+default behavior. MCP request lifetime and desktop session epochs drive the
+checks. Optional path ranking runs on classified metadata, without reading
+file bodies. Model-list GET requests may retry once on selected transient
+statuses or a connection failure; Retry-After is honored only up to two
+seconds. Chat POSTs are never automatically retried or rerouted.
+
+
+## Bounded classification (Wave 5 stage 3)
+
+Directory enumeration retains the original ignore walker. Classification
+processes bounded batches in up to four participants (caller plus three
+auxiliary workers leased globally within the process). It joins in chunk
+order before final deterministic sorting and canonical deduplication. A
+one-slot cache reuses only compiled exact-key extra-ignore matchers and an
+immutable compiled secret matcher. No file-body or mtime-only cache is used.
+
+
+## Provider and machine-output hardening
+
+Loopback locality uses parsed HTTP(S) URLs. Loopback provider requests bypass
+automatic proxies. A contended model-cache lock is retried for approximately
+500 ms, then caching is skipped rather than blocking a fresh result.
+CLI and MCP validate opening messages against the desktop input-budget
+estimate. NDJSON forwards answer deltas without accumulating a second copy
+of the answer; successful completion requires the adapter's Done event and
+successful task completion. MCP keeps its text compatibility representation
+alongside structured object results.
+
+
+## Verified prefix index and regular-file handles
+
+The optional relevance pass re-reads up to 256 eligible files (up to 128 KiB
+per file, 8 MiB total) under current classification/policy checks. A SHA-256 match
+allows reuse of bounded keyed token hashes from the previous in-memory
+snapshot; deleted, renamed, excluded and changed prefixes are not reused.
+No raw content is cached, no index is written to disk, and final prompt
+assembly still reads current bytes. This is lexical ranking, not semantic
+embedding retrieval. ContentIndex can also be caller-owned.
+
+Sniffing, ranking and prompt assembly share a regular-file open helper.
+Unix uses O_NONBLOCK and, when following is disabled, O_NOFOLLOW. Windows
+uses OPEN_REPARSE_POINT and rejects reparse handles in non-follow mode.
+The opened handle must be regular. These checks do not establish a
+race-free chain of ancestor handles; the residual TOCTOU risk remains.
+
+
+Model-list cache entries now carry a non-secret scope digest of adapter kind,
+base URL, configured key source and whether a key was resolved. Legacy
+unscoped entries are misses and a changed endpoint never receives stale
+fallback from the old scope. Custom-header configurations bypass disk model
+caching. Key rotation within the same source requires refresh; neither raw
+keys nor credential-derived hashes are persisted.
+
+
+## Local inference utilities and ancestor checks
+
+The semantic path uses verified lexical candidates, up to 32 non-direct
+text prefixes of 2048 bytes, one local embedding batch, normalized cosine
+ranking and reciprocal rank fusion (lexical:semantic weights 1:2). No vector/body persistence. A
+single-model llama.cpp-compatible server may explicitly supply template
+and tokenizer counts. This does not make unrelated gateway tokenizers
+exact. Extractive compaction adds older verbatim excerpts only within
+remaining estimated budget.
+
+The shared wit-contract regular-file boundary now covers launch-request
+and core file reads. Unix uses safe rustix descriptor-relative openat
+with nofollow for each component. Windows holds non-reparse ancestor
+handles without delete sharing while opening the final file. Parent
+traversal is rejected in no-follow mode; explicitly followed paths remain
+subject to the existing secret policy. Windows reparse mutation and
+concurrent writes/renames are not claimed race-free.

@@ -64,21 +64,25 @@ pub use wit_menu::menu_launch::MENU_PROVIDER;
 
 /// Fallback verb roots: files (`*`), directories (`Directory`) and a
 /// folder's empty background (`Directory\Background`).
+#[cfg(any(windows, test))]
 const VERB_ROOTS: [&str; 3] = ["*", "Directory", r"Directory\Background"];
 
 /// The two roots that make the fallback usable; `Directory\Background` is
 /// additive, so an older install without it still reports `fallback: yes`.
+#[cfg(windows)]
 const CORE_VERB_ROOTS: [&str; 2] = ["*", "Directory"];
 
 /// The additive empty-space root.
 const BACKGROUND_VERB_ROOT: &str = r"Directory\Background";
 
 /// `HKCU\Software\Classes\<root>\shell\<VERB_KEY>` for a verb root.
+#[cfg(any(windows, test))]
 fn verb_key_path(root: &str) -> String {
     verb_key_path_under(r"Software\Classes", root)
 }
 
 /// [`verb_key_path`] under an explicit base key (tests use a temp base).
+#[cfg(any(windows, test))]
 fn verb_key_path_under(base: &str, root: &str) -> String {
     format!(r"{base}\{root}\shell\{VERB_KEY}")
 }
@@ -435,6 +439,7 @@ fn fallback_state_in(base: &str, roots: &[&str]) -> FallbackState {
 /// non-ASCII install paths (e.g. `C:\Программы\…`) survive without a
 /// codepage round-trip.
 #[must_use]
+#[cfg(any(windows, test))]
 fn parse_registry_path(raw: &str) -> Option<PathBuf> {
     let trimmed = raw.trim().trim_matches('"').trim();
     if trimmed.is_empty() {

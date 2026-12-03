@@ -61,7 +61,7 @@ pub fn read_and_delete(path: &Path) -> wit_core::Result<LaunchRequest> {
     let deletable = path.parent() == Some(dir.as_path())
         && path.extension().and_then(|s| s.to_str()) == Some("json");
     if deletable {
-        let _ = std::fs::remove_file(path);
+        let _ = wit_contract::safe_file::remove_request_file(path);
     }
     result
 }

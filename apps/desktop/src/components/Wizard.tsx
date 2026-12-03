@@ -5,6 +5,7 @@
 
 import { useEffect, useState } from "react";
 import type { Translate } from "./Header";
+import { LoadingBlock } from "./Skeleton";
 import { listPresets, setupComplete } from "../api/settings";
 import type { PresetDto, ProviderInput } from "../api/settings";
 import { previewModels } from "../api/settings";
@@ -179,7 +180,7 @@ export function Wizard({ t, systemLocale, onDone, onClose }: WizardProps) {
             {loadError}
           </p>
         ) : (
-          <p>{t("app.loading")}</p>
+          <LoadingBlock label={t("app.loading")} lines={4} />
         )}
         <button type="button" onClick={onClose}>
           {t("common.skip")}

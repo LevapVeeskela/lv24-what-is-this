@@ -16,18 +16,49 @@ use std::path::PathBuf;
 
 use wit_core::{
     ChatRequest, ContextBundle, ContextFileStatus, ProviderClient, SkipReason, Usage, assemble,
-    build_messages, walk,
+    checked_opening_messages, prioritize_paths, walk,
 };
 
 use super::common;
 use crate::cli::Cli;
+
+/// Explicit CLI output contract.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Ranking<'a> {
+    Default,
+    Path,
+    Content,
+    Semantic(&'a str),
+}
+
+pub struct Options<'a> {
+    pub ranking: Ranking<'a>,
+    pub local_tokenizer: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum OutputMode {
+    Plain,
+    Json,
+    Ndjson,
+}
+
+fn record(value: serde_json::Value) -> wit_core::Result<()> {
+    use std::io::Write as _;
+    let mut stdout = std::io::stdout().lock();
+    serde_json::to_writer(&mut stdout, &value)?;
+    stdout.write_all(b"\n")?;
+    stdout.flush()?;
+    Ok(())
+}
 
 /// Run `ask`: resolve provider/model/key, build context, stream the answer.
 pub async fn run(
     question: &str,
     provider: Option<&str>,
     model: Option<&str>,
-    json: bool,
+    output: OutputMode,
+    options: Options<'_>,
     paths: &[PathBuf],
     cli: &Cli,
 ) -> wit_core::Result<()> {
@@ -35,6 +66,7 @@ pub async fn run(
     loaded.config.validate()?;
     // Reject a missing selection before the walk so it is a config-class
     // error (exit 3), symmetric with `open`, instead of a context error.
+    wit_core::validate_question(question)?;
     common::validate_selections(paths)?;
 
     let (provider_id, pcfg) = match provider {
@@ -48,24 +80,78 @@ pub async fn run(
         return Err(common::missing_key_error(&provider_id));
     }
 
-    let selections: Vec<PathBuf> = paths.to_vec();
-    let walked = walk(&selections, &loaded.config.context)?;
+    let tokenizer = options
+        .local_tokenizer
+        .then(|| wit_core::LocalInference::new(&pcfg, &model))
+        .transpose()?;
+    let mut walked = walk(paths, &loaded.config.context)?;
+    match options.ranking {
+        Ranking::Default => {}
+        Ranking::Path => prioritize_paths(&mut walked, question),
+        Ranking::Content => {
+            wit_core::prioritize_content(&mut walked, &loaded.config.context, question, &|| false)?;
+        }
+        Ranking::Semantic(id) => {
+            let (_, cfg) = common::lookup_provider(&loaded, id)?;
+            let embed = wit_core::LocalInference::new(&cfg, &cfg.model)?;
+            walked = wit_core::SemanticInput::prepare(
+                walked,
+                &loaded.config.context,
+                question,
+                &|| false,
+            )?
+            .rank(&embed)
+            .await?;
+        }
+    }
     let bundle = assemble(
         &walked,
         &loaded.config.context,
         pcfg.context_window,
         pcfg.max_output_tokens,
     )?;
-    let messages = build_messages(&bundle, question);
+    let messages = if let Some(tokenizer) = tokenizer {
+        let messages = wit_core::build_messages(&bundle, question);
+        tokenizer
+            .check_chat_budget(&messages, pcfg.context_window, pcfg.max_output_tokens)
+            .await?;
+        messages
+    } else {
+        checked_opening_messages(
+            &bundle,
+            question,
+            pcfg.context_window,
+            pcfg.max_output_tokens,
+        )?
+    };
 
     let client = ProviderClient::build(&pcfg, key)?;
+    let client = if options.local_tokenizer {
+        client.with_stream_usage()
+    } else {
+        client
+    };
     let req = ChatRequest {
         model: model.clone(),
         messages,
         max_output_tokens: pcfg.max_output_tokens,
         reasoning_effort: None,
     };
-    if json {
+    if output == OutputMode::Ndjson {
+        record(serde_json::json!({
+            "version": 1, "type": "start", "provider": provider_id, "model": model,
+            "context": {"files": bundle.files, "total_bytes": bundle.total_bytes,
+                "estimated_tokens": bundle.estimated_tokens, "truncated": bundle.truncated},
+        }))?;
+        let (_, usage) = common::collect_stream_with(client, req, false, |piece| {
+            record(serde_json::json!({"version":1,"type":"delta","text":piece}))
+        })
+        .await?;
+        record(serde_json::json!({"version":1,"type":"done","usage":{
+            "input_tokens":usage.as_ref().and_then(|u|u.input_tokens),
+            "output_tokens":usage.as_ref().and_then(|u|u.output_tokens),
+        }}))?;
+    } else if output == OutputMode::Json {
         let (answer, usage) = common::collect_stream(client, req, false).await?;
         println!(
             "{}",

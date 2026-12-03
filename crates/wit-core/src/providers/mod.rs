@@ -1,8 +1,11 @@
 //! Provider presets, HTTP layer, model listing and streaming chat.
 
 pub mod anthropic;
+mod discovery;
 pub mod gemini;
 mod http;
+mod local_inference;
+pub use local_inference::LocalInference;
 pub mod models_cache;
 pub mod openai;
 pub mod preset;
@@ -15,10 +18,11 @@ use crate::error::Result;
 use crate::secrets::SecretString;
 
 pub use anthropic::AnthropicProvider;
+pub use discovery::{DiscoveredProvider, DiscoveryStatus, discover_local_providers};
 pub use gemini::GeminiProvider;
 pub use models_cache::{
     CachedModels, MAX_FUTURE_SKEW_SECS, MODELS_CACHE_VERSION, MODELS_TTL_SECS, ModelsCacheFile,
-    list_models_cached,
+    list_models_cached, model_cache_scope,
 };
 pub use openai::OpenAiProvider;
 pub use preset::{ProviderPreset, preset, presets};
@@ -203,18 +207,11 @@ pub enum ChatEvent {
 /// and the desktop backend.
 #[must_use]
 pub fn is_local_provider(cfg: &ProviderConfig) -> bool {
-    let url = cfg.base_url.trim().to_ascii_lowercase();
-    let Some((_, rest)) = url.split_once("://") else {
+    let Ok(url) = url::Url::parse(&cfg.base_url) else {
         return false;
     };
-    let authority = rest.split('/').next().unwrap_or("");
-    let authority = authority.split('@').next_back().unwrap_or("");
-    let host = if let Some(after_bracket) = authority.strip_prefix('[') {
-        after_bracket.split(']').next().unwrap_or("")
-    } else {
-        authority.split(':').next().unwrap_or("")
-    };
-    matches!(host, "localhost" | "127.0.0.1" | "::1")
+    matches!(url.scheme(), "http" | "https")
+        && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
 }
 
 /// Client for a configured provider.
@@ -236,6 +233,15 @@ impl ProviderClient {
             ProviderKind::Anthropic => Ok(Self::Anthropic(AnthropicProvider::new(cfg, key)?)),
             ProviderKind::Gemini => Ok(Self::Gemini(GeminiProvider::new(cfg, key)?)),
         }
+    }
+
+    /// Request usage from an explicitly compatible OpenAI streaming server.
+    /// Default adapters preserve their existing request shape.
+    pub fn with_stream_usage(mut self) -> Self {
+        if let Self::OpenAi(provider) = &mut self {
+            provider.enable_stream_usage();
+        }
+        self
     }
 
     /// List the models available from this provider.

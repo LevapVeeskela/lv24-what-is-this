@@ -178,6 +178,19 @@ pub fn assemble(
     context_window: Option<u32>,
     max_output_tokens: u32,
 ) -> Result<ContextBundle> {
+    assemble_cancellable(walk, cfg, context_window, max_output_tokens, &|| false)
+}
+
+/// Assemble the exact same bundle as assemble, with cancellation checkpoints
+/// before reading files, between accounting decisions and before return.
+pub fn assemble_cancellable(
+    walk: &WalkResult,
+    cfg: &ContextConfig,
+    context_window: Option<u32>,
+    max_output_tokens: u32,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<ContextBundle> {
+    super::checkpoint(cancelled)?;
     let budget = effective_byte_budget(cfg, context_window, max_output_tokens);
     let root_names = root_display_names(&walk.roots);
     let attribution = walk.root_attribution();
@@ -189,6 +202,7 @@ pub fn assemble(
     let mut text_seen = 0usize;
     let mut over_cap = vec![false; walk.files.len()];
     for (index, file) in walk.files.iter().enumerate() {
+        super::checkpoint(cancelled)?;
         if file.status == WalkStatus::Text {
             if text_seen >= cfg.max_files {
                 over_cap[index] = true;
@@ -217,7 +231,8 @@ pub fn assemble(
             }
         })
         .collect();
-    let (provisional_tree, _) = render_tree(&walk.files, &paths, &provisional_reasons);
+    let tree_layout = TreeLayout::new(&walk.files, &paths);
+    let (provisional_tree, _) = tree_layout.render(&provisional_reasons);
     let provisional_base = layout_base(&manifest, &provisional_tree);
     let mut used = provisional_base;
     let mut outcomes: Vec<Outcome> = Vec::with_capacity(walk.files.len());
@@ -228,6 +243,7 @@ pub fn assemble(
         .transpose()?;
 
     for (index, walked) in walk.files.iter().enumerate() {
+        super::checkpoint(cancelled)?;
         if over_cap[index] {
             outcomes.push(Outcome::WalkSkip(SkipReason::TooManyFiles));
             cap_truncated = true;
@@ -300,7 +316,8 @@ pub fn assemble(
         // capped read from a complete one (and an over-cap file from a
         // readable one).
         let limit = cfg.max_file_bytes.min(remaining);
-        let raw = match read_bounded(&walked.absolute, limit) {
+        super::checkpoint(cancelled)?;
+        let raw = match read_bounded(&walked.absolute, limit, cfg.follow_symlinks) {
             Ok(raw) => raw,
             Err(_) => {
                 outcomes.push(Outcome::AssemblySkip {
@@ -310,6 +327,7 @@ pub fn assemble(
                 continue;
             }
         };
+        super::checkpoint(cancelled)?;
         if raw.len() > cfg.max_file_bytes {
             outcomes.push(Outcome::AssemblySkip {
                 reason: SkipReason::TooLarge,
@@ -365,6 +383,7 @@ pub fn assemble(
         let mut used = base;
         let mut decisions = Vec::with_capacity(outcomes.len());
         for outcome in &outcomes {
+            super::checkpoint(cancelled)?;
             let decision = match outcome {
                 Outcome::WalkSkip(reason) => Decision::WalkSkip(*reason),
                 Outcome::AssemblySkip { reason, .. } => Decision::AssemblySkip(*reason),
@@ -383,7 +402,7 @@ pub fn assemble(
                 Decision::Included | Decision::Truncated(_) => None,
             })
             .collect();
-        let (tree, cut) = render_tree(&walk.files, &paths, &reasons);
+        let (tree, cut) = tree_layout.render(&reasons);
         let next_base = layout_base(&manifest, &tree);
         if next_base <= base || passes > MAX_ASSEMBLY_PASSES {
             break (decisions, tree, cut);
@@ -401,6 +420,7 @@ pub fn assemble(
 
     let mut files = Vec::with_capacity(walk.files.len());
     for (index, walked) in walk.files.iter().enumerate() {
+        super::checkpoint(cancelled)?;
         let display = paths[index].as_str();
         let (status, bytes, included_bytes) = match (&outcomes[index], decisions[index]) {
             (Outcome::Text(candidate), Decision::Included) => {
@@ -473,6 +493,7 @@ pub fn assemble(
             Decision::Included | Decision::WalkSkip(_) => false,
         });
     let total_bytes = text.len();
+    super::checkpoint(cancelled)?;
     Ok(ContextBundle {
         text,
         files,
@@ -602,100 +623,112 @@ fn root_display_names(roots: &[PathBuf]) -> Vec<String> {
     unique_paths(&sanitized)
 }
 
-/// Nested, sorted tree body. `reasons` (parallel to `files`) carries the
-/// final skip reason of every entry — walk classification or an
-/// assembly-time skip — and skipped files are annotated with
-/// ` (skipped: <reason>)` using the snake_case [`SkipReason`] name. `paths`
-/// (parallel to `files`) is the displayed path: with several roots the tree
-/// is grouped under each root's label. The body is capped at 4,000 bytes at
-/// a line boundary with a `... [tree truncated]` marker.
-fn render_tree(
-    files: &[WalkedFile],
-    paths: &[String],
-    reasons: &[Option<SkipReason>],
-) -> (String, bool) {
-    #[derive(Default)]
-    struct Node<'a> {
-        dirs: BTreeMap<&'a str, Node<'a>>,
-        entries: Vec<(&'a str, Option<SkipReason>)>,
-    }
+/// The immutable sorted tree topology is built once, then reused for the
+/// provisional and final accounting passes. A capped render never builds
+/// strings for entries beyond the first 4,000 bytes.
+#[derive(Default)]
+struct TreeLayout<'a> {
+    children: BTreeMap<&'a str, TreeEntry<'a>>,
+}
 
-    let mut root = Node::default();
-    for (index, file) in files.iter().enumerate() {
-        let mut node = &mut root;
-        let display = paths
-            .get(index)
-            .map_or(file.relative.as_str(), String::as_str);
-        let parts: Vec<&str> = display.split('/').collect();
-        if let Some((name, parents)) = parts.split_last() {
-            for parent in parents {
-                node = node.dirs.entry(parent).or_default();
-            }
-            let reason = reasons.get(index).copied().flatten();
-            node.entries.push((name, reason));
-        }
-    }
+#[derive(Default)]
+struct TreeEntry<'a> {
+    // A display path can be both a directory prefix and a file (for example
+    // colliding root labels). Preserve the old dir-before-file ordering.
+    directory: Option<Box<TreeLayout<'a>>>,
+    file: Option<usize>,
+}
 
-    fn render_into(node: &Node<'_>, depth: usize, lines: &mut Vec<String>) {
-        enum Item<'a> {
-            Dir(&'a str),
-            File(&'a str, Option<SkipReason>),
-        }
-        impl Item<'_> {
-            fn name(&self) -> &str {
-                match self {
-                    Item::Dir(name) | Item::File(name, _) => name,
+impl<'a> TreeLayout<'a> {
+    fn new(files: &'a [WalkedFile], paths: &'a [String]) -> Self {
+        let mut root = Self::default();
+        for (index, file) in files.iter().enumerate() {
+            let display = paths
+                .get(index)
+                .map_or(file.relative.as_str(), String::as_str);
+            let mut node = &mut root;
+            let mut parts = display.split('/').peekable();
+            while let Some(part) = parts.next() {
+                let entry = node.children.entry(part).or_default();
+                if parts.peek().is_some() {
+                    node = entry.directory.get_or_insert_with(Box::default);
+                } else {
+                    entry.file = Some(index);
+                    break;
                 }
             }
         }
-        let mut items: Vec<Item> = Vec::with_capacity(node.dirs.len() + node.entries.len());
-        for name in node.dirs.keys() {
-            items.push(Item::Dir(name));
+        root
+    }
+
+    fn render(&self, reasons: &[Option<SkipReason>]) -> (String, bool) {
+        let mut body = String::with_capacity(TREE_CAP_BYTES);
+        let complete = self.render_into(0, reasons, &mut body);
+        if !complete {
+            body.push_str(TREE_TRUNCATED_MARKER_LINE);
         }
-        for (name, reason) in &node.entries {
-            // The reason travels with the entry: two files from different
-            // roots may share a relative name with different statuses.
-            items.push(Item::File(name, *reason));
-        }
-        items.sort_by(|left, right| left.name().cmp(right.name()));
-        let pad = "  ".repeat(depth);
-        for item in items {
-            match item {
-                Item::Dir(name) => {
-                    lines.push(format!("{pad}{name}/"));
-                    if let Some(child) = node.dirs.get(name) {
-                        render_into(child, depth + 1, lines);
-                    }
-                }
-                Item::File(name, reason) => match reason {
-                    Some(reason) => {
-                        lines.push(format!("{pad}{name} (skipped: {})", reason.as_str()));
-                    }
-                    None => lines.push(format!("{pad}{name}")),
-                },
+        (body, !complete)
+    }
+
+    fn render_into(&self, depth: usize, reasons: &[Option<SkipReason>], body: &mut String) -> bool {
+        for (name, entry) in &self.children {
+            if let Some(directory) = &entry.directory
+                && (!append_tree_line(body, depth, name, true, None)
+                    || !directory.render_into(depth + 1, reasons, body))
+            {
+                return false;
+            }
+            if let Some(index) = entry.file
+                && !append_tree_line(
+                    body,
+                    depth,
+                    name,
+                    false,
+                    reasons.get(index).copied().flatten(),
+                )
+            {
+                return false;
             }
         }
+        true
     }
+}
 
-    let mut lines = Vec::new();
-    render_into(&root, 0, &mut lines);
-    let mut body = String::new();
-    for line in lines {
-        body.push_str(&line);
-        body.push('\n');
+/// Append one entire line only if it fits. No partial UTF-8 or path line can
+/// survive the tree cap; the caller appends exactly one truncation marker.
+fn append_tree_line(
+    body: &mut String,
+    depth: usize,
+    name: &str,
+    directory: bool,
+    reason: Option<SkipReason>,
+) -> bool {
+    let suffix_len = if directory {
+        1
+    } else {
+        reason.map_or(0, |reason| " (skipped: )".len() + reason.as_str().len())
+    };
+    let line_len = depth
+        .saturating_mul(2)
+        .saturating_add(name.len())
+        .saturating_add(suffix_len)
+        .saturating_add(1);
+    if line_len > TREE_CAP_BYTES.saturating_sub(body.len()) {
+        return false;
     }
-
-    if body.len() <= TREE_CAP_BYTES {
-        return (body, false);
+    for _ in 0..depth {
+        body.push_str("  ");
     }
-    let mut cut = TREE_CAP_BYTES;
-    while !body.is_char_boundary(cut) {
-        cut -= 1;
+    body.push_str(name);
+    if directory {
+        body.push('/');
+    } else if let Some(reason) = reason {
+        body.push_str(" (skipped: ");
+        body.push_str(reason.as_str());
+        body.push(')');
     }
-    let line_end = body[..cut].rfind('\n').map_or(0, |index| index + 1);
-    let mut capped = String::from(&body[..line_end]);
-    capped.push_str(TREE_TRUNCATED_MARKER_LINE);
-    (capped, true)
+    body.push('\n');
+    true
 }
 
 /// Maximum fence width in characters. A longer run switches the fence
@@ -987,8 +1020,8 @@ fn fence_language(relative: &str) -> &str {
 ///
 /// The extra byte is what lets the caller detect an over-cap file or more
 /// content without ever holding more than one byte above the cap in memory.
-fn read_bounded(path: &Path, cap: usize) -> std::io::Result<Vec<u8>> {
-    let file = std::fs::File::open(path)?;
+fn read_bounded(path: &Path, cap: usize, follow: bool) -> std::io::Result<Vec<u8>> {
+    let file = super::safe_file::open_regular(path, follow)?;
     let mut bytes = Vec::new();
     file.take(cap.saturating_add(1) as u64)
         .read_to_end(&mut bytes)?;
