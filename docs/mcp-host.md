@@ -535,3 +535,32 @@ implementation work.
 See the [Wave 6 spec](superpowers/specs/2026-12-03-mcp-wave6.md),
 [stdio binding](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio)
 and [MRTR](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr).
+
+## Wave 6: modern stdio server (development)
+
+The pinned Rust SDK rmcp 3.12.0 already implements the inline lifecycle,
+discovery, per-request metadata, modern results and cancellation. Reuse
+that implementation rather than introducing a second JSON-RPC parser.
+The standalone server now accepts `what-is-this-mcp --modern --config <FILE>`;
+the equivalent CLI entry is `what-is-this --config <FILE> mcp --modern`.
+Both strict-mode entries advertise only 2026-07-28, reject initialize,
+and cap incoming newline-delimited messages at 1 MiB. The default
+remains the SDK's existing dual-era negotiation, including legacy
+initialize. The dedicated `--searxng` mode remains unchanged.
+
+The same generated tool router, four tools, input/output schemas and
+business logic serve both eras. Tool calls with unsolicited MRTR
+requestState or inputResponses are rejected before dispatch. Tasks are
+not advertised. Progress uses the actual request token and cancellation
+is propagated to the in-flight tool and provider stream. The SDK drops
+responses to cancelled requests; an already queued notification may
+race with cancellation. No cancellation guarantees reversal of completed
+side effects or immediate interruption of a blocking filesystem syscall.
+
+Five new non-opt-in subprocess tests cover schema parity, metadata,
+unsupported versions, rejection of unsolicited continuations/tasks,
+strict initialize rejection, oversize line recovery, EOF shutdown,
+actual local provider-stream cancellation (no late result), and the
+real wit-core client talking to the bundled server. No external
+credentials or physical user files are involved. This is the complete
+result tools subset, not full MCP 2026 compliance.

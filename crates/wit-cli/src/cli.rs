@@ -74,7 +74,11 @@ pub enum Command {
     },
     /// Serve the MCP server over stdio (`wit_ask`, `wit_list_providers`,
     /// `wit_list_models`, `wit_context_preview`).
-    Mcp,
+    Mcp {
+        /// Require modern stateless MCP 2026-07-28, rejecting legacy initialize.
+        #[arg(long)]
+        modern: bool,
+    },
     /// Install, inspect or remove the Windows shell-menu integration
     /// (registry fallback verb plus the sparse-MSIX top-level menu).
     Menu {

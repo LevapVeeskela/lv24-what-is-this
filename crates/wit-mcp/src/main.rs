@@ -14,9 +14,11 @@ use wit_mcp::{AppContext, run};
 
 /// Parse `--config <FILE>` / `--config=<FILE>` (plus `-h`/`--help`) with
 /// std-only parsing: this binary deliberately avoids a `clap` dependency.
-fn config_file_arg(args: &[String]) -> anyhow::Result<Option<PathBuf>> {
-    const USAGE: &str = "usage: what-is-this-mcp [--config <FILE>] or --searxng <SEARCH_URL>";
+fn config_file_arg(args: &[String]) -> anyhow::Result<(Option<PathBuf>, bool)> {
+    const USAGE: &str =
+        "usage: what-is-this-mcp [--config <FILE>] [--modern] or --searxng <SEARCH_URL>";
     let mut out = None;
+    let mut modern = false;
     let mut iter = args.iter().skip(1);
     while let Some(arg) = iter.next() {
         if arg == "--config" {
@@ -31,6 +33,11 @@ fn config_file_arg(args: &[String]) -> anyhow::Result<Option<PathBuf>> {
                 ));
             }
             out = Some(PathBuf::from(value));
+        } else if arg == "--modern" {
+            if modern {
+                return Err(anyhow::anyhow!("duplicate --modern"));
+            }
+            modern = true;
         } else if arg == "--help" || arg == "-h" {
             eprintln!("{USAGE}");
             std::process::exit(0);
@@ -38,7 +45,7 @@ fn config_file_arg(args: &[String]) -> anyhow::Result<Option<PathBuf>> {
             return Err(anyhow::anyhow!("unexpected argument {arg:?} ({USAGE})"));
         }
     }
-    Ok(out)
+    Ok((out, modern))
 }
 
 #[tokio::main]
@@ -59,16 +66,20 @@ async fn real_main() -> anyhow::Result<()> {
         }
         return wit_mcp::run_search(&args[2]).await;
     }
-    let config_arg = config_file_arg(&args)?;
+    let (config_arg, modern) = config_file_arg(&args)?;
     let paths = match config_arg {
         Some(path) => AppPaths::from_config_file(path),
         None => AppPaths::discover()?,
     };
     let cwd = env::current_dir()?;
     let loaded = Config::load(&paths, &cwd)?;
-    run(AppContext {
+    let app = AppContext {
         paths,
         config: loaded.config,
-    })
-    .await
+    };
+    if modern {
+        wit_mcp::run_modern(app).await
+    } else {
+        run(app).await
+    }
 }

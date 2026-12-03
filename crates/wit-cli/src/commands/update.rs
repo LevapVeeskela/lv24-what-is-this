@@ -136,7 +136,7 @@ fn resolve_channel(flag: Option<&str>, config: &wit_core::Config) -> wit_core::R
 pub fn should_run_daily_check(command: &Command) -> bool {
     !matches!(
         command,
-        Command::Mcp
+        Command::Mcp { .. }
             | Command::Update(_)
             | Command::Menu { .. }
             | Command::Open { .. }
@@ -282,7 +282,8 @@ mod tests {
 
     #[test]
     fn daily_check_targets() {
-        assert!(!should_run_daily_check(&Command::Mcp));
+        assert!(!should_run_daily_check(&Command::Mcp { modern: false }));
+        assert!(!should_run_daily_check(&Command::Mcp { modern: true }));
         assert!(!should_run_daily_check(&Command::Providers {
             action: crate::cli::ProvidersAction::Discover
         }));

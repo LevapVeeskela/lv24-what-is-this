@@ -43,7 +43,7 @@ pub async fn dispatch(cli: &Cli) -> wit_core::Result<()> {
         }
         Command::Providers { action } => providers::run(action, cli).await,
         Command::Doctor { network } => doctor::run(cli, *network).await,
-        Command::Mcp => mcp::run(cli).await,
+        Command::Mcp { modern } => mcp::run(cli, *modern).await,
         Command::Menu { action } => menu::run(action, cli.config.as_deref()).await,
         Command::Completions { shell } => {
             use clap::CommandFactory as _;

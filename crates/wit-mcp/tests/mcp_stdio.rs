@@ -129,8 +129,15 @@ struct Session {
 
 /// Spawn `what-is-this-mcp --config <FILE>` with piped stdio.
 async fn spawn(config: &Path, cwd: &Path) -> Session {
+    spawn_with_mode(config, cwd, false).await
+}
+async fn spawn_with_mode(config: &Path, cwd: &Path, modern: bool) -> Session {
     let bin = env!("CARGO_BIN_EXE_what-is-this-mcp");
-    let mut child = Command::new(bin)
+    let mut command = Command::new(bin);
+    if modern {
+        command.arg("--modern");
+    }
+    let mut child = command
         .arg("--config")
         .arg(config)
         .current_dir(cwd)
@@ -1334,4 +1341,216 @@ async fn progress_is_token_scoped_monotonic_and_contains_no_private_data() {
     assert_eq!(updates.len(), 1);
     assert_eq!(updates[0]["params"]["progress"].as_f64(), Some(0.0));
     session.close().await;
+}
+
+fn modern_params(mut value: Value) -> Value {
+    value["_meta"] = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28",
+        "io.modelcontextprotocol/clientInfo":{"name":"wit-contract","version":"1.0"},
+        "io.modelcontextprotocol/clientCapabilities":{}});
+    value
+}
+
+#[tokio::test]
+async fn modern_stdio_server_discovers_and_preserves_tools() {
+    let fixture = Fixture::empty_config();
+    let mut legacy = spawn(&fixture.config, fixture.cwd()).await;
+    handshake(&mut legacy).await;
+    let legacy_list = legacy.request("tools/list", Some(json!({}))).await;
+    legacy.close().await;
+
+    let mut session = spawn_with_mode(&fixture.config, fixture.cwd(), true).await;
+    let discover = session
+        .request("server/discover", Some(modern_params(json!({}))))
+        .await;
+    assert_eq!(discover["result"]["resultType"], "complete", "{discover}");
+    assert_eq!(
+        discover["result"]["supportedVersions"],
+        json!(["2026-07-28"])
+    );
+    assert!(discover["result"]["capabilities"]["tools"].is_object());
+    assert!(
+        discover["result"]["capabilities"]
+            .get("extensions")
+            .is_none()
+    );
+    let list = session
+        .request("tools/list", Some(modern_params(json!({}))))
+        .await;
+    assert_eq!(list["result"]["resultType"], "complete", "{list}");
+    let mut modern = list["result"]["tools"].as_array().unwrap().clone();
+    let mut old = legacy_list["result"]["tools"].as_array().unwrap().clone();
+    modern.sort_by_key(|t| t["name"].as_str().unwrap().to_owned());
+    old.sort_by_key(|t| t["name"].as_str().unwrap().to_owned());
+    assert_eq!(modern, old);
+    let mut params =
+        modern_params(json!({"name":"wit_context_preview","arguments":{"paths":[fixture.target]}}));
+    params["_meta"]["progressToken"] = json!("modern-preview");
+    let result = session.request("tools/call", Some(params.clone())).await;
+    assert_eq!(result["result"]["resultType"], "complete", "{result}");
+    assert!(result["result"]["structuredContent"].is_object());
+    assert!(!result.to_string().contains(Fixture::MARKER));
+    assert_eq!(
+        session
+            .notifications
+            .iter()
+            .filter(|n| n["method"] == "notifications/progress"
+                && n["params"]["progressToken"] == "modern-preview")
+            .count(),
+        2
+    );
+    let missing = session.request("tools/list", Some(json!({}))).await;
+    assert!(missing.get("error").is_some(), "{missing}");
+    let mut unsupported = modern_params(json!({}));
+    unsupported["_meta"]["io.modelcontextprotocol/protocolVersion"] = json!("2099-01-01");
+    let wrong = session.request("tools/list", Some(unsupported)).await;
+    assert!(wrong.get("error").is_some(), "{wrong}");
+    params["requestState"] = json!("private opaque state");
+    let forged = session.request("tools/call", Some(params)).await;
+    assert!(forged.get("error").is_some(), "{forged}");
+    assert!(!forged.to_string().contains("private opaque state"));
+    let tasks = session
+        .request(
+            "tasks/get",
+            Some(modern_params(json!({"taskId":"not-negotiated"}))),
+        )
+        .await;
+    assert!(tasks.get("error").is_some(), "{tasks}");
+    let good = session
+        .request("tools/list", Some(modern_params(json!({}))))
+        .await;
+    assert_eq!(good["result"]["resultType"], "complete");
+    drop(session.stdin);
+    let status = timeout(READ_TIMEOUT, session.child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[tokio::test]
+async fn modern_only_refuses_legacy_initialize() {
+    let fixture = Fixture::empty_config();
+    let mut session = spawn_with_mode(&fixture.config, fixture.cwd(), true).await;
+    let result = session
+        .request(
+            "initialize",
+            Some(json!({"protocolVersion":"2025-11-25",
+        "capabilities":{},"clientInfo":{"name":"legacy","version":"1"}})),
+        )
+        .await;
+    assert!(result.get("error").is_some(), "{result}");
+    assert!(result.get("result").is_none());
+    session.close().await;
+}
+
+#[tokio::test]
+async fn modern_stdio_server_drops_oversized_frames_and_recovers() {
+    let fixture = Fixture::empty_config();
+    let mut session = spawn_with_mode(&fixture.config, fixture.cwd(), true).await;
+    session.write_raw(&"x".repeat(1024 * 1024 + 1)).await;
+    let discover = session
+        .request("server/discover", Some(modern_params(json!({}))))
+        .await;
+    assert_eq!(discover["result"]["resultType"], "complete", "{discover}");
+    session.close().await;
+}
+
+#[tokio::test]
+async fn modern_stdio_cancels_inflight_provider_call_without_late_result() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let fixture = Fixture::dead_provider(port);
+    let mut session = spawn_with_mode(&fixture.config, fixture.cwd(), true).await;
+    let discover = session
+        .request("server/discover", Some(modern_params(json!({}))))
+        .await;
+    assert_eq!(discover["result"]["resultType"], "complete");
+    let mut params = modern_params(
+        json!({"name":"wit_ask","arguments":{"paths":[fixture.target],"question":"fixture only"}}),
+    );
+    params["_meta"]["progressToken"] = json!("cancel-fixture");
+    session
+        .write_raw(
+            &json!({"jsonrpc":"2.0","id":"cancel-me","method":"tools/call","params":params})
+                .to_string(),
+        )
+        .await;
+    let (mut socket, _) = timeout(READ_TIMEOUT, listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    // Wait until an actual request has reached the isolated provider.
+    let mut bytes = [0u8; 8192];
+    let mut request = Vec::new();
+    use tokio::io::AsyncReadExt;
+    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = timeout(READ_TIMEOUT, socket.read(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0);
+        request.extend_from_slice(&bytes[..n]);
+        assert!(request.len() < 65536);
+    }
+    session.write_raw(&json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"cancel-me"}}).to_string()).await;
+    let list = session
+        .request("tools/list", Some(modern_params(json!({}))))
+        .await;
+    assert_eq!(list["result"]["resultType"], "complete");
+    // Cancellation must abort the provider stream; drain any buffered request bytes.
+    timeout(READ_TIMEOUT, async {
+        loop {
+            match socket.read(&mut bytes).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    })
+    .await
+    .expect("cancelled provider socket did not close");
+    let late = timeout(Duration::from_millis(250), session.stdout.next_line()).await;
+    assert!(late.is_err(), "unexpected post-cancel frame: {late:?}");
+    assert!(session.notifications.iter().all(|n| n["id"] != "cancel-me"));
+    assert!(
+        session
+            .notifications
+            .iter()
+            .all(|n| n["method"] != "notifications/progress" || n["params"]["progress"] != 2.0)
+    );
+    drop(session.stdin);
+    assert!(
+        timeout(READ_TIMEOUT, session.child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+}
+
+#[tokio::test]
+async fn modern_stdio_real_host_to_bundled_server() {
+    use wit_core::mcp_host::{Registry, call_selected_tool, list_tools};
+    let fixture = Fixture::empty_config();
+    let registry = Registry::parse(
+        &serde_json::to_vec(&json!({"version":1,"servers":{"wit":{
+            "enabled":true,"stdio_protocol":"stateless_2026",
+            "command":env!("CARGO_BIN_EXE_what-is-this-mcp"),
+            "args":["--modern","--config",fixture.config.to_str().unwrap()],
+            "cwd":fixture.cwd()
+        }}}))
+        .unwrap(),
+    )
+    .unwrap();
+    let tools = list_tools(&registry, "wit").await.unwrap();
+    assert_eq!(tools.len(), 4);
+    let tool = tools
+        .iter()
+        .find(|t| t.name == "wit_context_preview")
+        .unwrap();
+    let result = call_selected_tool(&registry, "wit", tool, json!({"paths":[fixture.target]}))
+        .await
+        .unwrap();
+    assert_eq!(result["resultType"], "complete");
+    assert!(result["structuredContent"].is_object());
+    assert!(!result.to_string().contains(Fixture::MARKER));
 }

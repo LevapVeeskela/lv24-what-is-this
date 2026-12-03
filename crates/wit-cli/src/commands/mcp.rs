@@ -12,15 +12,18 @@ use super::common;
 use crate::cli::Cli;
 
 /// Run `mcp`: load the layered config and serve the MCP server.
-pub async fn run(cli: &Cli) -> wit_core::Result<()> {
+pub async fn run(cli: &Cli, modern: bool) -> wit_core::Result<()> {
     let (paths, loaded) = common::load_config(cli)?;
     loaded.config.validate()?;
     let app = AppContext {
         paths,
         config: loaded.config,
     };
-    wit_mcp::run(app)
-        .await
-        .map_err(|err| wit_core::WitError::Provider(format!("mcp server error: {err}")))?;
+    let result = if modern {
+        wit_mcp::run_modern(app).await
+    } else {
+        wit_mcp::run(app).await
+    };
+    result.map_err(|err| wit_core::WitError::Provider(format!("mcp server error: {err}")))?;
     Ok(())
 }

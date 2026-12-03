@@ -2,7 +2,7 @@
 //! and `wit_context_preview`.
 //!
 //! [`run`] validates the config, then serves the tools with rmcp
-//! (`#[tool_router(server_handler)]`, `ServiceExt::serve(stdio())`,
+//! (`#[tool_router]` and `#[tool_handler]`, `ServiceExt::serve(stdio())`,
 //! `waiting()`). Stdout carries only JSON-RPC; diagnostics go to stderr via
 //! `tracing` (no subscriber is installed here, so events are dropped unless
 //! the embedding binary installs one on stderr).
@@ -12,11 +12,14 @@
 use std::sync::Arc;
 
 use rmcp::{
-    RoleServer, ServiceExt,
+    ErrorData, RoleServer, ServerHandler, ServiceExt,
     handler::server::wrapper::Parameters,
-    model::{CallToolResult, JsonObject, ProgressNotificationParam},
+    model::{
+        CallToolResult, InitializeRequestParams, InitializeResult, JsonObject,
+        ProgressNotificationParam, ProtocolVersion,
+    },
     service::RequestContext,
-    tool, tool_router,
+    tool, tool_handler, tool_router,
     transport::io::stdio,
 };
 use wit_core::{AppPaths, Config};
@@ -36,9 +39,10 @@ pub struct AppContext {
 #[derive(Debug, Clone)]
 struct WitMcp {
     app: Arc<AppContext>,
+    modern_only: bool,
 }
 
-#[tool_router(server_handler)]
+#[tool_router]
 impl WitMcp {
     /// Ask a question about the selected files or directories.
     #[tool(
@@ -121,7 +125,49 @@ impl WitMcp {
     }
 }
 
+#[tool_handler]
+impl ServerHandler for WitMcp {
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, ErrorData> {
+        if request.input_responses.is_some() || request.request_state.is_some() {
+            return Err(ErrorData::invalid_params(
+                "unexpected continuation for a complete-only tool",
+                None,
+            ));
+        }
+        let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        Self::tool_router().call(tcc).await
+    }
+    fn supported_protocol_versions(&self) -> std::borrow::Cow<'static, [ProtocolVersion]> {
+        if self.modern_only {
+            std::borrow::Cow::Owned(vec![ProtocolVersion::V_2026_07_28])
+        } else {
+            std::borrow::Cow::Borrowed(ProtocolVersion::KNOWN_VERSIONS)
+        }
+    }
+    async fn initialize(
+        &self,
+        request: InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<InitializeResult, ErrorData> {
+        if self.modern_only {
+            return Err(ErrorData::unsupported_protocol_version(
+                request.protocol_version,
+                &[ProtocolVersion::V_2026_07_28],
+            ));
+        }
+        context.peer.set_peer_info(request.clone());
+        self.negotiate_initialize(&request)
+    }
+}
+
 async fn progress(context: &RequestContext<RoleServer>, value: f64, total: f64, message: &str) {
+    if context.ct.is_cancelled() {
+        return;
+    }
     if let Some(token) = context.meta.get_progress_token() {
         // Progress is advisory and carries no paths, contents or model output.
         let _ = tokio::time::timeout(
@@ -195,12 +241,32 @@ fn structured(text: String) -> Result<CallToolResult, String> {
 /// Validates the config first (fail fast, before any JSON-RPC is written).
 /// Stdout carries only JSON-RPC; nothing else may be printed in this mode.
 pub async fn run(app: AppContext) -> anyhow::Result<()> {
+    run_with_mode(app, false).await
+}
+
+/// Explicit modern-only mode; the default preserves SDK dual-era negotiation.
+pub async fn run_modern(app: AppContext) -> anyhow::Result<()> {
+    run_with_mode(app, true).await
+}
+
+async fn run_with_mode(app: AppContext, modern_only: bool) -> anyhow::Result<()> {
     app.config
         .validate()
         .map_err(|err| anyhow::anyhow!("invalid config: {err}"))?;
-    let server = WitMcp { app: Arc::new(app) };
+    let server = WitMcp {
+        app: Arc::new(app),
+        modern_only,
+    };
+    let (read, write) = stdio();
+    let transport =
+        rmcp::transport::async_rw::AsyncRwTransport::<RoleServer, _, _>::new(read, write);
+    let transport = if modern_only {
+        transport.with_max_line_length(1024 * 1024)
+    } else {
+        transport
+    };
     let service = server
-        .serve(stdio())
+        .serve(transport)
         .await
         .map_err(|err| anyhow::anyhow!("mcp serve failed: {err}"))?;
     service

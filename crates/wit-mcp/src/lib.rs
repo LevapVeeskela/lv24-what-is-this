@@ -11,4 +11,4 @@ mod server;
 pub use search::run_search;
 mod tools;
 
-pub use server::{AppContext, run};
+pub use server::{AppContext, run, run_modern};
