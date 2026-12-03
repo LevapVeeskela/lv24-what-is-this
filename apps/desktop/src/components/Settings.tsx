@@ -4,9 +4,11 @@
 
 import { useEffect, useState } from "react";
 import type { Translate } from "./Header";
+import { LoadingBlock } from "./Skeleton";
 import type { AppStateDto, ModelInfoDto, ProviderDto } from "../api/state";
 import { listModels } from "../api/chat";
 import {
+  discoverLocalProviders,
   installMenu,
   previewModels,
   removeProvider,
@@ -17,7 +19,9 @@ import {
   testProvider,
   uninstallMenu,
 } from "../api/settings";
-import type { ProviderInput } from "../api/settings";
+import type { DiscoveredProvider, ProviderInput } from "../api/settings";
+import { applyUpdate, checkForUpdates } from "../api/update";
+import type { UpdateCheckDto } from "../api/update";
 import {
   formatHeaders,
   isValidBaseUrl,
@@ -25,6 +29,15 @@ import {
   parseExtraIgnore,
   parseHeaders,
 } from "../api/validation";
+
+const DISCOVERY_STATUS_KEYS = {
+  available: "settings.discoveryAvailable",
+  empty: "settings.discoveryEmpty",
+  auth_required: "settings.discoveryAuth",
+  unreachable: "settings.discoveryUnreachable",
+  invalid_response: "settings.discoveryInvalid",
+  http_error: "settings.discoveryHttp",
+} as const satisfies Record<DiscoveredProvider["status"], Parameters<Translate>[0]>;
 
 interface SettingsProps {
   t: Translate;
@@ -122,6 +135,9 @@ export function Settings({ t, dto, onState, onClose }: SettingsProps) {
   const [formError, setFormError] = useState<string | null>(null);
   const [testState, setTestState] = useState<Record<string, string>>({});
   const [models, setModels] = useState<ModelInfoDto[]>([]);
+  const [discovered, setDiscovered] = useState<DiscoveredProvider[] | null>(null);
+  const [discoveryBusy, setDiscoveryBusy] = useState(false);
+  const [discoveryFailed, setDiscoveryFailed] = useState(false);
   const [form, setForm] = useState(() => settingsForm(dto));
   const [savedNote, setSavedNote] = useState<string | null>(null);
   // Explicit top-level menu opt-in: unchecked installs the registry fallback.
@@ -131,6 +147,11 @@ export function Settings({ t, dto, onState, onClose }: SettingsProps) {
   const [keychainIssue, setKeychainIssue] = useState<"write" | "clear" | null>(null);
   // Post-delete note about the keychain entry that is not removed.
   const [providerNote, setProviderNote] = useState<string | null>(null);
+  // Explicit update check (Settings action); the result is local to this view.
+  const [updateCheck, setUpdateCheck] = useState<UpdateCheckDto | null>(null);
+  const [updateBusy, setUpdateBusy] = useState(false);
+  const [updateApply, setUpdateApply] = useState<"idle" | "applying" | "restarting">("idle");
+  const [updateError, setUpdateError] = useState<string | null>(null);
 
   useEffect(() => {
     setForm(settingsForm(dto));
@@ -218,6 +239,32 @@ export function Settings({ t, dto, onState, onClose }: SettingsProps) {
     setFormError(null);
     setKeychainIssue(null);
     setProviderNote(null);
+  }
+
+  /** Explicit "Check for updates": bounded in the backend, failures are
+   * rendered inline and never close Settings. */
+  function runUpdateCheck(): void {
+    setUpdateBusy(true);
+    setUpdateCheck(null);
+    setUpdateError(null);
+    void checkForUpdates()
+      .then((result) => setUpdateCheck(result))
+      .catch((err: unknown) =>
+        setUpdateError(err instanceof Error ? err.message : String(err)),
+      )
+      .finally(() => setUpdateBusy(false));
+  }
+
+  /** Stage the GUI archive and hand off to the helper; the app then exits. */
+  function runUpdateApply(): void {
+    setUpdateApply("applying");
+    setUpdateError(null);
+    void applyUpdate()
+      .then(() => setUpdateApply("restarting"))
+      .catch((err: unknown) => {
+        setUpdateApply("idle");
+        setUpdateError(err instanceof Error ? err.message : String(err));
+      });
   }
 
   function editorInput(): ProviderInput | null {
@@ -359,8 +406,8 @@ export function Settings({ t, dto, onState, onClose }: SettingsProps) {
               {p.kind} · {p.model}
               {p.local ? " · local" : ""}
             </span>
-            <span className={`key-badge ${p.hasKey ? "key-ok" : "key-missing"}`}>
-              {p.hasKey ? t("settings.keyPresent") : t("settings.keyMissing")}
+            <span className={`key-badge ${p.apiKeySource === "none" || p.hasKey ? "key-ok" : "key-missing"}`}>
+              {p.apiKeySource === "none" ? t("settings.keyNotRequired") : p.hasKey ? t("settings.keyPresent") : t("settings.keyMissing")}
             </span>
             {defaultProvider === p.id && (
               <span className="default-badge">{t("settings.isDefault")}</span>
@@ -432,6 +479,66 @@ export function Settings({ t, dto, onState, onClose }: SettingsProps) {
       <button type="button" disabled={busy || !writable} onClick={startAdd}>
         {t("common.add")}
       </button>
+
+      <div className="local-discovery">
+        <button
+          type="button"
+          disabled={discoveryBusy || busy}
+          onClick={() => {
+            setDiscoveryBusy(true);
+            setDiscoveryFailed(false);
+            setDiscovered(null);
+            void discoverLocalProviders()
+              .then(setDiscovered)
+              .catch(() => setDiscoveryFailed(true))
+              .finally(() => setDiscoveryBusy(false));
+          }}
+        >
+          {t(discoveryBusy ? "settings.discovering" : "settings.discoverLocal")}
+        </button>
+        {discoveryBusy && <LoadingBlock label={t("settings.discoveryProgress")} lines={4} />}
+        {discoveryFailed && <p role="alert">{t("settings.discoveryFailed")}</p>}
+        {discovered !== null && (
+          <div>
+            <p role="status">{t("settings.discoveryHint")}</p>
+            <ul className="provider-list">
+              {discovered.map((item) => (
+                <li key={item.id}>
+                  <span>{item.label} · {item.baseUrl}</span>{" "}
+                  <span>{t(DISCOVERY_STATUS_KEYS[item.status])}</span>{" "}
+                  {item.status === "available" && (
+                    <>
+                      <span>{t("settings.discoveryModels", { count: item.models.length })}</span>{" "}
+                      <button
+                        type="button"
+                        disabled={busy || !writable || editing !== null ||
+                          dto.providers.some((provider) => provider.id === item.id) ||
+                          providers.some((provider) => provider.id === item.id)}
+                        onClick={() => {
+                          startAdd();
+                          setEditing({
+                            ...blankEditor(),
+                            id: item.id,
+                            label: item.label,
+                            baseUrl: item.baseUrl,
+                            model: item.models[0] ?? "",
+                            contextWindow: String(item.contextWindow),
+                            maxOutputTokens: String(item.maxOutputTokens),
+                            setAsDefault: providers.length === 0,
+                          });
+                          setModels(item.models.map((id) => ({ id, reasoningEfforts: [] })));
+                        }}
+                      >
+                        {t("settings.discoveryConfigure")}
+                      </button>
+                    </>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </div>
 
       {editing !== null && (
         <form
@@ -794,6 +901,67 @@ export function Settings({ t, dto, onState, onClose }: SettingsProps) {
         >
           {t("settings.uninstallMenu")}
         </button>
+      </div>
+      <h3>{t("update.section")}</h3>
+      <p className="update-current" data-testid="settings-update-current">
+        {t("update.current", { version: dto.version })}
+      </p>
+      {updateCheck !== null && updateCheck.available !== null && (
+        <p className="update-result" role="status" data-testid="settings-update-status">
+          {t("update.available", {
+            version: updateCheck.available.version,
+            channel: updateCheck.available.channel,
+          })}
+        </p>
+      )}
+      {updateCheck !== null &&
+        updateCheck.available === null &&
+        updateCheck.error !== null && (
+          <p className="inline-error" role="alert" data-testid="settings-update-status">
+            {t("update.checkFailed", { message: updateCheck.error })}
+          </p>
+        )}
+      {updateCheck !== null &&
+        updateCheck.available === null &&
+        updateCheck.error === null && (
+          <p className="update-result" role="status" data-testid="settings-update-status">
+            {t("update.upToDate", { version: updateCheck.current })}
+          </p>
+        )}
+      {updateApply === "applying" && (
+        <p className="update-result" role="status" data-testid="settings-update-status">
+          {t("update.applying")}
+        </p>
+      )}
+      {updateApply === "restarting" && (
+        <p className="update-result" role="status" data-testid="settings-update-status">
+          {t("update.restarting")}
+        </p>
+      )}
+      {updateError !== null && (
+        <p className="inline-error" role="alert" data-testid="settings-update-status">
+          {t("update.applyFailed", { message: updateError })}
+        </p>
+      )}
+      <div className="form-row">
+        <button
+          type="button"
+          disabled={updateBusy || updateApply !== "idle"}
+          onClick={runUpdateCheck}
+          data-testid="settings-update-check"
+        >
+          {updateBusy ? t("update.checking") : t("update.check")}
+        </button>
+        {updateCheck !== null && updateCheck.available !== null && (
+          <button
+            type="button"
+            disabled={updateApply !== "idle"}
+            onClick={runUpdateApply}
+            data-testid="settings-update-install"
+          >
+            {t("update.install")}
+          </button>
+        )}
       </div>
       {formError !== null && (
         <p className="inline-error" role="alert">

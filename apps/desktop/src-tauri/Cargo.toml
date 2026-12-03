@@ -24,6 +24,7 @@ toml.workspace = true
 wit-contract.workspace = true
 wit-core.workspace = true
 wit-shell.workspace = true
+wit-update.workspace = true
 # Pre-write merged-config validation uses a scratch config home.
 tempfile.workspace = true
 
@@ -36,3 +37,6 @@ workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+base64.workspace = true
+ed25519-dalek.workspace = true
+wiremock.workspace = true

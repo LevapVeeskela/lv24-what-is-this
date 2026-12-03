@@ -1,12 +1,14 @@
 // Stages release binaries for `tauri build` (NSIS bundle resources).
 //
-// Copies `target/release/{what-is-this.exe,what-is-this-mcp.exe,wit-menu-open.exe,
-// wit_menu.dll}` into `src-tauri/resources/` (renaming the DLL to
-// `WhatIsThis.Menu.dll`). The windowed `wit-menu-open.exe` launcher is the
-// registry-fallback command target, so the shipped layout never flashes a
-// console. Fails loudly when a binary is missing so a bundle can never
-// silently ship the empty placeholders that `build.rs` leaves for clean-clone
-// `cargo test`/`cargo build` runs.
+// Copies `target/release/{what-is-this.exe,what-is-this-mcp.exe,
+// wit-update-helper.exe,wit-menu-open.exe,wit_menu.dll}` into
+// `src-tauri/resources/` (renaming the DLL to `WhatIsThis.Menu.dll`). The
+// detached `wit-update-helper.exe` is the Windows locked-file retry helper the
+// updater spawns from the install dir. The windowed `wit-menu-open.exe`
+// launcher is the registry-fallback command target, so the shipped layout
+// never flashes a console. Fails loudly when a binary is missing so a bundle
+// can never silently ship the empty placeholders that `build.rs` leaves for
+// clean-clone `cargo test`/`cargo build` runs.
 //
 // `--check-config` (for CI, no binaries needed): verifies every
 // `resources/*` entry in `tauri.conf.json` maps to a file this script
@@ -26,6 +28,7 @@ const destDir = join(desktopDir, "src-tauri", "resources");
 const FILES = [
   ["what-is-this.exe", "what-is-this.exe"],
   ["what-is-this-mcp.exe", "what-is-this-mcp.exe"],
+  ["wit-update-helper.exe", "wit-update-helper.exe"],
   ["wit-menu-open.exe", "wit-menu-open.exe"],
   ["wit_menu.dll", "WhatIsThis.Menu.dll"],
 ];
@@ -81,7 +84,7 @@ function stage() {
     for (const name of missing) {
       console.error(`  target/release/${name}`);
     }
-    console.error("build them first: cargo build --release -p wit-cli -p wit-mcp -p wit-menu");
+    console.error("build them first: cargo build --release -p wit-cli -p wit-mcp -p wit-menu -p wit-update");
     process.exit(1);
   }
   mkdirSync(destDir, { recursive: true });

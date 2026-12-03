@@ -429,11 +429,15 @@ No tray in v1.
 - If the selected provider has no key, the chat opens with an inline error and a Settings
   shortcut instead of failing silently; the menu item stays disabled for that provider.
 - Settings: providers (add/edit/remove/test/key state), default provider and model, context
-  budgets, ignore list, locale, theme, menu registration status, updates (channel, check now,
-  install, rollback).
-- An update banner appears when a newer signed release is available (checked at most once per
-  24 h, shared state with the CLI); Install downloads, verifies, applies and restarts. Locale
-  changes apply live to the UI and the context menu.
+  budgets, ignore list, locale, theme, menu registration status, updates (channel, status,
+  check now, install).
+- An update banner appears when a newer signed release is available (checked at launch, at
+  most once per 24 h, shared state with the CLI; `[update] check = false` and truthy
+  `WIT_NO_UPDATE` suppress it). **Install and restart** downloads the `gui` asset, verifies it,
+  hands the staged archive to the detached helper and exits; on success the helper applies the
+  bundle and relaunches the app. A failed apply leaves the current build in place; failures
+  before handoff are reported in the app, and a helper failure is written to `apply.log` next to
+  the installed binaries. Locale changes apply live to the UI and the context menu.
 - First run: wizard (preset → base URL → key → fetch models → default model → menu install).
 - Errors are shown inline with the provider's HTTP status and message; no secrets in errors.
 
@@ -467,53 +471,75 @@ No privileged components.
 ## 12. Auto-update
 
 The updater mirrors `lv24-brain`'s (`internal/update`): the same signed-manifest, staging,
-atomic-apply and rollback model, ported to Rust and shared by the CLI, the MCP binary and the GUI.
+atomic-apply and rollback model, ported to Rust and shared by the CLI and the GUI (the MCP
+binary ships inside both archives).
 
 - **Channels:** `stable` (default) and `beta`; `[update] channel`, `update --channel beta`.
   Release selection is by semantic version, never upload time.
 - **Source:** GitHub Releases of the public repository. Each release carries `release.json` and
   `release.json.sig` next to the assets.
 - **Assets:** each manifest entry is `{kind, os, arch, name, url, sha256}` with `kind` one of
-  `cli` (CLI + MCP archive), `gui` (zip with `WhatIsThis.exe`, `WhatIsThis.Menu.dll` and the CLI
-  binaries) or `msix` (signed sparse identity package; Windows only, optional until a certificate
-  exists). Only `https://` URLs; manifest and response sizes capped; downloads capped at 256 MiB.
+  `cli` (CLI + MCP archive), `gui` (flat Windows zip with `WhatIsThis.exe`,
+  `WhatIsThis.Menu.dll`, `what-is-this.exe`, `what-is-this-mcp.exe`,
+  `wit-menu-open.exe` and `wit-update-helper.exe`; `GUI_ASSET_FILES` is the required set) or
+  `msix` (signed sparse identity package; Windows only, optional until a certificate exists).
+  The updater selects `gui` for the desktop app (`Updater::with_asset_kind` with
+  `AssetKind::Gui`) and `cli` for a CLI-only install. Only `https://` URLs; manifest and
+  response sizes capped; downloads capped at 256 MiB.
 - **Manifest:** `version`, `channel`, `min_config_version`, `published_at`, `assets`. The
   version must equal the Git tag and the channel must match the GitHub prerelease flag.
 - **Signature:** Ed25519 over `lv24-what-is-this release manifest v1\n` + the exact
   `release.json` bytes. Public keys are embedded in the binary (`trustedReleaseKeys`); several
-  keys allow rotation. Unsigned, untrusted-key or tampered releases are skipped; a build with no
-  embedded key refuses to update. Verification is a `cargo run -p wit-release-tools -- sign`
+  keys allow rotation. Unsigned, untrusted-key or tampered releases are never applied; a newer
+  broken release is an error even when an older valid one exists, and a build with no embedded key
+  refuses to update. Verification is a `cargo run -p wit-release-tools -- sign`
   maintainer step with an offline key, stored as the `WIT_RELEASE_SIGNING_KEY` Actions secret.
 - **Staging:** `%LOCALAPPDATA%\LV24\WhatIsThis\updates` on Windows,
   `~/Library/Caches/by.lv24.what-is-this/updates` on macOS,
-  `$XDG_CACHE_HOME/what-is-this/updates` on Linux; override `WIT_UPDATE_DIR`. Only the applied
-  artifact is kept after a successful update.
+  `$XDG_CACHE_HOME/what-is-this/updates` on Linux; override `WIT_UPDATE_DIR`. The CLI prunes
+  older staged versions after a successful apply; the desktop path leaves the staged archive in
+  place for retry/diagnostics.
 - **Apply:** verify SHA-256 from the signed manifest, stage, then replace atomically. Previous
   files stay next to the executable (`WhatIsThis.exe.previous`, `WhatIsThis.Menu.dll.previous`,
   `what-is-this.exe.previous`). On Windows a running image cannot be overwritten but can be
-  renamed: rename the current file, move the new one into place at once, and let a detached helper
-  retry for up to 120 s if a long-lived process (MCP server, surrogate) holds the file. Failed
-  replacement leaves the current build untouched.
-- **MSIX after update:** once binaries are replaced, the updater re-registers the signed sparse
-  package from the `msix` asset with `Add-AppxPackage -ExternalLocation` (package version is
-  bumped per release; identity and CLSID stay stable). A missing or unsigned MSIX is a warning,
-  not a failed update; the registry fallback and binaries stay current regardless.
-- **Rollback:** `what-is-this update --rollback` restores the `.previous` files (and re-registers
-  the previous MSIX when available), keeping the copy for retries.
+  renamed: rename the current file, move the new one into place at once, and let the detached
+  `wit-update-helper.exe` retry for up to 120 s if a long-lived process (MCP server, Explorer
+  surrogate, the GUI itself) holds the file. For a desktop install the app stages the archive
+  and exits; the helper retries the apply while that process exits, then applies the bundle,
+  refreshes the registry fallback (`menu install --no-top-level`) and relaunches the GUI on
+  success. A failed or
+  timed-out replacement is rolled back: the current build stays in place, no file from the new
+  release remains installed, the failure is written to `apply.log` next to the installed
+  binaries and the GUI is not relaunched.
+- **MSIX after update:** not part of this release. The updater ships binaries only and does not
+  re-register a signed sparse package after an update; `Add-AppxPackage -ExternalLocation`
+  re-registration waits on the owner's code-signing certificate. A missing `msix` asset is not
+  a failed update; the registry fallback and binaries stay current.
+- **Rollback:** `what-is-this update --rollback` restores the `.previous` files, keeping the copy
+  for retries. A signed MSIX is neither rolled back nor re-registered.
 - **Checks:** `update --check` reports only; `update --yes` downloads, verifies and applies;
   plain `update` behaves like `--check`. The CLI runs a daily **notify-only** check before
   ordinary commands (never for `mcp`, `help`, `version`, `update`): at most one GitHub lookup per
   24 h, 3 s timeout, single-flight lock shared with the GUI, 30 min backoff after a failure,
   state in `last-check.json`; it never changes the exit code. The GUI checks at launch under the
-  same lock and shows the banner from §10.
+  same lock, shows the banner from §10, applies the `gui` asset on **Install and restart** and
+  relaunches the app.
+- **Config compatibility:** `min_config_version` names the config schema the release expects. It
+  is a hard gate: a release that expects a newer schema than the running build supports is
+  refused before download/staging (`update --yes` exits `3`, the GUI refuses at staging with a
+  message naming both versions). The updater never rewrites `config.toml`.
 - **Opt-out:** truthy `WIT_NO_UPDATE` (`1`, `true`, `yes`, `on`) and `[update] check = false`
-  suppress the background check; an explicit `update` still runs. GitHub rate limit: token from
+  suppress the CLI daily check and the desktop launch check; an explicit `update` still runs.
+  GitHub rate limit: token from
   `WIT_GITHUB_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN` or the `github/token` keychain entry, resolved
   only for API calls and never sent to asset downloads.
-- **Release pipeline:** `.github/workflows/release.yml` runs on `v*` tags, builds the per-OS/arch
-  assets, writes `checksums.txt`, generates and signs `release.json`, and publishes an immutable
-  release. Only free GitHub-hosted runners and Releases storage are used. No server component
-  exists, so there is no server auto-update.
+- **Release pipeline:** `.github/workflows/release.yml` runs on `v*` tags, checks that the tag
+  equals the workspace `Cargo.toml` version and the desktop `tauri.conf.json` version (a
+  mismatch fails before building, so a mistag cannot produce a permanent update loop), builds
+  the per-OS/arch `cli` archives and the Windows `gui` bundle,
+  writes `checksums.txt`, generates and signs a `release.json` carrying both kinds, and publishes
+  an immutable release. Only free GitHub-hosted runners and Releases storage are used. No server
+  component exists, so there is no server auto-update.
 
 ## 13. Security and dependency policy
 
@@ -603,7 +629,8 @@ atomic-apply and rollback model, ported to Rust and shared by the CLI, the MCP b
 - Model lists cached for 24 h; the menu label never does network IO.
 - Signed auto-update mirrors lv24-brain: GitHub Releases, Ed25519-signed `release.json`,
   stable/beta channels, staged apply, rollback, daily notify-only check, `WIT_NO_UPDATE`
-  opt-out, MSIX re-registered after an update.
+  opt-out, `cli` and `gui` assets. Signed MSIX re-registration after an update is deferred
+  until a code-signing certificate exists.
 - No chat persistence and no telemetry in v1.
 - Windows v1, macOS and Linux in later phases; Tauri NSIS per-user installer.
 - UI and menu locales en, ru, zh-CN in v1 (keyed i18n, OS detection + override); English docs
@@ -639,3 +666,275 @@ atomic-apply and rollback model, ported to Rust and shared by the CLI, the MCP b
 - CI workflow syntax and caching.
 - The Windows file-swap helper, MSIX re-registration ordering and release-asset naming.
 - The exact i18n key set and the zh-CN wording (native review is out of scope for v1).
+
+
+## Wave 5 incremental extensions
+
+### Context cancellation (5A)
+Context walking and assembly accept an optional cooperative cancellation check.
+Existing non-cancellable entry points preserve their behavior. Cancellation is
+checked before I/O, between directory entries and file reads, during accounting
+and before returning a bundle. A cancelled operation returns a context-class
+error, never a partial success. A currently blocked OS syscall may still finish.
+MCP jobs cancelled by dropping the tool future signal the worker; the blocking
+permit remains held until the worker exits. Desktop assembly observes the
+session epoch, so superseded selections stop consuming filesystem resources.
+
+### Opt-in path relevance (5B)
+CLI ask accepts --relevant; MCP wit_ask accepts optional relevant (default
+false). A deterministic local heuristic prioritizes directly selected files,
+then case-insensitive question-term matches in the filename and relative path.
+It uses only classified path metadata, not file contents or external embeddings.
+Terms are bounded; ties retain walk order. Unmatched files are not dropped.
+Existing skip rules, caps and per-file accounting remain authoritative. Default
+ordering and machine output schemas remain unchanged. Relevance is a heuristic,
+not a guarantee of semantic retrieval.
+
+### Offline CLI context preview (5E)
+The context preview command accepts selected paths and an optional question
+for relevance ordering. It uses the same walker and assembler as ask without
+resolving keys or making network calls; optional provider selects the model
+window, otherwise the configured context byte/token caps apply. Output is one
+JSON object with files, tree, total_bytes, estimated_tokens and truncated;
+never file bodies. Invalid inputs follow the existing CLI exit-code contract.
+
+### Safe model-list retry (5D)
+Only idempotent model-list GET requests may be retried automatically, at most
+once, on HTTP 429/502/503/504 or a connection failure. Backoff is bounded
+(250 ms default, Retry-After delta-seconds up to 2 s; longer or unsupported
+Retry-After is returned without retry). All chat POST requests remain single
+attempt: there is no automatic duplicate generation or cross-provider fallback.
+
+
+### Wave 5 local discovery (5C) and model search (5G)
+Explicit CLI providers discover and desktop Settings discovery probe exactly the
+four local presets (LM Studio, Ollama, vLLM, llama.cpp) concurrently using GET
+/v1/models. No credentials, proxy, redirects, remote addresses, cache writes or
+config mutation. A 2-second per-probe total deadline and 1 MiB strict response
+cap apply. Status distinguishes available, empty, auth_required, unreachable,
+invalid_response and http_error; model ids are sorted/deduplicated and validated.
+A reachable compatible endpoint does not establish the server's actual product
+identity or chat capability. Settings can prefill an unsaved new provider only
+when no merged provider has that id; explicit Save remains required.
+The chat model selector filters case-insensitively by id, retains the active
+model, and resets its search on provider changes.
+
+### Wave 5 history projection (5H)
+When a provider has a known context window, estimate all messages using
+ceil(UTF-8 bytes / 3) plus eight tokens per message, and reserve max_output_tokens
+plus 256 framing tokens. Retain leading system messages, latest user prompt,
+and the newest contiguous suffix of complete user/assistant turns that fits.
+An unfinished previous turn is not included. Never cut message bodies or
+mutate stored history merely to fit. Report omitted history messages to the
+desktop as a localized status. If the required system messages and latest
+prompt cannot fit, reject before storing/sending that prompt and advise
+reducing context or question size. Unknown window preserves previous behavior.
+The estimate is not a model-specific tokenizer and cannot guarantee acceptance.
+
+
+### Wave 5 indexed root attribution (5A)
+For ordinary relative paths, index normalized selected roots once and examine
+only lexical ancestors of each file. Preserve the previous exact-match over
+containment rule, most-specific root, first-root tie breaking, and input order.
+Use the reference scan for unusual relative path components and Windows
+verbatim paths, where joining semantics may differ. The index contains only
+path metadata, is rebuilt on every call and never caches file contents.
+
+
+### Wave 5 bounded file classification and cache safety (5A)
+Directory enumeration and ignore pruning retain the existing sequential walker.
+File classification uses batches of at most 128 candidates, with at most four
+participants (including the caller) per batch and three auxiliary workers
+process-wide. Small batches and busy worker pools fall back to sequential
+classification. Results retain enumeration order before the existing sort and
+canonical deduplication. Cancellation is checked before and after each batch;
+an in-progress bounded batch must join before returning. Existing secret,
+symlink and regular-file checks remain in the classification and read paths.
+The compiled extra-ignore matcher may be cached in a single process-local
+slot keyed by the exact glob vector; secret globs are immutable. No persistent
+file-content or mtime-only classification cache is introduced.
+
+### Wave 5 desktop context editing (5G)
+A local context edit accepts the expected current paths and context revision
+plus a replacement selection of absolute files/directories/symlinks, bounded
+by the launch path count, length and serialized-size caps. It prepares a new
+bundle without modifying the old one, then atomically commits only if its
+reserved epoch and configuration are still current. Failed or superseded
+edits leave the prior context and history intact. Successful edits (including
+refresh with unchanged paths) reset the conversation; an empty selection
+clears context. The UI supports OS drag-and-drop, individual root removal,
+clear and explicit refresh, and disables chat/provider changes during edits.
+No file bodies cross IPC. Editing or refreshing is a local action, not an
+automatic model request. The prepared bundle is a deliberate session snapshot,
+not a live filesystem cache. Changes to context or provider configuration
+invalidate stored bundles before their next use.
+
+
+### Wave 5 network and input hardening (5D/5I)
+Locality is determined by the parsed HTTP(S) URL host, not string splitting.
+All three provider clients disable automatic system proxies for loopback
+endpoints; remote endpoints retain normal proxy behavior. Model cache writes
+try to acquire the interprocess lock for at most 500 ms, then return the
+fresh response without caching on contention. Ask/chat questions must be nonblank
+and at most 64 KiB UTF-8 on CLI, MCP and desktop, before expensive work.
+CLI/MCP one-shot requests also validate the full estimated input against a
+known provider window with the same framing/output reserve as desktop.
+This remains an estimate, not exact model-specific tokenization.
+
+### Wave 5 NDJSON and structured MCP results (5E/5F)
+CLI ask --ndjson conflicts with --json. Stdout is exclusively newline-
+delimited JSON, version 1, with a start record (provider/model/context
+summary), ordered delta records (answer text only) and one done record
+(usage) after successful provider completion. A failure after start leaves
+a partial stream with no done; stderr and exit code report failure.
+Every record is flushed, no full answer is repeated at completion, and
+provider reasoning never appears. Existing plain and JSON output unchanged.
+MCP ask and context preview expose the same successful JSON object as both
+structuredContent and the existing single text block. Existing list arrays
+remain text-only for compatibility. Tool errors remain tool-level errors.
+
+
+### Wave 5 verified prefix index and hybrid lexical relevance (5A/5B)
+Opt-in content relevance ranks path matches plus query-token overlap in the
+first 8192 current bytes of at most 256 eligible text files, ordered by
+path relevance before scanning. Directly selected text remains highest
+priority. No network embeddings, no semantic-similarity claim. Inspect no
+skipped file, recheck current name/secret/symlink/size policy before opening,
+and reject binary prefixes. Cache only SHA-256 prefix digests and at most
+512 process-keyed token hashes per entry in a bounded, single-snapshot
+in-memory index. Cache hits require freshly read identical prefix bytes;
+changed, deleted, renamed or excluded entries are not carried forward.
+No body persistence and no reuse of classification or final prompt bytes.
+Cancellation leaves the original walk and index unchanged. Default and
+existing path-only relevance stay unchanged. CLI --content-relevant and
+MCP content_relevant are explicit and mutually exclusive with path-only
+relevance. CLI preview --content-relevant requires a question.
+
+### Wave 5 safer regular-file opens (5I)
+Use nonblocking regular-file open on Unix, with O_NOFOLLOW for the final
+component when symlinks are disabled. On Windows, use OPEN_REPARSE_POINT
+when symlinks are disabled and reject reparse handles. Verify the opened
+handle is a regular file before sniff/read. This reduces final-component
+replacement risk and FIFO blocking, but does not make ancestor resolution
+or concurrent file writes race-free.
+
+
+### Wave 5 MCP schemas and progress (5F)
+The successful object-shaped ask and preview results publish outputSchema
+covering their actual properties and file status representation. Preserve
+legacy text and structuredContent equality. When a caller supplies
+_meta.progressToken, report monotonic progress for starting, context
+prepared (ask only), and successful completion. No progress notifications
+without a token, no private paths, file text, answer or key in notifications.
+Progress delivery failures do not fail the tool. A cancelled call drops its
+ongoing work; no success completion on error or cancellation.
+
+
+### Wave 5 CLI shell completion (5E)
+The offline completions subcommand writes a static completion script for
+the chosen shell (bash, elvish, fish, powershell, zsh) to stdout from the
+same clap command graph used by the parser. No configuration, keys, update
+check, shell-profile changes or network access at runtime.
+
+
+### Wave 5 provider cache identity and interactive CLI (5D/5E)
+Model-list entries bind to the adapter kind, exact base URL, configured key
+source and presence of a resolved key. Unscoped legacy entries are misses;
+do not fall back to another endpoint on failure. Custom-header providers
+bypass this cache because header values may be credentials. No credential
+value or credential-derived hash is persisted. A key rotation at an unchanged
+source requires explicit refresh. An interactive chat command reads bounded
+UTF-8 lines from stdin, reuses one provider client and prepared context, and
+projects complete prior turns into the existing estimated budget. The local
+commands :reset and :quit do not contact a model. No automatic chat retries
+or persistence. History retention is bounded independently of window size.
+
+
+### Wave 5 extended verified content index (5A/5B)
+Supersedes the earlier 8192-byte prefix cap: scan up to 128 KiB per eligible
+file, bounded by the configured file cap and 8 MiB aggregate read budget,
+and at most 256 attempted files. Index up to 2048 distinct keyed term
+hashes per file; duplicates do not exhaust the cap. Reuse immutable index
+entries by reference after digest verification. Files beyond the scan or
+token limit retain path score; this remains local lexical retrieval, not
+an embedding model. Record measured cold-index versus reused-index cost
+without implying that file reads are avoided.
+
+
+### Wave 5 launch-request boundary (5I)
+Reject NUL paths and non-regular or final-component symlink/reparse launch
+request files before reading. Unix opens with O_NONBLOCK and O_NOFOLLOW;
+Windows opens with OPEN_REPARSE_POINT and validates the handle. Keep the
+existing serialized request cap. CLI/MCP selections also cap the aggregate
+encoded path bytes at 256 KiB before any per-path filesystem access.
+
+
+### Wave 5 ancestor file-open defense (5I)
+When follow_symlinks is false, Unix regular-file reads walk directory
+components with descriptor-relative openat and NOFOLLOW (including final
+open), so replacing an already-opened ancestor with a symlink cannot
+redirect the read. Reject parent traversal for this mode: lexical removal
+of a parent component may change the meaning of a symlink path. Windows
+opens ancestor directories with OPEN_REPARSE_POINT and BACKUP_SEMANTICS,
+rejects reparse points and holds handles without delete sharing while
+opening the final component. This narrows rename/reparse races but is not
+a Windows NT handle-relative traversal guarantee. The explicit follow mode
+continues to permit links. No unsafe code in product crates.
+
+
+### Wave 5 local inference utilities (5B/5H)
+An explicitly selected configured embedding provider must be OpenAI-compatible,
+keyless, headerless and use a literal IPv4/IPv6 loopback origin with /v1.
+The semantic mode requires secret filtering and no symlink following.
+Rerank at most 32 non-direct text candidates from the lexical order, each
+using up to 2048 freshly verified UTF-8 bytes. Embed question + candidates
+in one bounded /v1/embeddings request, validate indices/dimensions/finite
+nonzero vectors and combine cosine rank and lexical rank by reciprocal
+rank fusion (k=20; lexical weight 1, semantic weight 2). Preserve direct selections and unranked slots.
+No automatic external embedding, credential, proxy, redirect, persistence
+or fallback on errors. Preview remains offline.
+
+Explicit local-tokenizer mode uses the same literal loopback constraints on
+the chat provider, requires a known context window and one listed model
+matching the selected model. For llama.cpp-compatible servers, apply the
+server chat template, then /tokenize with special tokens enabled, checking
+count plus output against the window before generation. This is a measured
+server tokenizer count, not a guarantee for a server that changes models,
+templates or hidden generation framing. Existing estimated budgets remain
+the default. Both utilities bound requests, responses and total deadlines.
+
+
+### Wave 5 extractive history compaction (5H)
+Opt-in CLI chat --compact-history projects full recent pairs first. When
+the estimated provider window leaves room, retain bounded, explicitly
+marked head/tail excerpts from up to eight otherwise omitted complete
+older pairs, preserving role and order. Never change the leading system
+messages, the newest question, stored history, or full retained turns.
+No model-generated summary, external calls, semantic-fidelity claim, or
+silent promotion of untrusted excerpts into the system role.
+
+Local-tokenizer mode also explicitly requests OpenAI stream usage via
+stream_options.include_usage. Do not add this field to default requests:
+strict compatible gateways may reject unknown fields. Never retry a POST.
+
+Launch-request cleanup also uses the verified parent boundary: unlinkat on
+Unix and pinned ancestor handles during Windows removal. A final entry
+replacement is not an identity guarantee; cleanup must not follow a
+symlinked ancestor to delete a foreign file.
+
+
+### Release stabilization: Windows path and UI boundaries
+Windows no-follow regular reads and request cleanup reject non-filesystem
+device namespaces, alternate data streams, ambiguous trailing dot/space
+components and named-pipe shares. Retain non-reparse ancestor handles with
+read-only sharing (no write/delete sharing), and recheck attributes on
+the pinned handles immediately before and after the final open. This is
+defense in depth, not NT handle-relative traversal: network redirectors,
+privileged mount changes and concurrent reparse metadata changes cannot
+be claimed race-free under the no-unsafe policy.
+
+Desktop keeps its existing workspace layout with localized quick prompts
+that fill but never send the composer, actual-operation loading skeletons,
+reduced-motion support, drag-enter feedback and constrained Markdown scroll
+regions. The resizable viewport must retain the full composer and header
+at narrow sizes in all supported locales.

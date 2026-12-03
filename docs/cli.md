@@ -1,7 +1,7 @@
 # CLI reference (`what-is-this`)
 
 Source of truth: `crates/wit-cli/src/cli.rs` and `crates/wit-cli/src/commands/`.
-Verified against `--help` output and the code at v0.1.0.
+Verified against `--help` output and the code at v0.1.1.
 
 Global option (every command): `--config <FILE>` — use this config file instead of
 discovery. Precedence: `--config <FILE>` > `WIT_CONFIG_DIR` (`<dir>/config.toml`,
@@ -311,16 +311,23 @@ what-is-this update [--check | --yes | --rollback] [--channel stable|beta]
   `current:`, `channel:`, then `update available: X (channel)` plus a hint to run
   `what-is-this update --yes`, or `up to date: X (channel)`. Exit `0` in both
   cases. A release newer than the running build that cannot be verified (no
-  `release.json`, unsigned, tampered, missing platform asset) is an error, not
-  "up to date", even when an older valid release exists.
+  `release.json`, unsigned, tampered, missing the `cli` asset for this platform)
+  is an error, not "up to date", even when an older valid release exists.
 - `--yes` downloads the platform CLI archive, verifies the SHA-256 from the
   signed manifest, unpacks it and atomically replaces the binaries next to the
   running executable. stdout adds `downloaded:`, one `applied:` line per file
   and `update applied: X (restart running instances to use it)`. The replaced
   files stay as `<name>.previous`.
+  The CLI applies this archive in-process; it does not spawn the desktop
+  `wit-update-helper.exe`. A file held by a long-lived process (for example a
+  running `what-is-this-mcp.exe`) can therefore fail the apply: the current
+  build is restored and the command exits `1` (local I/O). On a desktop install
+  use the app's update banner, which uses the detached helper and updates the
+  GUI bundle.
 - `--rollback` restores every `<name>.previous` file next to the running
-  executable and keeps the backups for retries. Works even in a build with no
-  embedded release key. It takes the same per-install `apply.lock` as `--yes`.
+  executable and keeps the backups for retries. It is local-only and does not
+  contact GitHub or verify a manifest. It takes the same per-install `apply.lock`
+  as `--yes`.
 - `--channel` overrides `[update] channel`. `--check`, `--yes` and
   `--rollback` are mutually exclusive (clap usage error, exit `2`).
 - Apply and rollback are serialised by `apply.lock` next to the installed
@@ -329,15 +336,15 @@ what-is-this update [--check | --yes | --rollback] [--channel stable|beta]
   `update: another update is already being applied in <install dir>`; a lock
   older than 6 hours is treated as abandoned and taken over once.
 - Exit codes: `3` for a missing/untrusted key, an invalid or tampered
-  manifest, a checksum mismatch, a missing platform asset, an unknown channel,
-  the per-install apply lock being held by another updater, or no `.previous`
-  files to roll back to; `4` for GitHub transport failures (offline, rate
-  limit, HTTP error); `1` for local I/O. A successful check that finds an
-  update (without `--yes`) still exits `0`.
-- This build embeds the placeholder `TRUSTED_RELEASE_KEYS = &[]`: until a
-  release key is embedded, every check refuses with
-  `update: this build has no trusted release keys; reinstall from a signed release`.
-  See `docs/release-signing.md`.
+  manifest, a checksum mismatch, a missing `cli` asset for this platform, an
+  unknown channel, a release that requires a newer config schema
+  (`min_config_version`) when applying, the per-install apply lock being held by
+  another updater, or no `.previous` files to roll back to; `4` for GitHub
+  transport failures (offline, rate limit, HTTP error); `1` for local I/O. A
+  successful check that finds an update (without `--yes`) still exits `0`.
+- This build embeds the release public key in `TRUSTED_RELEASE_KEYS`; checks
+  and applies trust only manifests signed by an embedded key. See
+  `docs/release-signing.md`.
 - The background check runs before ordinary commands (`setup`, `config`,
   `providers`, `doctor`, `ask`) at most once per 24 h, with a 3 s timeout, a
   30 min backoff after a failure, a single-flight lock shared with the GUI, and
@@ -361,3 +368,109 @@ reads:
 | `WIT_UPDATE_DIR` | Staging directory for updates (default: `%LOCALAPPDATA%\LV24\WhatIsThis\updates` on Windows, `~/Library/Caches/by.lv24.what-is-this/updates` on macOS, `$XDG_CACHE_HOME/what-is-this/updates` elsewhere). Holds `last-check.json`, the check lock and only the applied artifact; the `apply.lock` lives next to the installed binaries. |
 | `WIT_GITHUB_TOKEN` / `GITHUB_TOKEN` / `GH_TOKEN` | GitHub API token for update checks, in that order of precedence, then the `github/token` keychain entry. Never printed. |
 | `WIT_UPDATE_REPO` / `WIT_UPDATE_API_BASE` | Override the release repository / API root. **Test and maintainer seams**; plain HTTP is accepted only for loopback hosts. |
+
+## Offline context inspection (Wave 5)
+
+Inspect the actual per-file accounting before making a provider request:
+
+    what-is-this context preview ./src
+    what-is-this context preview --provider ollama -q "parser" ./src
+    what-is-this ask --relevant -q "Explain the parser" ./src
+
+Preview emits exactly one JSON object with files, tree, total_bytes,
+estimated_tokens and truncated. It does not resolve API keys or contact a
+provider, even when a provider is selected to apply its context window.
+The optional question ranks paths locally; the ask flag opts into the same
+ranking. Default ask behavior remains unchanged. Ranking is a filename/path
+heuristic, not semantic retrieval; all privacy filters and budgets still apply.
+
+
+## Local server discovery (Wave 5)
+
+    what-is-this providers discover
+
+Returns a JSON array for the built-in loopback endpoints (Ollama 11434,
+LM Studio 1234, vLLM 8000 and llama.cpp 8080). No configuration is loaded,
+no keys are resolved and no provider is created. All four probes use a
+two-second deadline, no proxies or redirects, and no chat requests. Status
+reports whether the model-list endpoint responded with a compatible list;
+it does not identify the server software or verify generation support.
+
+
+## Versioned NDJSON streaming
+
+    what-is-this ask --ndjson -q "Explain the parser" ./src
+
+Stdout contains a version 1 start record with provider/model/context
+metadata, ordered delta records containing answer text, and a done record
+with usage after a successful stream. Every record is flushed. The final
+record does not repeat the accumulated answer. Neither reasoning nor full
+file bodies are serialized as metadata. As with plain streaming, a provider
+can quote file contents in the generated answer.
+
+A failed stream exits nonzero and writes its diagnostic to stderr; if
+start/delta records were already emitted, they remain readable but there
+is no done record. --ndjson and --json are mutually exclusive. Offline
+context preview, local discovery and NDJSON skip the daily update notifier.
+Questions are nonblank and limited to 64 KiB UTF-8; a known provider
+window is checked against the complete estimated opening messages.
+
+
+## Local content relevance and shell completions
+
+    what-is-this ask --content-relevant -q "parser" ./src
+    what-is-this context preview --content-relevant -q "parser" ./src
+    what-is-this completions powershell
+    what-is-this completions bash
+
+Content relevance is opt-in, mutually exclusive with path-only ask
+--relevant. It combines path matches with local token overlap in bounded
+file prefixes, prioritizing directly selected files. Up to 256 candidates
+and up to 128 KiB per candidate are inspected, with an 8 MiB aggregate cap. The preview never emits file
+bodies; no embeddings or network service are used. Unscanned files retain
+path-only scores.
+
+The completion command emits a script for bash, elvish, fish, powershell,
+or zsh from the CLI grammar. It does not load config or contact a provider
+or update server. Review the generated script before adding it to your
+shell profile; the command does not install it automatically.
+
+
+## Interactive chat (in-memory)
+
+    what-is-this chat --provider lm-studio ./src
+
+Each UTF-8 input line is a question, with :reset clearing the transcript and
+:quit exiting. The selected context remains a snapshot until the process
+exits. Responses stream as plain text. Completed turns are retained up to
+64 turns and 4 MiB of history, then oldest pairs are evicted. Each request
+uses the existing estimated provider window and output reserve. One
+provider client is reused for all turns. Failures exit nonzero; no hidden
+retry, model fallback, transcript persistence or automatic update query.
+
+
+## Explicit local semantic and tokenizer modes
+
+    what-is-this ask --embedding-provider local-embedding -q "authentication" ./src
+    what-is-this ask --provider llama-cpp --local-tokenizer -q "Explain this" ./src
+    what-is-this chat --provider llama-cpp --local-tokenizer --compact-history ./src
+
+Embedding mode sends the question and bounded prefixes from up to 32
+non-direct candidate files to the explicitly selected configured embedding
+provider. It requires a keyless/headerless OpenAI-compatible literal
+loopback /v1 endpoint, secret filtering enabled and symlink following
+disabled. No cloud embeddings, proxies, redirects or automatic fallback.
+The selected embedding server is trusted with those excerpts; it can
+retain them independently of this application. Default preview stays offline.
+
+Local-tokenizer mode requires the selected chat provider to be keyless and
+headerless on literal loopback /v1, one matching listed model, known
+context window, and llama.cpp-compatible apply-template/tokenize endpoints.
+It checks measured server tokens plus output reserve before generation,
+and requests streaming usage. The initial file assembly still uses the
+existing estimate. Changing model/template or hidden server framing can
+change actual generation usage.
+
+Compact history is optional in chat; complete recent turns stay intact,
+older excerpts are marked, and the stored in-memory transcript is unchanged.
+With no known context window it does not compact.

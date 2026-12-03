@@ -319,3 +319,38 @@ fn read_request_from_dir_enforces_containment() {
     std::fs::write(&plain, serde_json::to_vec(&req).unwrap()).unwrap();
     assert!(read_request_from_dir(&plain, dir.path()).is_err());
 }
+
+#[test]
+fn invalid_launch_path_and_directory_request_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut req = LaunchRequest {
+        version: 1,
+        provider: None,
+        paths: vec![dir.path().join("bad\0name")],
+        settings: false,
+        setup: false,
+    };
+    assert!(req.validate().unwrap_err().to_string().contains("NUL"));
+    let fake = dir.path().join("directory.json");
+    std::fs::create_dir(&fake).unwrap();
+    assert!(read_request_from_dir(&fake, dir.path()).is_err());
+    req.paths.clear();
+    req.settings = true;
+    let real = write_request(&req, dir.path()).unwrap();
+    #[cfg(unix)]
+    {
+        let link = dir.path().join("alias.json");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(read_request_from_dir(&link, dir.path()).is_err());
+        let fifo = dir.path().join("fifo.json");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(read_request_from_dir(&fifo, dir.path()).is_err());
+    }
+    assert_eq!(read_request(&real).unwrap(), req);
+}

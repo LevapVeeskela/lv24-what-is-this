@@ -919,3 +919,73 @@ fn unreadable_files_are_skipped_without_aborting() {
         "locked.txt must be Skipped(Unreadable)"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn file_replaced_by_socket_is_skipped_during_assembly() {
+    use std::os::unix::net::UnixListener;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("changed.txt");
+    fs::write(&path, "old content").unwrap();
+    fs::write(tmp.path().join("other.txt"), "safe content").unwrap();
+    let cfg = base_config();
+    let walked = walk(&[tmp.path().to_path_buf()], &cfg).unwrap();
+    fs::remove_file(&path).unwrap();
+    let _listener = UnixListener::bind(&path).unwrap();
+    let bundle = assemble(&walked, &cfg, None, 0).unwrap();
+    assert_eq!(
+        find_file(&bundle, "changed.txt").status,
+        ContextFileStatus::Skipped(SkipReason::Unreadable)
+    );
+    assert!(bundle.text.contains("safe content"));
+}
+
+#[test]
+fn file_replaced_with_binary_is_not_inlined() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("changed.txt");
+    fs::write(&path, "old content").unwrap();
+    fs::write(tmp.path().join("other.txt"), "safe content").unwrap();
+    let cfg = base_config();
+    let walked = walk(&[tmp.path().to_path_buf()], &cfg).unwrap();
+    fs::write(&path, b"new\x00binary").unwrap();
+    let bundle = assemble(&walked, &cfg, None, 0).unwrap();
+    assert_eq!(
+        find_file(&bundle, "changed.txt").status,
+        ContextFileStatus::Skipped(SkipReason::Binary)
+    );
+    assert!(!bundle.text.contains("new\x00binary"));
+}
+
+#[cfg(unix)]
+#[test]
+fn file_replaced_by_secret_symlink_respects_both_policies() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("changed.txt");
+    let secret = tmp.path().join(".env");
+    fs::write(&path, "old content").unwrap();
+    fs::write(&secret, "SECRET_FIXTURE_VALUE").unwrap();
+    fs::write(tmp.path().join("other.txt"), "safe content").unwrap();
+    let cfg = base_config();
+    let walked = walk(&[tmp.path().to_path_buf()], &cfg).unwrap();
+    fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(&secret, &path).unwrap();
+    let bundle = assemble(&walked, &cfg, None, 0).unwrap();
+    assert_eq!(
+        find_file(&bundle, "changed.txt").status,
+        ContextFileStatus::Skipped(SkipReason::Symlink)
+    );
+    assert!(!bundle.text.contains("SECRET_FIXTURE_VALUE"));
+
+    let cfg = ContextConfig {
+        follow_symlinks: true,
+        ..cfg
+    };
+    let bundle = assemble(&walked, &cfg, None, 0).unwrap();
+    assert_eq!(
+        find_file(&bundle, "changed.txt").status,
+        ContextFileStatus::Skipped(SkipReason::Secret)
+    );
+    assert!(!bundle.text.contains("SECRET_FIXTURE_VALUE"));
+}

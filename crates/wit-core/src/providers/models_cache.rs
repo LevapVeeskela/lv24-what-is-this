@@ -6,7 +6,7 @@
 //! command.
 
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,10 @@ pub const MODELS_CACHE_VERSION: u32 = 1;
 
 /// Time-to-live of a cached model list, in seconds (24 hours).
 pub const MODELS_TTL_SECS: u64 = 86_400;
+
+/// Bound local cache reads and writes independently of the provider response
+/// cap; the cache can contain model lists from multiple providers.
+const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum tolerated clock skew for cache timestamps, in seconds.
 ///
@@ -46,6 +50,9 @@ pub struct ModelsCacheFile {
 pub struct CachedModels {
     /// Unix timestamp (seconds) of the successful fetch.
     pub fetched_at_unix: u64,
+    /// Non-secret configuration identity; absent in older caches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
     /// Sorted, deduplicated model ids.
     pub models: Vec<String>,
     /// Reasoning-effort levels reported per model id, in provider order.
@@ -68,6 +75,7 @@ pub struct CachedModels {
 /// A cached entry for `provider_id` is fresh when it is no older than
 /// `MODELS_TTL_SECS` and no further in the future than
 /// `MAX_FUTURE_SKEW_SECS` (small clock-skew tolerance), and `!force`.
+/// Only entries with a matching non-secret configuration scope are eligible.
 /// Fresh entries are returned with `from_cache = true` without touching
 /// the network. Anything older — or further in the future — is stale and
 /// gets refetched and rewritten with `now_unix`.
@@ -89,8 +97,22 @@ pub async fn list_models_cached(
     now_unix: u64,
     force: bool,
 ) -> Result<(Vec<ModelInfo>, bool)> {
-    let cached = load_cache(cache_path);
-    let stale = cached.providers.get(provider_id).cloned();
+    let scope = model_cache_scope(cfg, key.is_some());
+    // Custom headers can convey routing or credentials. Avoid retaining
+    // either their values or a reusable credential fingerprint.
+    if scope.is_none() {
+        let client = ProviderClient::build(cfg, key)?;
+        return client.list_models().await.map(|models| (models, false));
+    }
+    let path = cache_path.to_path_buf();
+    let cached = tokio::task::spawn_blocking(move || load_cache(&path))
+        .await
+        .unwrap_or_default();
+    let stale = cached
+        .providers
+        .get(provider_id)
+        .filter(|entry| entry.scope == scope)
+        .cloned();
     if !force
         && let Some(entry) = &stale
         && is_fresh(entry.fetched_at_unix, now_unix)
@@ -114,22 +136,26 @@ pub async fn list_models_cached(
                 .filter(|(_, efforts)| !efforts.is_empty())
                 .map(|(id, efforts)| (id.clone(), efforts.clone()))
                 .collect();
-            let mut file = cached;
-            file.version = MODELS_CACHE_VERSION;
-            file.providers.insert(
-                provider_id.to_string(),
-                CachedModels {
-                    fetched_at_unix: now_unix,
-                    models: ids,
-                    reasoning_efforts,
-                },
-            );
-            if let Err(error) = store_cache(cache_path, &file) {
-                tracing::warn!(
+            let entry = CachedModels {
+                fetched_at_unix: now_unix,
+                scope,
+                models: ids,
+                reasoning_efforts,
+            };
+            let path = cache_path.to_path_buf();
+            let id = provider_id.to_string();
+            let result = tokio::task::spawn_blocking(move || update_cache(&path, id, entry)).await;
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::warn!(
                     path = %cache_path.display(),
                     %error,
                     "model-list cache write failed; returning fresh models anyway"
-                );
+                ),
+                Err(error) => tracing::warn!(
+                    %error,
+                    "model-list cache task failed; returning fresh models anyway"
+                ),
             }
             Ok((
                 by_id
@@ -153,6 +179,23 @@ pub async fn list_models_cached(
             }
         }
     }
+}
+
+/// Identity of a cacheable provider configuration (never the resolved key).
+/// Custom headers, invalid URLs and URL credentials are deliberately uncacheable.
+pub fn model_cache_scope(cfg: &ProviderConfig, has_key: bool) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let url = url::Url::parse(&cfg.base_url).ok()?;
+    if !cfg.headers.is_empty()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    let data = serde_json::to_vec(&(&cfg.kind, &cfg.base_url, &cfg.api_key, has_key)).ok()?;
+    Some(hex::encode(Sha256::digest(data)))
 }
 
 /// A cached entry is fresh when its age is within the TTL and it is not
@@ -195,7 +238,27 @@ fn to_model_infos(entry: &CachedModels) -> Vec<ModelInfo> {
 /// tolerantly and always rewritten as [`MODELS_CACHE_VERSION`] on the next
 /// successful fetch. Only structurally unreadable JSON falls back to empty.
 fn load_cache(path: &Path) -> ModelsCacheFile {
-    let raw = match std::fs::read(path) {
+    let read = || -> std::io::Result<Vec<u8>> {
+        let metadata = std::fs::metadata(path)?;
+        if !metadata.is_file() || metadata.len() > MAX_CACHE_BYTES as u64 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid model-list cache size or type",
+            ));
+        }
+        let mut raw = Vec::new();
+        std::fs::File::open(path)?
+            .take(MAX_CACHE_BYTES as u64 + 1)
+            .read_to_end(&mut raw)?;
+        if raw.len() > MAX_CACHE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "model-list cache exceeded size cap",
+            ));
+        }
+        Ok(raw)
+    };
+    let raw = match read() {
         Ok(raw) => raw,
         // A missing file is the normal cold-start case: stay silent.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -223,10 +286,64 @@ fn load_cache(path: &Path) -> ModelsCacheFile {
     }
 }
 
+/// Serialize the read-modify-write transaction across processes and threads.
+/// Do not hold the lock across HTTP calls. Re-read after acquiring it so
+/// a concurrent refresh of another provider cannot be overwritten.
+fn update_cache(path: &Path, id: String, entry: CachedModels) -> Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut lock_path = path.as_os_str().to_os_string();
+    lock_path.push(".lock");
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)?;
+    let started = std::time::Instant::now();
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock)
+                if started.elapsed() < std::time::Duration::from_millis(500) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "model-list cache lock busy",
+                )
+                .into());
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
+    let mut file = load_cache(path);
+    file.version = MODELS_CACHE_VERSION;
+    // An older in-flight refresh must not replace a newer snapshot.
+    if file.providers.get(&id).is_none_or(|current| {
+        current.fetched_at_unix <= entry.fetched_at_unix
+            || current.fetched_at_unix > entry.fetched_at_unix.saturating_add(MAX_FUTURE_SKEW_SECS)
+    }) {
+        file.providers.insert(id, entry);
+        store_cache(path, &file)?;
+    }
+    Ok(())
+}
+
 /// Write the cache file atomically: a temp file in the target directory is
 /// renamed over the destination. Creates the parent directory as needed.
 fn store_cache(path: &Path, file: &ModelsCacheFile) -> Result<()> {
     let raw = serde_json::to_string_pretty(file)?;
+    if raw.len() > MAX_CACHE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "model-list cache exceeded size cap",
+        )
+        .into());
+    }
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
     if let Some(dir) = parent {
         std::fs::create_dir_all(dir)?;
@@ -264,18 +381,37 @@ mod tests {
         std::fs::write(path, raw).unwrap();
     }
 
-    fn fresh_file(now_unix: u64, models: &[&str]) -> ModelsCacheFile {
+    fn fresh_file(cfg: &ProviderConfig, now_unix: u64, models: &[&str]) -> ModelsCacheFile {
         ModelsCacheFile {
             version: MODELS_CACHE_VERSION,
             providers: BTreeMap::from([(
                 "main".to_string(),
                 CachedModels {
                     fetched_at_unix: now_unix - 100,
+                    scope: model_cache_scope(cfg, false),
                     models: models.iter().map(|m| (*m).to_string()).collect(),
                     reasoning_efforts: BTreeMap::new(),
                 },
             )]),
         }
+    }
+
+    #[test]
+    fn busy_cache_lock_does_not_wait_indefinitely() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("models-cache.json");
+        let lock = std::fs::File::create(dir.path().join("models-cache.json.lock")).unwrap();
+        lock.lock().unwrap();
+        let started = std::time::Instant::now();
+        let err = update_cache(&cache_path, "main".into(), CachedModels::default()).unwrap_err();
+        assert!(
+            matches!(err, crate::WitError::Io(ref e) if e.kind() == std::io::ErrorKind::TimedOut)
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(!cache_path.exists());
+        drop(lock);
+        update_cache(&cache_path, "main".into(), CachedModels::default()).unwrap();
+        assert!(cache_path.exists());
     }
 
     #[tokio::test]
@@ -287,7 +423,10 @@ mod tests {
         // would fail the call, so success proves the network was untouched.
         let dir = tempfile::TempDir::new().unwrap();
         let cache_path = dir.path().join("models-cache.json");
-        write_cache(&cache_path, &fresh_file(1_000_000, &["m1"]));
+        write_cache(
+            &cache_path,
+            &fresh_file(&cfg(&server.uri()), 1_000_000, &["m1"]),
+        );
 
         let (models, from_cache) = list_models_cached(
             &cfg(&server.uri()),
@@ -327,7 +466,7 @@ mod tests {
             .await;
         let dir = tempfile::TempDir::new().unwrap();
         let cache_path = dir.path().join("models-cache.json");
-        let mut stale = fresh_file(1_000_000, &["old"]);
+        let mut stale = fresh_file(&cfg(&server.uri()), 1_000_000, &["old"]);
         stale.providers.get_mut("main").unwrap().fetched_at_unix = 1_000_000 - 90_000;
         write_cache(&cache_path, &stale);
 
@@ -367,7 +506,7 @@ mod tests {
             .await;
         let dir = tempfile::TempDir::new().unwrap();
         let cache_path = dir.path().join("models-cache.json");
-        let mut stale = fresh_file(1_000_000, &["m9"]);
+        let mut stale = fresh_file(&cfg(&server.uri()), 1_000_000, &["m9"]);
         stale.providers.get_mut("main").unwrap().fetched_at_unix = 1_000_000 - 90_000;
         write_cache(&cache_path, &stale);
 
@@ -401,7 +540,7 @@ mod tests {
             .await;
         let dir = tempfile::TempDir::new().unwrap();
         let cache_path = dir.path().join("models-cache.json");
-        let mut stale = fresh_file(1_000_000, &["m9"]);
+        let mut stale = fresh_file(&cfg(&server.uri()), 1_000_000, &["m9"]);
         stale.providers.get_mut("main").unwrap().fetched_at_unix = 1_000_000 - 90_000;
         write_cache(&cache_path, &stale);
 
@@ -538,7 +677,10 @@ mod tests {
             .await;
         let dir = tempfile::TempDir::new().unwrap();
         let cache_path = dir.path().join("models-cache.json");
-        write_cache(&cache_path, &fresh_file(1_000_000, &["m1"]));
+        write_cache(
+            &cache_path,
+            &fresh_file(&cfg(&server.uri()), 1_000_000, &["m1"]),
+        );
 
         let (models, from_cache) = list_models_cached(
             &cfg(&server.uri()),
@@ -573,11 +715,12 @@ mod tests {
             .await;
         let dir = tempfile::TempDir::new().unwrap();
         let cache_path = dir.path().join("models-cache.json");
-        let mut file = fresh_file(1_000_000, &["old"]);
+        let mut file = fresh_file(&cfg(&server.uri()), 1_000_000, &["old"]);
         file.providers.insert(
             "other".to_string(),
             CachedModels {
                 fetched_at_unix: 999_000,
+                scope: None,
                 models: vec!["z1".to_string()],
                 reasoning_efforts: BTreeMap::new(),
             },
@@ -601,6 +744,7 @@ mod tests {
             persisted.providers.get("other"),
             Some(&CachedModels {
                 fetched_at_unix: 999_000,
+                scope: None,
                 models: vec!["z1".to_string()],
                 reasoning_efforts: BTreeMap::new(),
             }),
@@ -619,7 +763,7 @@ mod tests {
         let server = MockServer::start().await;
         let dir = tempfile::TempDir::new().unwrap();
         let cache_path = dir.path().join("models-cache.json");
-        let mut file = fresh_file(1_000_000, &["m1"]);
+        let mut file = fresh_file(&cfg(&server.uri()), 1_000_000, &["m1"]);
         // Small clock skew: the entry was written slightly "in the future".
         file.providers.get_mut("main").unwrap().fetched_at_unix = 1_000_000 + MAX_FUTURE_SKEW_SECS;
         write_cache(&cache_path, &file);
@@ -657,7 +801,7 @@ mod tests {
             .await;
         let dir = tempfile::TempDir::new().unwrap();
         let cache_path = dir.path().join("models-cache.json");
-        let mut file = fresh_file(1_000_000, &["m1"]);
+        let mut file = fresh_file(&cfg(&server.uri()), 1_000_000, &["m1"]);
         // A forward clock jump: one second past the skew tolerance.
         file.providers.get_mut("main").unwrap().fetched_at_unix =
             1_000_000 + MAX_FUTURE_SKEW_SECS + 1;
@@ -696,7 +840,7 @@ mod tests {
         // proves the network was untouched.
         let dir = tempfile::TempDir::new().unwrap();
         let cache_path = dir.path().join("models-cache.json");
-        let mut file = fresh_file(1_000_000, &["edge"]);
+        let mut file = fresh_file(&cfg(&server.uri()), 1_000_000, &["edge"]);
         file.providers.get_mut("main").unwrap().fetched_at_unix = 1_000_000 - MODELS_TTL_SECS;
         write_cache(&cache_path, &file);
 
@@ -715,5 +859,82 @@ mod tests {
             ["edge"]
         );
         assert!(from_cache);
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
+    #[tokio::test]
+    async fn endpoint_switch_never_serves_old_or_unscoped_entries() {
+        let a = MockServer::start().await;
+        let b = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"data":[{"id":"old"}]})),
+            )
+            .mount(&a)
+            .await;
+        let mk = |s: &MockServer| ProviderConfig {
+            kind: crate::ProviderKind::OpenAiCompat,
+            label: "fixture".into(),
+            base_url: format!("{}/v1", s.uri()),
+            model: "m".into(),
+            api_key: crate::ApiKeySource::None,
+            context_window: None,
+            max_output_tokens: 128,
+            allow_insecure_http: false,
+            headers: BTreeMap::new(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("models.json");
+        let cfg = mk(&a);
+        assert!(
+            !list_models_cached(&cfg, "same", None, &cache, 1000, false)
+                .await
+                .unwrap()
+                .1
+        );
+        assert!(
+            list_models_cached(&cfg, "same", None, &cache, 1001, false)
+                .await
+                .unwrap()
+                .1
+        );
+        assert!(
+            list_models_cached(&mk(&b), "same", None, &cache, 1002, false)
+                .await
+                .is_err()
+        );
+        let mut file = load_cache(&cache);
+        file.providers.get_mut("same").unwrap().scope = None;
+        store_cache(&cache, &file).unwrap();
+        assert!(
+            !list_models_cached(&cfg, "same", None, &cache, 1003, false)
+                .await
+                .unwrap()
+                .1
+        );
+        let mut custom = cfg.clone();
+        custom
+            .headers
+            .insert("X-Fixture".into(), "not-persisted".into());
+        assert!(
+            !list_models_cached(&custom, "same", None, &cache, 1004, false)
+                .await
+                .unwrap()
+                .1
+        );
+        assert!(
+            !std::fs::read_to_string(cache)
+                .unwrap()
+                .contains("not-persisted")
+        );
     }
 }

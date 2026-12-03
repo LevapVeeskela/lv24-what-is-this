@@ -425,3 +425,34 @@ describe("Settings overlay isolation", () => {
     expect(callsBy("save_provider")).toHaveLength(0);
   });
 });
+
+
+describe("Settings local discovery", () => {
+  const discovered = {
+    id: "ollama", label: "Ollama", baseUrl: "http://127.0.0.1:11434/v1",
+    status: "available", models: ["local-model"], contextWindow: 32768, maxOutputTokens: 4096,
+  };
+
+  it("probes only on request and pre-fills an unsaved provider", async () => {
+    mockBackend((cmd) => cmd === "discover_local_providers" ? [discovered] : undefined);
+    const user = userEvent.setup();
+    render(<Settings t={t} dto={dto()} onState={() => undefined} onClose={() => undefined} />);
+    expect(callsBy("discover_local_providers")).toHaveLength(0);
+    await user.click(screen.getByRole("button", { name: "settings.discoverLocal" }));
+    await user.click(await screen.findByRole("button", { name: "settings.discoveryConfigure" }));
+    expect((screen.getByLabelText("settings.id") as HTMLInputElement).value).toBe("ollama");
+    expect((screen.getByLabelText("settings.baseUrl") as HTMLInputElement).value).toBe(discovered.baseUrl);
+    expect((screen.getByLabelText("settings.model") as HTMLInputElement).value).toBe("local-model");
+    expect(callsBy("save_provider")).toHaveLength(0);
+  });
+
+  it("does not overwrite an already configured provider", async () => {
+    mockBackend((cmd) => cmd === "discover_local_providers" ? [discovered] : undefined);
+    const user = userEvent.setup();
+    render(<Settings t={t} dto={dto({ providers: [{ ...provider, id: "ollama" }] })}
+      onState={() => undefined} onClose={() => undefined} />);
+    await user.click(screen.getByRole("button", { name: "settings.discoverLocal" }));
+    expect((await screen.findByRole("button", { name: "settings.discoveryConfigure" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(callsBy("save_provider")).toHaveLength(0);
+  });
+});
