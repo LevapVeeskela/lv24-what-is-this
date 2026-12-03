@@ -96,7 +96,7 @@ jobs:
           test -f target/release/what-is-this
           test -f target/release/what-is-this-mcp
           zip -j "dist/what-is-this-${{ matrix.slug }}.zip" target/release/what-is-this target/release/what-is-this-mcp
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.slug }}
           path: dist/*.zip
@@ -155,7 +155,7 @@ jobs:
           if (Test-Path $zip) { Remove-Item $zip -Force }
           Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip -CompressionLevel Optimal
           Get-ChildItem $stage | Select-Object -ExpandProperty Name | Sort-Object
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: windows-x86_64-gui
           path: dist/what-is-this-windows-x86_64-gui.zip
