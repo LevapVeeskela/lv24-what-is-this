@@ -592,3 +592,41 @@ regressions. The actual SDK interoperability and old complete-only tests
 remain in the CI gate. Elicitation forms and URL mode, roots, sampling,
 Tasks lifecycle, subscriptions, authenticated MRTR and production native
 WebView MRTR acceptance remain future work.
+
+## Wave 6: manual Tasks lifecycle (development)
+
+The Desktop MCP Manager offers a per-call opt-in to deferred task execution
+for explicitly configured modern literal-loopback HTTP endpoints without
+bearer or OAuth. The server must advertise the empty settings object for
+`io.modelcontextprotocol/tasks` in discovery. Ordinary probes, agent calls
+and MRTR calls do not advertise the extension. The initial approved tool
+call is never repeated. A synchronous complete result remains valid.
+
+If the server returns a task handle, Rust owns its ID, creation identity,
+transport and exact saved server configuration. The WebView receives only
+a random local ticket and sanitized status/result DTO. Each poll uses
+`tasks/get`, fresh JSON-RPC ID and per-request Tasks capability, with
+`Mcp-Name` derived from the bound task ID. The backend rechecks the current
+configuration, enforces the server's polling interval (minimum one second),
+a 20-second request deadline, at most 120 polls and a five-minute local
+tracking lifetime. Server TTL can shorten the local window, measured from
+receipt; the server remains authoritative for its own creation-based TTL.
+Only a terminal completed result is exposed; tool-level isError remains
+part of that result. An invalid response or communication failure stops
+tracking, not re-execution. The server task ID and raw status/error messages
+are not included in the tracking DTO.
+
+The UI polls while working, pauses for unsupported input requests, and
+allows an explicit `tasks/cancel` request or local stop-tracking action.
+Cancellation acknowledgement is not evidence of actual termination.
+Expiry, refresh, configuration edits or leaving the manager can detach
+local tracking without stopping remote work. No background server retry,
+subscription, task input update, durable storage/restart recovery, stdio or
+remote authenticated Tasks support is claimed. These are separate increments.
+
+Four core HTTP contract tests and three UI tests cover extension negotiation,
+routing headers, polling limits, terminal result/error/cancel handling,
+configuration drift, input isolation, and user approval/cancellation UX.
+The tests use isolated mock HTTP endpoints and Tauri IPC mocks. Actual
+published SDK Tasks interoperability and native WebView E2E are not yet
+verified. See the [Tasks extension specification](https://tasks.extensions.modelcontextprotocol.io/specification/2026-07-28/tasks).

@@ -591,6 +591,7 @@ enum Transport {
 struct Peer {
     transport: Transport,
     next: u64,
+    tasks_advertised: bool,
 }
 impl Peer {
     async fn start(
@@ -615,7 +616,11 @@ impl Peer {
             Some(cfg) => Transport::Http(Box::new(http::HttpPeer::new(cfg)?)),
             None => Transport::Stdio(Box::new(StdioPeer::start(id, server).await?)),
         };
-        let mut peer = Self { transport, next };
+        let mut peer = Self {
+            transport,
+            next,
+            tasks_advertised: false,
+        };
         let result = peer.initialize().await;
         if let Err(error) = result {
             peer.close().await;
@@ -635,6 +640,10 @@ impl Peer {
                     "server does not advertise the configured modern tools protocol",
                 ));
             }
+            self.tasks_advertised =
+                result["capabilities"]["extensions"]["io.modelcontextprotocol/tasks"]
+                    .as_object()
+                    .is_some_and(|m| m.is_empty());
             return Ok(());
         }
 
@@ -847,6 +856,9 @@ async fn call_tool_checked(
 #[path = "mcp_mrtr.rs"]
 mod mrtr;
 pub use mrtr::{ManualStateOutcome, PendingStateCall, begin_state_call};
+#[path = "mcp_tasks.rs"]
+mod tasks;
+pub use tasks::{TaskCall, TaskOutcome, TaskStatus, TaskView, begin_task_call};
 
 #[cfg(test)]
 mod tests {

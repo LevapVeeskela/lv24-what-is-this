@@ -280,3 +280,69 @@ describe("Manual state-only MRTR",()=>{
     await waitFor(()=>expect(calls.mock.calls.at(-1)).toEqual(["mcp_discard_state_call",{ticket:"ticket-two"}]));
   });
 });
+
+describe("Manual Tasks lifecycle",()=>{
+  async function setupTask(mode:"complete"|"input"|"error"="complete",delay=1000) {
+    const id="local";
+    const configured={enabled:true,command:"",args:[],env:[],cwd:null,http:{url:"http://127.0.0.1:9999/mcp",protocol:"stateless_2026"}};
+    const registry={version:1,servers:{[id]:configured}};
+    const calls=vi.fn();
+    mockIPC((cmd,args)=>{
+      calls(cmd,args);
+      if(cmd==="mcp_get")return {registry,servers:[{id,enabled:true,installed:true}],configPath:"fixture/mcp.json"};
+      if(cmd==="mcp_probe")return [tool];
+      if(cmd==="mcp_begin_task_call")return {kind:"tracking",ticket:"opaque-ticket",view:{status:"working",pollAfterMs:delay,result:null}};
+      if(cmd==="mcp_begin_state_call")return {kind:"complete",result:{content:[]}};
+      if(cmd==="mcp_poll_task"){
+        if(mode==="error")throw Error("task expired");
+        if(mode==="input")return {kind:"tracking",ticket:"opaque-ticket",view:{status:"input_required",pollAfterMs:1000,result:null}};
+        return {kind:"finished",view:{status:"completed",pollAfterMs:1000,result:{content:[{type:"text",text:"task fixture result"}]}}};
+      }
+      if(cmd==="mcp_cancel_task"||cmd==="mcp_discard_task")return null;
+      throw Error("unexpected command");
+    });
+    render(<McpManager t={t} onClose={()=>undefined}/>);
+    const user=userEvent.setup();
+    await user.click(await screen.findByRole("button",{name:t("mcp.probe")}));
+    await user.click(await screen.findByRole("button",{name:/brain_search/}));
+    return {calls,user};
+  }
+  async function start(user:ReturnType<typeof userEvent.setup>){
+    await user.click(screen.getByRole("checkbox",{name:t("mcp.taskOptIn")}));
+    await user.click(screen.getByRole("checkbox",{name:t("mcp.approve")}));
+    await user.click(screen.getByRole("button",{name:t("mcp.call")}));
+    await screen.findByText(t("mcp.taskWorking"));
+  }
+  it("requires opt-in and approval and polls only the backend ticket",async()=>{
+    const {calls,user}=await setupTask();
+    await user.click(screen.getByRole("checkbox",{name:t("mcp.approve")}));
+    await user.click(screen.getByRole("checkbox",{name:t("mcp.taskOptIn")}));
+    expect((screen.getByRole("checkbox",{name:t("mcp.approve")}) as HTMLInputElement).checked).toBe(false);
+    await user.click(screen.getByRole("checkbox",{name:t("mcp.approve")}));
+    await user.click(screen.getByRole("button",{name:t("mcp.call")}));
+    await screen.findByText(t("mcp.taskWorking"));
+    expect(calls.mock.calls.map(c=>c[0])).toEqual(["mcp_get","mcp_probe","mcp_begin_task_call"]);
+    expect(screen.queryByText("opaque-ticket")).toBeNull();
+    await screen.findByText(/task fixture result/,{},{timeout:3000});
+    expect(calls.mock.calls[3]).toEqual(["mcp_poll_task",{ticket:"opaque-ticket"}]);
+    expect(calls.mock.calls.filter(c=>c[0]==="mcp_begin_task_call")).toHaveLength(1);
+  });
+  it("cancellation acknowledgement is not displayed as confirmed termination",async()=>{
+    const {calls,user}=await setupTask("complete",30000);
+    await start(user);
+    await user.click(screen.getByRole("button",{name:t("mcp.taskCancel")}));
+    await screen.findByText(t("mcp.taskCancelAck"));
+    expect(calls.mock.calls.at(-1)).toEqual(["mcp_cancel_task",{ticket:"opaque-ticket"}]);
+    expect(screen.queryByText(t("mcp.taskCancelled"))).toBeNull();
+    expect(calls.mock.calls.filter(c=>c[0]==="mcp_poll_task")).toHaveLength(0);
+  });
+  it("unsupported input stops auto-polling and offers explicit discard",async()=>{
+    const {calls,user}=await setupTask("input");
+    await start(user);
+    await screen.findByText(t("mcp.taskInput"),{},{timeout:3000});
+    await user.click(screen.getByRole("button",{name:t("mcp.taskDiscard")}));
+    await screen.findByText(t("mcp.taskDetached"));
+    expect(calls.mock.calls.at(-1)).toEqual(["mcp_discard_task",{ticket:"opaque-ticket"}]);
+    expect(calls.mock.calls.filter(c=>c[0]==="mcp_poll_task")).toHaveLength(1);
+  });
+});

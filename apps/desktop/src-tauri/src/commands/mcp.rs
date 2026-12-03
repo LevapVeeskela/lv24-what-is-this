@@ -13,11 +13,16 @@ pub struct McpRuntime {
     pub(crate) operation: Mutex<()>,
     pending_state:
         std::sync::Arc<std::sync::Mutex<Option<Box<wit_core::mcp_host::PendingStateCall>>>>,
+    pending_task: std::sync::Arc<std::sync::Mutex<Option<Box<wit_core::mcp_host::TaskCall>>>>,
     manager: std::sync::OnceLock<wit_core::mcp_oauth_tokens::TokenManager>,
     cancel: std::sync::Mutex<Option<(String, tokio::sync::oneshot::Sender<()>)>>,
 }
 impl McpRuntime {
     fn clear_pending_state(&self) -> Result<(), String> {
+        self.pending_task
+            .lock()
+            .map_err(|_| "MCP task tracking unavailable")?
+            .take();
         self.pending_state
             .lock()
             .map_err(|_| "MCP continuation unavailable")?
@@ -255,6 +260,142 @@ pub async fn mcp_discard_state_call(
     if slot
         .as_ref()
         .is_some_and(|p| p.ticket() == ticket || p.expired())
+    {
+        slot.take();
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TaskReply {
+    Complete {
+        result: Value,
+    },
+    Tracking {
+        ticket: String,
+        view: wit_core::mcp_host::TaskView,
+    },
+    Finished {
+        view: wit_core::mcp_host::TaskView,
+    },
+}
+
+fn store_task(
+    runtime: &McpRuntime,
+    task: Box<wit_core::mcp_host::TaskCall>,
+) -> Result<TaskReply, String> {
+    let view = task.view().clone();
+    if task.finished() {
+        return Ok(TaskReply::Finished { view });
+    }
+    let ticket = task.ticket().to_owned();
+    let remaining = task.remaining();
+    let reply = TaskReply::Tracking {
+        ticket: ticket.clone(),
+        view,
+    };
+    *runtime
+        .pending_task
+        .lock()
+        .map_err(|_| "MCP task tracking unavailable")? = Some(task);
+    let weak = std::sync::Arc::downgrade(&runtime.pending_task);
+    tokio::spawn(async move {
+        tokio::time::sleep(remaining).await;
+        if let Some(slot) = weak.upgrade()
+            && let Ok(mut slot) = slot.lock()
+            && slot
+                .as_ref()
+                .is_some_and(|t| t.ticket() == ticket && t.expired())
+        {
+            slot.take();
+        }
+    });
+    Ok(reply)
+}
+
+fn take_task(
+    runtime: &McpRuntime,
+    ticket: &str,
+) -> Result<Box<wit_core::mcp_host::TaskCall>, String> {
+    let mut slot = runtime
+        .pending_task
+        .lock()
+        .map_err(|_| "MCP task tracking unavailable")?;
+    if slot.as_ref().is_some_and(|t| t.expired()) {
+        slot.take();
+    }
+    if slot.as_ref().is_none_or(|t| t.ticket() != ticket) {
+        return Err("MCP task tracking missing or expired; remote execution may continue".into());
+    }
+    slot.take().ok_or("MCP task tracking unavailable".into())
+}
+
+#[tauri::command(async)]
+pub async fn mcp_begin_task_call(
+    runtime: State<'_, McpRuntime>,
+    id: String,
+    tool: Tool,
+    args: Value,
+    expected: Server,
+) -> Result<TaskReply, String> {
+    let _guard = runtime
+        .operation
+        .try_lock()
+        .map_err(|_| "MCP operation in progress".to_owned())?;
+    runtime.clear_pending_state()?;
+    let registry = matching_server(&id, &expected)?;
+    match wit_core::mcp_host::begin_task_call(&registry, &id, &tool, args)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        wit_core::mcp_host::TaskOutcome::Complete(result) => Ok(TaskReply::Complete { result }),
+        wit_core::mcp_host::TaskOutcome::Task(task) => store_task(&runtime, task),
+    }
+}
+
+#[tauri::command(async)]
+pub async fn mcp_poll_task(
+    runtime: State<'_, McpRuntime>,
+    ticket: String,
+) -> Result<TaskReply, String> {
+    let _guard = runtime
+        .operation
+        .try_lock()
+        .map_err(|_| "MCP operation in progress".to_owned())?;
+    let mut task = take_task(&runtime, &ticket)?;
+    let registry = Registry::load(&paths()?).map_err(|e| e.to_string())?;
+    task.poll(&registry).await.map_err(|e| e.to_string())?;
+    store_task(&runtime, task)
+}
+
+#[tauri::command(async)]
+pub async fn mcp_cancel_task(runtime: State<'_, McpRuntime>, ticket: String) -> Result<(), String> {
+    let _guard = runtime
+        .operation
+        .try_lock()
+        .map_err(|_| "MCP operation in progress".to_owned())?;
+    let task = take_task(&runtime, &ticket)?;
+    let registry = Registry::load(&paths()?).map_err(|e| e.to_string())?;
+    task.cancel(&registry).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+pub async fn mcp_discard_task(
+    runtime: State<'_, McpRuntime>,
+    ticket: String,
+) -> Result<(), String> {
+    let _guard = runtime
+        .operation
+        .try_lock()
+        .map_err(|_| "MCP operation in progress".to_owned())?;
+    let mut slot = runtime
+        .pending_task
+        .lock()
+        .map_err(|_| "MCP task tracking unavailable")?;
+    if slot
+        .as_ref()
+        .is_some_and(|t| t.ticket() == ticket || t.expired())
     {
         slot.take();
     }

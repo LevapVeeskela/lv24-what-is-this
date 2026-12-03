@@ -33,6 +33,11 @@ interface Snapshot {
 interface Tool { name: string; description: string; inputSchema: unknown; readOnly: boolean }
 type StateReply = {kind:"complete";result:unknown} | {kind:"pending";ticket:string;round:number};
 type PendingReply = Extract<StateReply,{kind:"pending"}>;
+type TaskStatus="working"|"input_required"|"completed"|"failed"|"cancelled";
+type TaskView={status:TaskStatus;pollAfterMs:number;result:unknown|null};
+type TaskReply={kind:"complete";result:unknown}|{kind:"tracking";ticket:string;view:TaskView}|{kind:"finished";view:TaskView};
+type TrackingTask=Extract<TaskReply,{kind:"tracking"}>;
+const taskStatusKey={working:"mcp.taskWorking",input_required:"mcp.taskInput",completed:"mcp.taskCompleted",failed:"mcp.taskFailed",cancelled:"mcp.taskCancelled"} as const;
 function stateOnlySupported(server:Server) {
   if (!server.http) return server.stdio_protocol==="stateless_2026" && !!server.command && !server.env.length;
   if (server.http.protocol!=="stateless_2026" || server.http.bearer_env || server.http.oauth) return false;
@@ -61,6 +66,11 @@ export function McpManager({ t, onClose }: { t: Translate; onClose: () => void }
   const [args, setArgs] = useState("{}");
   const [result, setResult] = useState("");
   const [pending,setPending]=useState<PendingReply|null>(null);
+  const [taskOpt,setTaskOpt]=useState(false);
+  const [task,setTask]=useState<TrackingTask|null>(null);
+  const [taskNotice,setTaskNotice]=useState("");
+  const taskRef=useRef<TrackingTask|null>(null);
+  const updateTask=(value:TrackingTask|null)=>{taskRef.current=value;setTask(value);};
   const pendingRef=useRef<PendingReply|null>(null);
   const mounted=useRef(true);
   const updatePending=(value:PendingReply|null)=>{pendingRef.current=value;setPending(value);};
@@ -70,6 +80,8 @@ export function McpManager({ t, onClose }: { t: Translate; onClose: () => void }
       mounted.current=false;
       const p=pendingRef.current;
       if(p) void invoke("mcp_discard_state_call",{ticket:p.ticket}).catch(()=>undefined);
+      const task=taskRef.current;
+      if(task) void invoke("mcp_discard_task",{ticket:task.ticket}).catch(()=>undefined);
     };
   },[]);
   const [approve, setApprove] = useState(false);
@@ -82,7 +94,7 @@ export function McpManager({ t, onClose }: { t: Translate; onClose: () => void }
   const dirty = draft !== null && JSON.stringify(draft) !== JSON.stringify(snapshot?.registry);
   const apply = (data: Snapshot) => {
     setOauthWizard(null); setOauthStatus({}); setInstallChoice(null); setSnapshot(data); setDraft(data.registry); setTools({}); setSelected(null);
-    setResult(""); setApprove(false); setRaw(JSON.stringify(data.registry, null, 2)); setRawMode(false);
+    setResult(""); setApprove(false);setTaskOpt(false);setTaskNotice(""); setRaw(JSON.stringify(data.registry, null, 2)); setRawMode(false);
   };
   const refresh = async () => {
     setBusy("load"); setError(""); setSaved(false);
@@ -93,7 +105,7 @@ export function McpManager({ t, onClose }: { t: Translate; onClose: () => void }
   useEffect(() => { void refresh(); }, []);
   const patch = (id: string, update: Partial<Server>) => {
     setOauthWizard(null); setInstallChoice(null); setSaved(false);
-    setApprove(false);
+    setApprove(false);setTaskOpt(false);setTaskNotice("");
     setDraft(prev => prev ? { ...prev, servers: { ...prev.servers, [id]: { ...prev.servers[id], ...update } } } : prev);
   };
   const save = async () => {
@@ -129,11 +141,12 @@ export function McpManager({ t, onClose }: { t: Translate; onClose: () => void }
   };
   const call = async () => {
     if (!selected || !approve || dirty || rawMode || !snapshot) return;
-    setApprove(false); setBusy("call"); setError(""); setResult("");
+    setApprove(false);setTaskOpt(false);setTaskNotice(""); setBusy("call"); setError(""); setResult("");
     try {
       const expected=snapshot.registry.servers[selected.id];
       const payload={id:selected.id,tool:selected.tool,args:JSON.parse(args),expected};
-      if(stateOnlySupported(expected)) acceptStateReply(await invoke<StateReply>("mcp_begin_state_call",payload));
+      if(taskOpt&&expected.http&&stateOnlySupported(expected)) acceptTaskReply(await invoke<TaskReply>("mcp_begin_task_call",payload));
+      else if(stateOnlySupported(expected)) acceptStateReply(await invoke<StateReply>("mcp_begin_state_call",payload));
       else {
         const value:unknown=await invoke("mcp_call",payload);
         setResult(JSON.stringify(value,null,2));
@@ -168,9 +181,46 @@ export function McpManager({ t, onClose }: { t: Translate; onClose: () => void }
     catch(e){setError(message(e));}
     finally{setBusy(null);}
   };
+  const acceptTaskReply=(reply:TaskReply)=>{
+    if(!mounted.current){
+      if(reply.kind==="tracking")void invoke("mcp_discard_task",{ticket:reply.ticket}).catch(()=>undefined);
+      return;
+    }
+    if(reply.kind==="tracking")updateTask(reply);
+    else{
+      updateTask(null);
+      if(reply.kind==="complete")setResult(JSON.stringify(reply.result,null,2));
+      else {
+        setTaskNotice(t(taskStatusKey[reply.view.status]));
+        if(reply.view.status==="completed")setResult(JSON.stringify(reply.view.result,null,2));
+      }
+    }
+  };
+  const taskAction=async(action:"poll"|"cancel"|"discard")=>{
+    const current=taskRef.current;
+    if(!current||busy!==null)return;
+    setBusy("task-"+action);setError("");
+    try{
+      if(action==="poll") acceptTaskReply(await invoke<TaskReply>("mcp_poll_task",{ticket:current.ticket}));
+      else{
+        await invoke(action==="cancel"?"mcp_cancel_task":"mcp_discard_task",{ticket:current.ticket});
+        updateTask(null);
+        setTaskNotice(t(action==="cancel"?"mcp.taskCancelAck":"mcp.taskDetached"));
+      }
+    }catch(e){
+      updateTask(null);setError(message(e));setTaskNotice(t("mcp.taskDetached"));
+      void invoke("mcp_discard_task",{ticket:current.ticket}).catch(()=>undefined);
+    }finally{setBusy(null);}
+  };
+  useEffect(()=>{
+    if(!task||busy!==null||task.view.status!=="working")return;
+    // The backend independently enforces the polling interval and lifetime.
+    const timer=setTimeout(()=>void taskAction("poll"),Math.min(300001,Math.max(1000,task.view.pollAfterMs))+25);
+    return ()=>clearTimeout(timer);
+  },[task,busy]);
   const resetToolState = (id: string) => {
     setTools(prev => Object.fromEntries(Object.entries(prev).filter(([key])=>key!==id)));
-    setSelected(null); setResult(""); setApprove(false);
+    setSelected(null); setResult(""); setApprove(false);setTaskOpt(false);setTaskNotice("");
   };
   const discoverOAuth = async (id: string, approvedUrl: string | null = null) => {
     if (!snapshot || dirty || rawMode) return;
@@ -220,6 +270,21 @@ export function McpManager({ t, onClose }: { t: Translate; onClose: () => void }
     catch(e){setError(message(e));}
   };
 
+  if(task && selected)return <section className="settings mcp-manager">
+    <header className="settings-head"><h2>{t("mcp.taskTitle")}</h2></header>
+    <section className="mcp-call">
+      <h3>{selected.id} / {selected.tool.name}</h3>
+      <p role="status">{t(taskStatusKey[task.view.status])}</p>
+      <p>{t("mcp.taskNotice")}</p>
+      <pre className="mcp-result">{args}</pre>
+      {error&&<div className="inline-error" role="alert">{error}</div>}
+      <div className="mcp-card-actions">
+        <button type="button" disabled={busy!==null} onClick={()=>void taskAction("cancel")}>{t("mcp.taskCancel")}</button>
+        <button type="button" disabled={busy!==null} onClick={()=>void taskAction("discard")}>{t("mcp.taskDiscard")}</button>
+      </div>
+      {busy?.startsWith("task-")&&<LoadingBlock label={t("mcp.running")} lines={2}/>}
+    </section>
+  </section>;
   if(pending && selected) return <section className="settings mcp-manager">
     <header className="settings-head"><h2>{t("mcp.mrtrTitle")}</h2></header>
     <section className="mcp-call">
@@ -371,7 +436,7 @@ export function McpManager({ t, onClose }: { t: Translate; onClose: () => void }
               {tools[id] && <div className="mcp-tools">
                 <p>{t("mcp.toolCount",{ count:tools[id].length })}</p>
                 {tools[id].map(tool => <button className="mcp-tool" type="button" key={tool.name} disabled={busy !== null || dirty}
-                  onClick={() => {setSelected({id,tool});setArgs("{}");setApprove(false);setResult("");}}>
+                  onClick={() => {setSelected({id,tool});setArgs("{}");setApprove(false);setTaskOpt(false);setTaskNotice("");setResult("");}}>
                   <code>{tool.name}</code><span>{tool.readOnly ? t("mcp.readHint") : t("mcp.action")}</span>
                 </button>)}
               </div>}
@@ -390,11 +455,15 @@ export function McpManager({ t, onClose }: { t: Translate; onClose: () => void }
         <h3>{selected.id} / {selected.tool.name}</h3>
         <p>{selected.tool.description}</p>
         <details><summary>{t("mcp.schema")}</summary><pre>{JSON.stringify(selected.tool.inputSchema,null,2)}</pre></details>
-        <label>{t("mcp.arguments")}<textarea className="mcp-json" value={args} disabled={busy !== null} onChange={e=>{setArgs(e.target.value);setApprove(false);}} rows={5}/></label>
+        <label>{t("mcp.arguments")}<textarea className="mcp-json" value={args} disabled={busy !== null} onChange={e=>{setArgs(e.target.value);setApprove(false);setTaskOpt(false);}} rows={5}/></label>
+        {snapshot?.registry.servers[selected.id]?.http&&stateOnlySupported(snapshot.registry.servers[selected.id])&&
+          <label className="mcp-approval"><input type="checkbox" checked={taskOpt} disabled={busy!==null}
+            onChange={e=>{setTaskOpt(e.target.checked);setApprove(false);}}/>{t("mcp.taskOptIn")}</label>}
         <label className="mcp-approval"><input type="checkbox" checked={approve} disabled={busy!==null}
           onChange={e=>setApprove(e.target.checked)}/>{t("mcp.approve")}</label>
         <button disabled={!approve || busy!==null} onClick={()=>void call()}>{t("mcp.call")}</button>
         {busy==="call" && <LoadingBlock label={t("mcp.running")} lines={3}/>}
+        {taskNotice&&<p role="status">{taskNotice}</p>}
         {result && <pre className="mcp-result">{result}</pre>}
       </section>}
     </>}

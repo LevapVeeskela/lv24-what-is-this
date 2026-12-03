@@ -78,6 +78,7 @@ pub(super) struct HttpPeer {
     session: Option<HeaderValue>,
     version: Option<String>,
     modern: bool,
+    tasks: bool,
 }
 impl HttpPeer {
     pub(super) fn new(cfg: &HttpConfig) -> Result<Self> {
@@ -118,6 +119,7 @@ impl HttpPeer {
             version: (cfg.protocol == HttpProtocol::Stateless2026)
                 .then(|| MODERN_VERSION.to_owned()),
             modern: cfg.protocol == HttpProtocol::Stateless2026,
+            tasks: false,
         })
     }
     pub(super) async fn new_oauth(
@@ -147,9 +149,13 @@ impl HttpPeer {
             version: (cfg.protocol == HttpProtocol::Stateless2026)
                 .then(|| MODERN_VERSION.to_owned()),
             modern: cfg.protocol == HttpProtocol::Stateless2026,
+            tasks: false,
         })
     }
 
+    pub(super) fn enable_tasks(&mut self) {
+        self.tasks = true;
+    }
     pub(super) fn modern(&self) -> bool {
         self.modern
     }
@@ -193,6 +199,11 @@ impl HttpPeer {
                 request = request
                     .header("Mcp-Name", encode_header(name)?)
                     .headers(mirrored);
+            } else if matches!(method, "tasks/get" | "tasks/cancel") {
+                let id = value["params"]["taskId"]
+                    .as_str()
+                    .ok_or_else(|| err("missing task id"))?;
+                request = request.header("Mcp-Name", encode_header(id)?);
             }
         }
         let response = request
@@ -256,12 +267,18 @@ impl HttpPeer {
             return Err(err("continuation requires modern transport"));
         }
         if self.modern {
-            if !matches!(method, "server/discover" | "tools/list" | "tools/call") {
+            if !(matches!(method, "server/discover" | "tools/list" | "tools/call")
+                || (self.tasks && matches!(method, "tasks/get" | "tasks/cancel")))
+            {
                 return Err(err("unsupported modern MCP method"));
             }
             params["_meta"] = json!({"io.modelcontextprotocol/protocolVersion":MODERN_VERSION,
                 "io.modelcontextprotocol/clientInfo":{"name":"what-is-this","version":crate::VERSION},
                 "io.modelcontextprotocol/clientCapabilities":{}});
+            if self.tasks {
+                params["_meta"]["io.modelcontextprotocol/clientCapabilities"] =
+                    json!({"extensions":{"io.modelcontextprotocol/tasks":{}}});
+            }
         }
         let mut response = self
             .post(
@@ -331,6 +348,16 @@ impl HttpPeer {
         Err(err("HTTP MCP stream ended without a complete response"))
     }
     fn complete(&self, method: &str, allow_state: bool, result: Value) -> Result<Value> {
+        if self.tasks && method == "tools/call" && result["resultType"] == "task" {
+            crate::mcp_result::classify(method, &result)?;
+            return Ok(result);
+        }
+        if self.tasks && method == "tasks/get" {
+            if result.is_object() && result["resultType"] == "complete" {
+                return Ok(result);
+            }
+            return Err(err("invalid task status envelope"));
+        }
         if self.modern && allow_state {
             crate::mcp_result::complete_or_state(method, result)
         } else if self.modern {
