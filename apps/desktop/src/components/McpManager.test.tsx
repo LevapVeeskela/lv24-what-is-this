@@ -346,3 +346,50 @@ describe("Manual Tasks lifecycle",()=>{
     expect(calls.mock.calls.filter(c=>c[0]==="mcp_poll_task")).toHaveLength(1);
   });
 });
+
+describe("Task form responses",()=>{
+  it("requires separate form opt-in and explicit submit of reviewed content",async()=>{
+    const id="local";
+    const configured={enabled:true,command:"",args:[],env:[],cwd:null,http:{url:"http://127.0.0.1:9999/mcp",protocol:"stateless_2026"}};
+    const registry={version:1,servers:{[id]:configured}};
+    const calls=vi.fn();
+    mockIPC((cmd,args)=>{
+      calls(cmd,args);
+      if(cmd==="mcp_get")return {registry,servers:[{id,enabled:true,installed:true}],configPath:"fixture/mcp.json"};
+      if(cmd==="mcp_probe")return [tool];
+      if(cmd==="mcp_begin_task_call")return {kind:"tracking",ticket:"task-ticket",view:{status:"working",pollAfterMs:1000,result:null,forms:[]}};
+      if(cmd==="mcp_poll_task")return {kind:"tracking",ticket:"task-ticket",view:{status:"input_required",pollAfterMs:1000,result:null,forms:[{id:"form-one",message:"Choose a value",schema:{type:"object",properties:{value:{type:"string"}},required:["value"]}}]}};
+      if(cmd==="mcp_update_task"){
+        const response=(args as {responses:Record<string,{content?:{value?:unknown}}>}).responses["form-one"];
+        if(response.content?.value!=="ok")return {kind:"invalid_input",ticket:"task-ticket",view:{status:"input_required",pollAfterMs:1000,result:null,forms:[{id:"form-one",message:"Choose a value",schema:{type:"object",properties:{value:{type:"string"}},required:["value"]}}]}};
+        return {kind:"tracking",ticket:"task-ticket",view:{status:"working",pollAfterMs:30000,result:null,forms:[]}};
+      }
+      if(cmd==="mcp_discard_task")return null;
+      throw Error("unexpected command");
+    });
+    render(<McpManager t={t} onClose={()=>undefined}/>);
+    const user=userEvent.setup();
+    await user.click(await screen.findByRole("button",{name:t("mcp.probe")}));
+    await user.click(await screen.findByRole("button",{name:/brain_search/}));
+    await user.click(screen.getByRole("checkbox",{name:t("mcp.taskOptIn")}));
+    await user.click(screen.getByRole("checkbox",{name:t("mcp.formOptIn")}));
+    await user.click(screen.getByRole("checkbox",{name:t("mcp.approve")}));
+    await user.click(screen.getByRole("button",{name:t("mcp.call")}));
+    await screen.findByText("Choose a value",{},{timeout:3000});
+    expect(calls.mock.calls.find(c=>c[0]==="mcp_begin_task_call")?.[1]).toMatchObject({allowForms:true});
+    expect(calls.mock.calls.filter(c=>c[0]==="mcp_update_task")).toHaveLength(0);
+    const send=screen.getByRole("button",{name:t("mcp.formSubmit")});
+    expect((send as HTMLButtonElement).disabled).toBe(true);
+    await user.selectOptions(screen.getByLabelText(t("mcp.formAction")),"accept");
+    fireEvent.change(screen.getByLabelText(t("mcp.formContent")),{target:{value:'{"value":7}'}});
+    await user.click(send);
+    await screen.findByText(t("mcp.formInvalidSchema"));
+    expect(screen.getByLabelText(t("mcp.formContent"))).toHaveProperty("value",'{"value":7}');
+    fireEvent.change(screen.getByLabelText(t("mcp.formContent")),{target:{value:'{"value":"ok"}'}});
+    await user.click(send);
+    await waitFor(()=>expect(calls.mock.calls.filter(c=>c[0]==="mcp_update_task").at(-1)).toEqual(["mcp_update_task",{ticket:"task-ticket",responses:{"form-one":{action:"accept",content:{value:"ok"}}}}]));
+    expect(calls.mock.calls.filter(c=>c[0]==="mcp_begin_task_call")).toHaveLength(1);
+    await screen.findByText(t("mcp.taskWorking"));
+    await user.click(screen.getByRole("button",{name:t("mcp.taskDiscard")}));
+  });
+});

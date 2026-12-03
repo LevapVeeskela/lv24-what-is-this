@@ -279,6 +279,10 @@ pub enum TaskReply {
     Finished {
         view: wit_core::mcp_host::TaskView,
     },
+    InvalidInput {
+        ticket: String,
+        view: wit_core::mcp_host::TaskView,
+    },
 }
 
 fn store_task(
@@ -338,6 +342,7 @@ pub async fn mcp_begin_task_call(
     tool: Tool,
     args: Value,
     expected: Server,
+    allow_forms: Option<bool>,
 ) -> Result<TaskReply, String> {
     let _guard = runtime
         .operation
@@ -345,9 +350,15 @@ pub async fn mcp_begin_task_call(
         .map_err(|_| "MCP operation in progress".to_owned())?;
     runtime.clear_pending_state()?;
     let registry = matching_server(&id, &expected)?;
-    match wit_core::mcp_host::begin_task_call(&registry, &id, &tool, args)
-        .await
-        .map_err(|e| e.to_string())?
+    match wit_core::mcp_host::begin_task_call_with_forms(
+        &registry,
+        &id,
+        &tool,
+        args,
+        allow_forms.unwrap_or(false),
+    )
+    .await
+    .map_err(|e| e.to_string())?
     {
         wit_core::mcp_host::TaskOutcome::Complete(result) => Ok(TaskReply::Complete { result }),
         wit_core::mcp_host::TaskOutcome::Task(task) => store_task(&runtime, task),
@@ -366,6 +377,33 @@ pub async fn mcp_poll_task(
     let mut task = take_task(&runtime, &ticket)?;
     let registry = Registry::load(&paths()?).map_err(|e| e.to_string())?;
     task.poll(&registry).await.map_err(|e| e.to_string())?;
+    store_task(&runtime, task)
+}
+
+#[tauri::command(async)]
+pub async fn mcp_update_task(
+    runtime: State<'_, McpRuntime>,
+    ticket: String,
+    responses: Value,
+) -> Result<TaskReply, String> {
+    let _guard = runtime
+        .operation
+        .try_lock()
+        .map_err(|_| "MCP operation in progress".to_owned())?;
+    let mut task = take_task(&runtime, &ticket)?;
+    let registry = Registry::load(&paths()?).map_err(|e| e.to_string())?;
+    if !task
+        .check_responses(&registry, &responses)
+        .map_err(|e| e.to_string())?
+    {
+        return match store_task(&runtime, task)? {
+            TaskReply::Tracking { ticket, view } => Ok(TaskReply::InvalidInput { ticket, view }),
+            _ => Err("MCP task no longer accepts input".into()),
+        };
+    }
+    task.update(&registry, responses)
+        .await
+        .map_err(|e| e.to_string())?;
     store_task(&runtime, task)
 }
 

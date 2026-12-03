@@ -213,6 +213,7 @@ pub fn run() {
             commands::mcp::mcp_discard_state_call,
             commands::mcp::mcp_begin_task_call,
             commands::mcp::mcp_poll_task,
+            commands::mcp::mcp_update_task,
             commands::mcp::mcp_cancel_task,
             commands::mcp::mcp_discard_task,
             commands::mcp::mcp_oauth_discover,

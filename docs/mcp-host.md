@@ -630,3 +630,48 @@ configuration drift, input isolation, and user approval/cancellation UX.
 The tests use isolated mock HTTP endpoints and Tauri IPC mocks. Actual
 published SDK Tasks interoperability and native WebView E2E are not yet
 verified. See the [Tasks extension specification](https://tasks.extensions.modelcontextprotocol.io/specification/2026-07-28/tasks).
+
+## Wave 6: bounded form elicitation for Tasks (development)
+
+An additional per-call opt-in enables form elicitation during a local
+HTTP task. The client advertises `elicitation: {form:{}}` only for that
+approved task path. URL mode, sampling, roots and automatic answers are
+not enabled. MRTR before task creation remains complete/state-only via
+its separate manual flow; initial form requests on the Tasks path are
+refused, not retried.
+
+The shared Rust FormBatch policy accepts up to four flat forms with up to
+12 properties each. Supported field types are string (including simple
+enum and length constraints), finite number, integer and boolean.
+Required fields, bounds, types and exact IDs are checked; unknown schema
+keywords, nested structures, format constraints, array/oneOf/anyOf enums
+and URL requests are refused. This is a deliberate subset of the form
+mode specification, not general JSON Schema support. Obvious credential
+field names and descriptions are rejected heuristically; this cannot
+establish that every server request is harmless. No default or personal
+data is filled automatically. The UI identifies the server and tool,
+shows the request and schema, requires an explicit accept/decline/cancel
+for each form, and warns against providing secrets. Content is edited
+as a reviewed JSON object in this developer-oriented first UI.
+
+A valid form answer is sent only as `tasks/update` with the bound task ID,
+correct routing headers and the server-issued outstanding request IDs.
+The backend validates the exact original schema before network I/O.
+Local validation failure preserves the task and permits correction; a
+network error or uncertain acknowledgement never authorizes replay. The
+InputLedger retains bounded hashes of answered requests, not response
+content. It consumes each ID before sending and rejects changed meaning
+for already seen IDs. Repeated old snapshots after ACK are skipped while
+polling continues; a mixed snapshot exposes only new outstanding forms.
+Tracking remains capped at 32 lifetime input IDs, 120 polls and five
+minutes. Nothing is persisted. Agent and ordinary complete-only calls
+remain unchanged.
+
+Tests: six shared policy/ledger tests, five Tasks HTTP contract tests
+(including eventual consistency after update), and a Desktop IPC test
+covering explicit opt-in, correction after local validation failure, and
+submission. No external SDK Tasks or native WebView form acceptance yet.
+
+References: [Elicitation](https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation),
+[MRTR](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr),
+[Tasks update](https://tasks.extensions.modelcontextprotocol.io/specification/2026-07-28/tasks#task-update-requests).

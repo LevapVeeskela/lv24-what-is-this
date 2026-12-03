@@ -1,7 +1,10 @@
 //! Explicit local HTTP Tasks extension. No task input capabilities or durable
 //! storage; a task handle is backend-owned, and no original call is replayed.
 use super::{DEADLINE, Peer, Registry, Server, Tool, Transport, err};
-use crate::Result;
+use crate::{
+    Result,
+    mcp_elicitation::{FormRequest, InputLedger},
+};
 use rand_core::{OsRng, TryRngCore};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -33,6 +36,7 @@ pub struct TaskView {
     pub status: TaskStatus,
     pub poll_after_ms: u64,
     pub result: Option<Value>,
+    pub forms: Vec<FormRequest>,
 }
 
 pub enum TaskOutcome {
@@ -53,6 +57,8 @@ pub struct TaskCall {
     next_poll: Instant,
     polls: u16,
     view: TaskView,
+    forms_enabled: bool,
+    inputs: InputLedger,
 }
 
 fn parse_status(value: &Value) -> Result<TaskStatus> {
@@ -198,7 +204,19 @@ impl TaskCall {
         if value["taskId"] != self.task_id || value["createdAt"] != self.created {
             return Err(err("task identity changed"));
         }
-        let status = parse_status(&value)?;
+        let mut status = parse_status(&value)?;
+        let forms = if status == TaskStatus::InputRequired && self.forms_enabled {
+            match self.inputs.observe(&value["inputRequests"])? {
+                Some(batch) => batch.forms().to_vec(),
+                None => {
+                    status = TaskStatus::Working;
+                    Vec::new()
+                }
+            }
+        } else {
+            self.inputs.clear_outstanding();
+            Vec::new()
+        };
         let result = if status == TaskStatus::Completed {
             let mut result = value["result"].clone();
             // The nested result is a normal CallToolResult. Some servers
@@ -217,7 +235,53 @@ impl TaskCall {
             status,
             poll_after_ms: delay.as_millis().min(u64::MAX as u128) as u64,
             result,
+            forms,
         };
+        Ok(())
+    }
+    /// Send only schema-validated responses to currently outstanding requests.
+    /// The ledger consumes IDs before network IO; never retry after a lost ACK.
+    /// Local validation only; a failed check never sends or consumes input.
+    pub fn check_responses(&self, registry: &Registry, responses: &Value) -> Result<bool> {
+        self.validate(registry)?;
+        if !self.forms_enabled
+            || self.view.status != TaskStatus::InputRequired
+            || self.view.forms.is_empty()
+        {
+            return Err(err("no approved task input is outstanding"));
+        }
+        Ok(self.inputs.check(responses).is_ok())
+    }
+    pub async fn update(&mut self, registry: &Registry, responses: Value) -> Result<()> {
+        self.validate(registry)?;
+        if !self.forms_enabled
+            || self.view.status != TaskStatus::InputRequired
+            || self.view.forms.is_empty()
+        {
+            return Err(err("no approved task input is outstanding"));
+        }
+        let responses = self.inputs.consume(&responses)?;
+        self.view.forms.clear();
+        let value = tokio::time::timeout(
+            DEADLINE.min(self.remaining()),
+            self.peer.request(
+                "tasks/update",
+                json!({"taskId":self.task_id,"inputResponses":responses}),
+            ),
+        )
+        .await
+        .map_err(|_| err("task update delivery uncertain; no retry"))??;
+        if value
+            .as_object()
+            .is_none_or(|m| m.keys().any(|k| k != "resultType" && k != "_meta"))
+            || value["resultType"] != "complete"
+        {
+            return Err(err("invalid task update acknowledgement"));
+        }
+        self.view.status = TaskStatus::Working;
+        self.next_poll = Instant::now()
+            .checked_add(Duration::from_millis(self.view.poll_after_ms))
+            .unwrap_or(self.expires);
         Ok(())
     }
     /// Ack means intent accepted, not that execution actually stopped.
@@ -250,6 +314,16 @@ pub async fn begin_task_call(
     tool: &Tool,
     args: Value,
 ) -> Result<TaskOutcome> {
+    begin_task_call_with_forms(registry, id, tool, args, false).await
+}
+
+pub async fn begin_task_call_with_forms(
+    registry: &Registry,
+    id: &str,
+    tool: &Tool,
+    args: Value,
+    allow_forms: bool,
+) -> Result<TaskOutcome> {
     registry.validate()?;
     let server = registry.enabled(id)?;
     if !server.supports_manual_tasks() {
@@ -279,6 +353,9 @@ pub async fn begin_task_call(
             return Err(err("unsupported Tasks transport"));
         };
         http.enable_tasks();
+        if allow_forms {
+            http.enable_forms();
+        }
         let mut random = [0u8; 32];
         OsRng
             .try_fill_bytes(&mut random)
@@ -296,6 +373,7 @@ pub async fn begin_task_call(
             status: TaskStatus::Working,
             poll_after_ms: delay.as_millis().min(u64::MAX as u128) as u64,
             result: None,
+            forms: Vec::new(),
         };
         Ok(TaskOutcome::Task(Box::new(TaskCall {
             ticket: hex::encode(random),
@@ -315,6 +393,8 @@ pub async fn begin_task_call(
             next_poll: start.checked_add(delay).unwrap_or(expires),
             polls: 0,
             view,
+            forms_enabled: allow_forms,
+            inputs: InputLedger::default(),
         })))
     })
     .await
@@ -348,6 +428,7 @@ mod tests {
             let method=r["method"].as_str().unwrap();
             let caps=&r["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"];
             assert_eq!(request.headers.get("mcp-method").unwrap().to_str().unwrap(),method);
+            let task_caps=if mode=="forms"{json!({"extensions":{"io.modelcontextprotocol/tasks":{}},"elicitation":{"form":{}}})}else{json!({"extensions":{"io.modelcontextprotocol/tasks":{}}})};
             let result=match method{
                 "server/discover"=>{
                     assert_eq!(caps,&json!({}));
@@ -358,16 +439,17 @@ mod tests {
                 "tools/list"=>{assert_eq!(caps,&json!({}));json!({"resultType":"complete","tools":[{"name":"echo","description":"fixture","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}]})},
                 "tools/call"=>{
                     assert_eq!(r["params"]["arguments"],json!({"text":"original"}));
-                    if mode=="agent"{assert_eq!(caps,&json!({}));}else{assert_eq!(caps,&json!({"extensions":{"io.modelcontextprotocol/tasks":{}}}));}
+                    if mode=="agent"{assert_eq!(caps,&json!({}));}else{assert_eq!(caps,&task_caps);}
                     assert_eq!(request.headers.get("mcp-name").unwrap().to_str().unwrap(),"echo");
                     if mode=="sync"{json!({"resultType":"complete","content":[]})}else{task("task","working")}
                 },
                 "tasks/get"=>{
-                    assert_eq!(caps,&json!({"extensions":{"io.modelcontextprotocol/tasks":{}}}));
+                    assert_eq!(caps,&task_caps);
                     assert_eq!(r["params"]["taskId"],"private-task");
                     assert_eq!(request.headers.get("mcp-name").unwrap().to_str().unwrap(),"private-task");
                     let n=count.fetch_add(1,Ordering::SeqCst);
                     match mode{
+                        "forms" if n<2=>{let mut v=task("complete","input_required");v["inputRequests"]=json!({"form-one":{"method":"elicitation/create","params":{"mode":"form","message":"Choose a value","requestedSchema":{"type":"object","properties":{"value":{"type":"string","enum":["ok"]}},"required":["value"]}}}});v},
                         "wrong-id"=>{let mut v=task("complete","working");v["taskId"]=json!("other");v},
                         "input"=>{let mut v=task("complete","input_required");v["inputRequests"]=json!({"one":{"method":"elicitation/create","params":{"message":"private"}}});v},
                         "failed"=>{let mut v=task("complete","failed");v["error"]=json!({"code":-32603,"message":"private failure"});v},
@@ -376,8 +458,15 @@ mod tests {
                         _=>{let mut v=task("complete","completed");v["result"]=json!({"content":[{"type":"text","text":"done"}],"isError":true});v}
                     }
                 },
+                "tasks/update"=>{
+                    assert_eq!(caps,&task_caps);
+                    assert_eq!(r["params"]["taskId"],"private-task");
+                    assert_eq!(request.headers.get("mcp-name").unwrap().to_str().unwrap(),"private-task");
+                    assert_eq!(r["params"]["inputResponses"],json!({"form-one":{"action":"accept","content":{"value":"ok"}}}));
+                    json!({"resultType":"complete"})
+                },
                 "tasks/cancel"=>{
-                    assert_eq!(caps,&json!({"extensions":{"io.modelcontextprotocol/tasks":{}}}));
+                    assert_eq!(caps,&task_caps);
                     assert_eq!(r["params"]["taskId"],"private-task");
                     assert_eq!(request.headers.get("mcp-name").unwrap().to_str().unwrap(),"private-task");
                     json!({"resultType":"complete"})
@@ -499,5 +588,58 @@ mod tests {
                 t.cancel(&r).await.unwrap();
             }
         }
+    }
+
+    #[tokio::test]
+    async fn task_update_deduplicates_old_input_and_completes_without_replay() {
+        let (server, r, tool, _) = fixture(true, "forms").await;
+        let TaskOutcome::Task(mut t) =
+            begin_task_call_with_forms(&r, "local", &tool, json!({"text":"original"}), true)
+                .await
+                .unwrap()
+        else {
+            panic!("expected task")
+        };
+        t.next_poll = Instant::now();
+        t.poll(&r).await.unwrap();
+        assert_eq!(t.view().forms.len(), 1);
+        assert_eq!(t.view().forms[0].id, "form-one");
+        assert!(
+            t.update(
+                &r,
+                json!({"form-one":{"action":"accept","content":{"value":7}}})
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 4);
+        let answer = json!({"form-one":{"action":"accept","content":{"value":"ok"}}});
+        t.update(&r, answer.clone()).await.unwrap();
+        assert!(t.update(&r, answer).await.is_err());
+        t.next_poll = Instant::now();
+        t.poll(&r).await.unwrap();
+        assert!(t.view().status == TaskStatus::Working);
+        assert!(t.view().forms.is_empty());
+        t.next_poll = Instant::now();
+        t.poll(&r).await.unwrap();
+        assert!(t.finished());
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 7);
+        let methods: Vec<Value> = reqs
+            .iter()
+            .map(|r| serde_json::from_slice::<Value>(&r.body).unwrap()["method"].clone())
+            .collect();
+        assert_eq!(
+            methods,
+            vec![
+                json!("server/discover"),
+                json!("tools/list"),
+                json!("tools/call"),
+                json!("tasks/get"),
+                json!("tasks/update"),
+                json!("tasks/get"),
+                json!("tasks/get")
+            ]
+        );
     }
 }

@@ -858,7 +858,9 @@ mod mrtr;
 pub use mrtr::{ManualStateOutcome, PendingStateCall, begin_state_call};
 #[path = "mcp_tasks.rs"]
 mod tasks;
-pub use tasks::{TaskCall, TaskOutcome, TaskStatus, TaskView, begin_task_call};
+pub use tasks::{
+    TaskCall, TaskOutcome, TaskStatus, TaskView, begin_task_call, begin_task_call_with_forms,
+};
 
 #[cfg(test)]
 mod tests {

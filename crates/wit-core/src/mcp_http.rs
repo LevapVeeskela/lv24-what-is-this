@@ -79,6 +79,7 @@ pub(super) struct HttpPeer {
     version: Option<String>,
     modern: bool,
     tasks: bool,
+    forms: bool,
 }
 impl HttpPeer {
     pub(super) fn new(cfg: &HttpConfig) -> Result<Self> {
@@ -120,6 +121,7 @@ impl HttpPeer {
                 .then(|| MODERN_VERSION.to_owned()),
             modern: cfg.protocol == HttpProtocol::Stateless2026,
             tasks: false,
+            forms: false,
         })
     }
     pub(super) async fn new_oauth(
@@ -150,11 +152,15 @@ impl HttpPeer {
                 .then(|| MODERN_VERSION.to_owned()),
             modern: cfg.protocol == HttpProtocol::Stateless2026,
             tasks: false,
+            forms: false,
         })
     }
 
     pub(super) fn enable_tasks(&mut self) {
         self.tasks = true;
+    }
+    pub(super) fn enable_forms(&mut self) {
+        self.forms = true;
     }
     pub(super) fn modern(&self) -> bool {
         self.modern
@@ -199,7 +205,7 @@ impl HttpPeer {
                 request = request
                     .header("Mcp-Name", encode_header(name)?)
                     .headers(mirrored);
-            } else if matches!(method, "tasks/get" | "tasks/cancel") {
+            } else if matches!(method, "tasks/get" | "tasks/cancel" | "tasks/update") {
                 let id = value["params"]["taskId"]
                     .as_str()
                     .ok_or_else(|| err("missing task id"))?;
@@ -268,7 +274,8 @@ impl HttpPeer {
         }
         if self.modern {
             if !(matches!(method, "server/discover" | "tools/list" | "tools/call")
-                || (self.tasks && matches!(method, "tasks/get" | "tasks/cancel")))
+                || (self.tasks && matches!(method, "tasks/get" | "tasks/cancel"))
+                || (self.tasks && self.forms && method == "tasks/update"))
             {
                 return Err(err("unsupported modern MCP method"));
             }
@@ -278,6 +285,10 @@ impl HttpPeer {
             if self.tasks {
                 params["_meta"]["io.modelcontextprotocol/clientCapabilities"] =
                     json!({"extensions":{"io.modelcontextprotocol/tasks":{}}});
+            }
+            if self.forms {
+                params["_meta"]["io.modelcontextprotocol/clientCapabilities"]["elicitation"] =
+                    json!({"form":{}});
             }
         }
         let mut response = self
