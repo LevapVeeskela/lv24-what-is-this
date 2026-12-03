@@ -282,20 +282,6 @@ async fn post_form(client: &reqwest::Client, endpoint: Url, body: String) -> Res
         .map_err(|_| invalid())?;
     bounded_body(response, MAX_RECORD).await
 }
-/// Exchange exactly once. The caller owns configuration generation checks and
-/// must explicitly approve the token endpoint origin before this call.
-async fn exchange_code(
-    binding: &TokenBinding,
-    grant: AuthorizationGrant,
-    origins: &[Origin],
-) -> Result<OAuthToken> {
-    let form = code_form(binding, &grant)?;
-    let scopes = &grant.request_binding.as_ref().ok_or_else(invalid)?.scopes;
-    let issued = now()?;
-    let body = post_token(binding, form, origins).await?;
-    parse_token(&body, binding, scopes, None, issued)
-}
-
 /// Refresh once. Caller MUST serialize refresh per binding, re-read the stored
 /// record under that lock, and persist the result before using it.
 async fn refresh_token(
@@ -303,17 +289,22 @@ async fn refresh_token(
     old: &OAuthToken,
     origins: &[Origin],
 ) -> Result<OAuthToken> {
+    let form = refresh_form(binding, old)?;
+    let refresh = old.0.refresh_token.as_deref().ok_or_else(invalid)?;
+    let issued = now()?;
+    let body = post_token(binding, form, origins).await?;
+    parse_token(&body, binding, &old.0.scopes, Some(refresh), issued)
+}
+
+fn refresh_form(binding: &TokenBinding, old: &OAuthToken) -> Result<String> {
     validate_record(&old.0, binding)?;
     let refresh = old.0.refresh_token.as_deref().ok_or_else(invalid)?;
-    let form = url::form_urlencoded::Serializer::new(String::new())
+    Ok(url::form_urlencoded::Serializer::new(String::new())
         .append_pair("grant_type", "refresh_token")
         .append_pair("client_id", &binding.client)
         .append_pair("refresh_token", refresh)
         .append_pair("resource", &binding.resource)
-        .finish();
-    let issued = now()?;
-    let body = post_token(binding, form, origins).await?;
-    parse_token(&body, binding, &old.0.scopes, Some(refresh), issued)
+        .finish())
 }
 
 /// Own one manager per application process. A single mutex deliberately
@@ -354,10 +345,34 @@ impl TokenManager {
         origins: &[Origin],
         check: impl Fn() -> Result<()>,
     ) -> Result<()> {
+        self.authorize_with(binding, grant, origins, check, |form| {
+            post_token(binding, form, origins)
+        })
+        .await
+    }
+
+    // Keep the approval, configuration checks and persistence shared with
+    // the composed protocol test. The network closure is private.
+    async fn authorize_with<F, Fut>(
+        &self,
+        binding: &TokenBinding,
+        grant: AuthorizationGrant,
+        origins: &[Origin],
+        check: impl Fn() -> Result<()>,
+        send: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: std::future::Future<Output = Result<Vec<u8>>>,
+    {
         let _guard = self.gate.lock().await;
         binding.approve(origins)?;
         check()?;
-        let token = exchange_code(binding, grant, origins).await?;
+        let form = code_form(binding, &grant)?;
+        let scopes = &grant.request_binding.as_ref().ok_or_else(invalid)?.scopes;
+        let issued = now()?;
+        let body = send(form).await?;
+        let token = parse_token(&body, binding, scopes, None, issued)?;
         if token.access_token()?.is_none() {
             return Err(invalid());
         }
@@ -659,5 +674,158 @@ mod tests {
         cleanup.unwrap();
         assert!(loaded.unwrap().unwrap().has_refresh_token());
         assert!(load_token(&store, &b).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn composed_oauth_callback_exchange_refresh_and_logout() {
+        use crate::mcp_oauth_loopback::LoopbackCallback;
+        use std::collections::BTreeMap;
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+        let binding = binding("server-a");
+        let issuer = Url::parse(&binding.issuer).unwrap();
+        let resource = Url::parse(&binding.resource).unwrap();
+        let origins = [issuer.origin(), resource.origin()];
+        let meta = AuthorizationMetadata {
+            issuer_identifier: binding.issuer.clone(),
+            issuer: issuer.clone(),
+            authorization_endpoint: Url::parse("https://auth.example/authorize").unwrap(),
+            token_endpoint: Url::parse(&binding.token_endpoint).unwrap(),
+        };
+        let callback = LoopbackCallback::bind().await.unwrap();
+        let mut redirect = callback.redirect().clone();
+        let mut flow = PendingAuthorization::new(issuer, resource, redirect.clone()).unwrap();
+        let auth = authorization_url(
+            &meta,
+            &mut flow,
+            &binding.server,
+            &binding.client,
+            &binding.scopes,
+        )
+        .unwrap();
+        let params: BTreeMap<_, _> = auth.query_pairs().into_owned().collect();
+        assert_eq!(params["redirect_uri"], redirect.as_str());
+        assert_eq!(params["resource"], binding.resource);
+        assert_eq!(params["code_challenge_method"], "S256");
+        redirect
+            .query_pairs_mut()
+            .append_pair("state", &params["state"])
+            .append_pair("iss", &binding.issuer)
+            .append_pair("code", "fixture-code");
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()
+            .unwrap();
+        let (browser, grant) = tokio::join!(client.get(redirect).send(), callback.receive(flow));
+        let browser = browser.unwrap();
+        assert_eq!(browser.status().as_u16(), 200);
+        assert_eq!(browser.headers()["Cache-Control"], "no-store");
+        assert!(!browser.text().await.unwrap().contains("fixture-code"));
+        let grant = grant.unwrap();
+
+        // Only this test substitutes the final network hop. Production still
+        // calls pinned_client with approved public HTTPS endpoints.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(RESPONSE, "application/json"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST")).and(path("/refresh"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                r#"{"access_token":"rotated-access","refresh_token":"rotated-refresh","token_type":"Bearer","expires_in":3600,"scope":"read"}"#,
+                "application/json"))
+            .expect(1).mount(&server).await;
+        let endpoint = Url::parse(&format!("{}/token", server.uri())).unwrap();
+        let store = std::sync::Arc::new(MemoryStore::default());
+        let manager = TokenManager::new(store.clone());
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        let check = || {
+            checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        };
+        manager
+            .authorize_with(&binding, grant, &origins, check, |form| async {
+                post_form(&client, endpoint, form).await
+            })
+            .await
+            .unwrap();
+        assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(
+            manager
+                .access(&binding, &origins)
+                .await
+                .unwrap()
+                .unwrap()
+                .expose(),
+            "fake-access"
+        );
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let submitted: BTreeMap<_, _> = url::form_urlencoded::parse(&requests[0].body)
+            .into_owned()
+            .collect();
+        assert_eq!(submitted["grant_type"], "authorization_code");
+        assert_eq!(submitted["code"], "fixture-code");
+        assert_eq!(submitted["client_id"], params["client_id"]);
+        assert_eq!(submitted["redirect_uri"], params["redirect_uri"]);
+        assert_eq!(submitted["resource"], params["resource"]);
+        assert_eq!(
+            crate::mcp_oauth::pkce_s256(&submitted["code_verifier"]).unwrap(),
+            params["code_challenge"]
+        );
+
+        // Force expiration without sleeping or changing the system clock.
+        let expired = parse_token(RESPONSE, &binding, &binding.scopes, None, 100).unwrap();
+        save_token(store.as_ref(), &binding, &expired).unwrap();
+        let refresh_endpoint = Url::parse(&format!("{}/refresh", server.uri())).unwrap();
+        let bound = &binding;
+        let http = &client;
+        let token = manager
+            .access_with(&binding, |old| async move {
+                let refresh = old.0.refresh_token.as_deref().ok_or_else(invalid)?;
+                let form = refresh_form(bound, &old)?;
+                let body = post_form(http, refresh_endpoint, form).await?;
+                parse_token(&body, bound, &old.0.scopes, Some(refresh), now()?)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(token.expose(), "rotated-access");
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        let submitted: BTreeMap<_, _> = url::form_urlencoded::parse(&requests[1].body)
+            .into_owned()
+            .collect();
+        assert_eq!(submitted["grant_type"], "refresh_token");
+        assert_eq!(submitted["refresh_token"], "fake-refresh");
+        assert_eq!(submitted["resource"], binding.resource);
+        assert_eq!(
+            load_token(store.as_ref(), &binding)
+                .unwrap()
+                .unwrap()
+                .0
+                .refresh_token
+                .as_deref(),
+            Some("rotated-refresh")
+        );
+        assert_eq!(
+            manager
+                .access(&binding, &origins)
+                .await
+                .unwrap()
+                .unwrap()
+                .expose(),
+            "rotated-access"
+        );
+        manager.logout(&binding).await.unwrap();
+        assert!(manager.access(&binding, &origins).await.unwrap().is_none());
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
     }
 }

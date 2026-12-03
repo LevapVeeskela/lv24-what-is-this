@@ -78,3 +78,20 @@ the embedded trust root. It runs only on master, uses a reserved invalid
 URL and version 0.0.0, never publishes or uploads its signature, and
 does not create a tag. The actual release still must sign and verify its
 own payloads.
+
+## Signing and composed OAuth acceptance
+
+Signing preflight run 47138482880 succeeded for b3a3507: the configured
+release secret matches the updater's embedded public key. Actual release
+payload signing remains a separate gate.
+
+The composed_oauth_callback_exchange_refresh_and_logout test connects
+the real ephemeral loopback callback, PKCE S256 binding, token form
+validation, HTTP token exchange, persistence, refresh rotation and
+logout in one scenario. Only the final token endpoint network hop is
+substituted with a local HTTP fixture; production still uses its pinned
+public HTTPS transport. The independent Windows Keychain roundtrip
+passed with a unique synthetic entry which was removed. The OAuth
+suite passed 34 regular tests plus the opt-in keychain test; wit-core
+passed 281 regular tests, 13 opt-in tests skipped. This is not evidence
+of a successful external provider login.
