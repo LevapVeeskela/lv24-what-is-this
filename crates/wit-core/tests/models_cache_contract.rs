@@ -101,6 +101,7 @@ fn read_cache(path: &Path) -> ModelsCacheFile {
 /// `fetched_at_unix` and return its path inside a temp dir that must be
 /// kept alive for the duration of the test.
 fn seed_cache_at(
+    cfg: &ProviderConfig,
     dir: &tempfile::TempDir,
     provider: &str,
     fetched_at_unix: u64,
@@ -112,6 +113,7 @@ fn seed_cache_at(
         provider.to_string(),
         CachedModels {
             fetched_at_unix,
+            scope: wit_core::providers::model_cache_scope(cfg, false),
             models: ids.iter().map(ToString::to_string).collect(),
             reasoning_efforts: BTreeMap::new(),
         },
@@ -128,8 +130,14 @@ fn seed_cache_at(
 
 /// Seed a single-provider cache entry `age_secs` old and return its path
 /// inside a temp dir that must be kept alive for the duration of the test.
-fn seed_cache(dir: &tempfile::TempDir, provider: &str, age_secs: u64, ids: &[&str]) -> PathBuf {
-    seed_cache_at(dir, provider, NOW - age_secs, ids)
+fn seed_cache(
+    cfg: &ProviderConfig,
+    dir: &tempfile::TempDir,
+    provider: &str,
+    age_secs: u64,
+    ids: &[&str],
+) -> PathBuf {
+    seed_cache_at(cfg, dir, provider, NOW - age_secs, ids)
 }
 
 fn ids_of(models: &[ModelInfo]) -> Vec<&str> {
@@ -152,7 +160,13 @@ async fn fresh_cache_avoids_http() {
     // No mock is mounted: any HTTP request would 404 and fail or fall back,
     // so the received-request count below is the real assertion.
     let dir = tempfile::tempdir().expect("temp dir works");
-    let path = seed_cache(&dir, PROVIDER_ID, 100, &["cached-a", "cached-b"]);
+    let path = seed_cache(
+        &mock_cfg(&server),
+        &dir,
+        PROVIDER_ID,
+        100,
+        &["cached-a", "cached-b"],
+    );
 
     let (models, from_cache) =
         list_models_cached(&mock_cfg(&server), PROVIDER_ID, None, &path, NOW, false)
@@ -177,7 +191,7 @@ async fn stale_cache_fetches_and_persists() {
     let server = MockServer::start().await;
     mock_models_ok(&server, &["fresh-b", "fresh-a"]).await;
     let dir = tempfile::tempdir().expect("temp dir works");
-    let path = seed_cache(&dir, PROVIDER_ID, 90_000, &["stale"]);
+    let path = seed_cache(&mock_cfg(&server), &dir, PROVIDER_ID, 90_000, &["stale"]);
 
     let (models, from_cache) =
         list_models_cached(&mock_cfg(&server), PROVIDER_ID, None, &path, NOW, false)
@@ -204,7 +218,13 @@ async fn fetch_failure_falls_back_to_stale_cache() {
     let server = MockServer::start().await;
     mock_models_500(&server).await;
     let dir = tempfile::tempdir().expect("temp dir works");
-    let path = seed_cache(&dir, PROVIDER_ID, 90_000, &["stale-a", "stale-b"]);
+    let path = seed_cache(
+        &mock_cfg(&server),
+        &dir,
+        PROVIDER_ID,
+        90_000,
+        &["stale-a", "stale-b"],
+    );
 
     let (models, from_cache) =
         list_models_cached(&mock_cfg(&server), PROVIDER_ID, None, &path, NOW, false)
@@ -275,6 +295,7 @@ async fn other_providers_are_preserved_on_refresh() {
         "a".to_string(),
         CachedModels {
             fetched_at_unix: NOW - 90_000,
+            scope: wit_core::providers::model_cache_scope(&mock_cfg(&server), false),
             models: vec!["old-a".to_string()],
             reasoning_efforts: BTreeMap::new(),
         },
@@ -283,6 +304,7 @@ async fn other_providers_are_preserved_on_refresh() {
         "b".to_string(),
         CachedModels {
             fetched_at_unix: NOW - 100,
+            scope: None,
             models: vec!["keep-b".to_string()],
             reasoning_efforts: BTreeMap::new(),
         },
@@ -313,7 +335,7 @@ async fn force_true_bypasses_fresh_cache() {
     let server = MockServer::start().await;
     mock_models_ok(&server, &["live"]).await;
     let dir = tempfile::tempdir().expect("temp dir works");
-    let path = seed_cache(&dir, PROVIDER_ID, 100, &["cached"]);
+    let path = seed_cache(&mock_cfg(&server), &dir, PROVIDER_ID, 100, &["cached"]);
 
     let (models, from_cache) =
         list_models_cached(&mock_cfg(&server), PROVIDER_ID, None, &path, NOW, true)
@@ -334,7 +356,13 @@ async fn exact_ttl_boundary_is_still_fresh() {
     let server = MockServer::start().await;
     // No mock: any HTTP request would 404, so success proves no fetch.
     let dir = tempfile::tempdir().expect("temp dir works");
-    let path = seed_cache(&dir, PROVIDER_ID, MODELS_TTL_SECS, &["edge"]);
+    let path = seed_cache(
+        &mock_cfg(&server),
+        &dir,
+        PROVIDER_ID,
+        MODELS_TTL_SECS,
+        &["edge"],
+    );
 
     let (models, from_cache) =
         list_models_cached(&mock_cfg(&server), PROVIDER_ID, None, &path, NOW, false)
@@ -361,7 +389,13 @@ async fn future_timestamp_counts_as_fresh() {
     // fall back to the stale entry with the same asserted ids, so the
     // received-request count below is what makes this test discriminating.
     let dir = tempfile::tempdir().expect("temp dir works");
-    let path = seed_cache_at(&dir, PROVIDER_ID, NOW + 100, &["skewed"]);
+    let path = seed_cache_at(
+        &mock_cfg(&server),
+        &dir,
+        PROVIDER_ID,
+        NOW + 100,
+        &["skewed"],
+    );
 
     let (models, from_cache) =
         list_models_cached(&mock_cfg(&server), PROVIDER_ID, None, &path, NOW, false)
@@ -387,7 +421,13 @@ async fn future_timestamp_within_skew_is_fresh() {
     // No mock mounted: the zero-request assertion is the discriminating
     // check (a stale fallback would return the same ids).
     let dir = tempfile::tempdir().expect("temp dir works");
-    let path = seed_cache_at(&dir, PROVIDER_ID, NOW + MAX_FUTURE_SKEW_SECS, &["skewed"]);
+    let path = seed_cache_at(
+        &mock_cfg(&server),
+        &dir,
+        PROVIDER_ID,
+        NOW + MAX_FUTURE_SKEW_SECS,
+        &["skewed"],
+    );
 
     let (models, from_cache) =
         list_models_cached(&mock_cfg(&server), PROVIDER_ID, None, &path, NOW, false)
@@ -413,6 +453,7 @@ async fn future_timestamp_beyond_skew_refetches() {
     mock_models_ok(&server, &["live"]).await;
     let dir = tempfile::tempdir().expect("temp dir works");
     let path = seed_cache_at(
+        &mock_cfg(&server),
         &dir,
         PROVIDER_ID,
         NOW + MAX_FUTURE_SKEW_SECS + 1,
@@ -560,8 +601,9 @@ async fn old_cache_without_reasoning_efforts_map_still_loads() {
     let dir = tempfile::tempdir().expect("temp dir works");
     let path = dir.path().join("models.json");
     let legacy = format!(
-        r#"{{"version":1,"providers":{{"{PROVIDER_ID}":{{"fetched_at_unix":{},"models":["glm-5.3-flash","mystery"]}}}}}}"#,
-        NOW - 100
+        r#"{{"version":1,"providers":{{"{PROVIDER_ID}":{{"fetched_at_unix":{},"scope":"{}","models":["glm-5.3-flash","mystery"]}}}}}}"#,
+        NOW - 100,
+        wit_core::providers::model_cache_scope(&mock_cfg(&server), false).unwrap()
     );
     std::fs::write(&path, legacy).expect("legacy cache seed writes");
 
@@ -576,4 +618,58 @@ async fn old_cache_without_reasoning_efforts_map_still_loads() {
         [("glm-5.3-flash", all_levels), ("mystery", Vec::new()),],
         "missing levels fall back to known_reasoning_efforts"
     );
+}
+
+#[tokio::test]
+async fn simultaneous_refreshes_preserve_all_provider_entries() {
+    use std::time::Duration;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(100))
+                .set_body_json(models_body(&["fresh"])),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = seed_cache(
+        &mock_cfg(&server),
+        &dir,
+        "existing",
+        100,
+        &["existing-model"],
+    );
+    let cfg = mock_cfg(&server);
+    let (first, second) = tokio::join!(
+        list_models_cached(&cfg, "first", None, &path, NOW, true),
+        list_models_cached(&cfg, "second", None, &path, NOW, true),
+    );
+    assert!(!first.unwrap().1);
+    assert!(!second.unwrap().1);
+    let file = read_cache(&path);
+    assert_eq!(file.providers.len(), 3);
+    for id in ["existing", "first", "second"] {
+        assert!(file.providers.contains_key(id), "missing {id}");
+    }
+}
+
+#[tokio::test]
+async fn oversized_cache_is_ignored_and_replaced_on_success() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("models.json");
+    let file = std::fs::File::create(&path).unwrap();
+    file.set_len(17 * 1024 * 1024).unwrap();
+    drop(file);
+    let server = MockServer::start().await;
+    mock_models_ok(&server, &["fresh"]).await;
+    let (models, from_cache) =
+        list_models_cached(&mock_cfg(&server), PROVIDER_ID, None, &path, NOW, false)
+            .await
+            .unwrap();
+    assert!(!from_cache);
+    assert_eq!(ids_of(&models), vec!["fresh"]);
+    assert!(std::fs::metadata(&path).unwrap().len() < 4096);
 }

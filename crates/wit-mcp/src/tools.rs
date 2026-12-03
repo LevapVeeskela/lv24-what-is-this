@@ -8,7 +8,7 @@
 //! `failed to deserialize parameters: …` message. Unknown tools and other
 //! protocol violations remain JSON-RPC protocol errors.
 //!
-//! [`wit_ask`](ask_tool) and [`context_preview_tool`] return **summaries**
+//! [`wit_ask`](ask_tool) and [`context_preview_cancellable`] return **summaries**
 //! only: per-file accounting (`ContextFile`), byte/token totals and the
 //! truncation flag. The preview also returns the selection manifest as a
 //! `roots` array (display name, kind and file count per selected root), so
@@ -52,16 +52,20 @@
 use std::collections::HashSet;
 use std::env;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use schemars::JsonSchema;
 use serde::Deserialize;
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use wit_core::{
     ApiKeySource, ChatEvent, ChatRequest, Config, ContextBundle, KEYRING_SERVICE, KeyringStore,
     ProviderClient, ProviderConfig, ProviderKind, SecretStore, SecretString, Usage, WalkResult,
-    WitError, assemble, build_messages, list_models_cached,
-    resolve_api_key as core_resolve_api_key, walk,
+    WitError, assemble_cancellable, list_models_cached, prioritize_paths,
+    resolve_api_key as core_resolve_api_key, walk_cancellable,
 };
 
 use crate::server::AppContext;
@@ -86,6 +90,45 @@ const MAX_SELECTED_PATH_LEN: usize = wit_contract::request::MAX_PATH_LEN;
 /// already fails a silent stream; this outer limit also bounds a provider
 /// that keeps trickling bytes without ever finishing.
 const STREAM_TOTAL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// Limit CPU/filesystem/keychain work independently of network streams.
+const MAX_BLOCKING_JOBS: usize = 4;
+static BLOCKING_JOBS: Semaphore = Semaphore::const_new(MAX_BLOCKING_JOBS);
+
+/// A cancelled call may not interrupt a blocking filesystem syscall.
+/// Transfer the permit to the blocking closure so cancellation cannot
+/// release capacity before the actual work has finished.
+pub(crate) async fn blocking_job<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    blocking_job_cancellable(move |_| work()).await
+}
+
+/// Signal the blocking worker when the request future is dropped.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+pub(crate) async fn blocking_job_cancellable<T: Send + 'static>(
+    work: impl FnOnce(&dyn Fn() -> bool) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let cancellation = Arc::new(AtomicBool::new(false));
+    let _guard = CancelOnDrop(Arc::clone(&cancellation));
+    let permit = BLOCKING_JOBS
+        .acquire()
+        .await
+        .map_err(|_| "blocking job scheduler closed".to_string())?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work(&|| cancellation.load(Ordering::Relaxed))
+    })
+    .await
+    .map_err(|err| format!("blocking job failed: {err}"))?
+}
 
 /// Env var disabling OS-keychain access: a test/CI seam shared with `wit-cli`.
 ///
@@ -124,6 +167,18 @@ pub struct AskParams {
     /// Model id (defaults to the provider's model).
     #[serde(default)]
     pub model: Option<String>,
+    /// Prefer paths matching question terms (default: false).
+    #[serde(default)]
+    pub relevant: bool,
+    /// Rank by path and bounded local content-prefix matches (default: false).
+    #[serde(default)]
+    pub content_relevant: bool,
+    /// Explicit configured keyless local embedding provider id.
+    #[serde(default)]
+    pub embedding_provider: Option<String>,
+    /// Count using the selected single-model local llama.cpp tokenizer.
+    #[serde(default)]
+    pub local_tokenizer: bool,
 }
 
 /// Parameters of the `wit_list_models` tool.
@@ -158,47 +213,106 @@ pub struct PreviewParams {
 /// exactly like `ask`, build context with `walk`+`assemble`, stream the chat
 /// and concatenate the answer. Returns `{answer, provider, model, usage,
 /// context}` where `context` is a summary, never file contents.
-pub async fn ask_tool(app: &AppContext, params: AskParams) -> Result<String, String> {
-    // Validate the selection before provider resolution: a bad path is an
-    // input error regardless of how the provider is configured.
-    let selections = validate_selected_paths(&params.paths)?;
-    let config = &app.config;
-    let (provider_id, pcfg) = match params.provider.as_deref() {
-        Some(id) => lookup_provider(config, id),
-        None => resolve_provider(config),
+pub(crate) async fn ask_tool(
+    app: &AppContext,
+    params: AskParams,
+    prepared: impl AsyncFnOnce(),
+) -> Result<String, String> {
+    let config = app.config.clone();
+    let question = params.question;
+    wit_core::validate_question(&question).map_err(|e| e.to_string())?;
+    if usize::from(params.relevant)
+        + usize::from(params.content_relevant)
+        + usize::from(params.embedding_provider.is_some())
+        > 1
+    {
+        return Err(
+            "relevant, content_relevant and embedding_provider are mutually exclusive".into(),
+        );
     }
-    .map_err(|err| err.to_string())?;
-    let model = params.model.unwrap_or_else(|| pcfg.model.clone());
-
-    let key = match resolve_key(&pcfg, &provider_id) {
-        Ok(key) => key,
-        Err(_) if is_local_provider(&pcfg) => None,
-        Err(err) => {
+    enum PreparedWalk {
+        Plain(wit_core::WalkResult),
+        Semantic(wit_core::SemanticInput, wit_core::LocalInference),
+    }
+    let semantic_question = question.clone();
+    let local_tokenizer = params.local_tokenizer;
+    let ranking_question = (params.relevant || params.content_relevant).then(|| question.clone());
+    // Validate and resolve inputs in the same bounded blocking job as the
+    // filesystem walk, so OS keychain and metadata calls cannot block an
+    // async worker. Selection errors still precede provider resolution.
+    let (provider_id, pcfg, model, key, context, walked) = blocking_job_cancellable(move |cancelled| {
+        let selections = validate_selected_paths(&params.paths)?;
+        let (provider_id, pcfg) = match params.provider.as_deref() {
+            Some(id) => lookup_provider(&config, id),
+            None => resolve_provider(&config),
+        }
+        .map_err(|err| err.to_string())?;
+        let model = params.model.unwrap_or_else(|| pcfg.model.clone());
+        let key = match resolve_key(&pcfg, &provider_id) {
+            Ok(key) => key,
+            Err(_) if is_local_provider(&pcfg) => None,
+            Err(err) => {
+                return Err(format!(
+                    "{err}; store the key with `what-is-this setup` or use an `env:NAME` key source"
+                ));
+            }
+        };
+        if key.is_none() && !is_local_provider(&pcfg) {
             return Err(format!(
-                "{err}; store the key with `what-is-this setup` or use an `env:NAME` key source"
+                "no API key for provider {provider_id:?}; store one with `what-is-this setup`"
             ));
         }
+        let mut walked = walk_cancellable(&selections, &config.context, cancelled)
+            .map_err(|err| err.to_string())?;
+        if let Some(question) = ranking_question {
+            if params.content_relevant {
+                wit_core::prioritize_content(&mut walked, &config.context, &question, cancelled)
+                    .map_err(|err| err.to_string())?;
+            } else {
+                prioritize_paths(&mut walked, &question);
+            }
+        }
+        let walked = if let Some(id)=params.embedding_provider.as_deref() {
+            let (_,embedding)=lookup_provider(&config,id).map_err(|e|e.to_string())?;
+            let client=wit_core::LocalInference::new(&embedding,&embedding.model).map_err(|e|e.to_string())?;
+            let input=wit_core::SemanticInput::prepare(walked,&config.context,&semantic_question,cancelled)
+                .map_err(|e|e.to_string())?;
+            PreparedWalk::Semantic(input,client)
+        } else {PreparedWalk::Plain(walked)};
+        Ok((provider_id, pcfg, model, key, config.context.clone(), walked))
+    }).await?;
+    let walked = match walked {
+        PreparedWalk::Plain(walked) => walked,
+        PreparedWalk::Semantic(input, client) => {
+            input.rank(&client).await.map_err(|e| e.to_string())?
+        }
     };
-    if key.is_none() && !is_local_provider(&pcfg) {
-        return Err(format!(
-            "no API key for provider {provider_id:?}; store one with `what-is-this setup`"
-        ));
-    }
-
-    // Filesystem traversal and prompt assembly are blocking work; do not
-    // occupy an async runtime worker while another MCP call needs it.
-    let context = config.context.clone();
-    let context_window = pcfg.context_window;
-    let max_output_tokens = pcfg.max_output_tokens;
-    let bundle = tokio::task::spawn_blocking(move || {
-        let walked = walk(&selections, &context).map_err(|err| err.to_string())?;
-        assemble(&walked, &context, context_window, max_output_tokens)
-            .map_err(|err| err.to_string())
+    let window = pcfg.context_window;
+    let output = pcfg.max_output_tokens;
+    let bundle = blocking_job_cancellable(move |cancelled| {
+        assemble_cancellable(&walked, &context, window, output, cancelled)
+            .map_err(|e| e.to_string())
     })
-    .await
-    .map_err(|err| format!("context assembly task failed: {err}"))??;
-    let messages = build_messages(&bundle, &params.question);
+    .await?;
+    prepared().await;
+    let messages = if local_tokenizer {
+        let tokenizer = wit_core::LocalInference::new(&pcfg, &model).map_err(|e| e.to_string())?;
+        let messages = wit_core::build_messages(&bundle, &question);
+        tokenizer
+            .check_chat_budget(&messages, window, output)
+            .await
+            .map_err(|e| e.to_string())?;
+        messages
+    } else {
+        wit_core::checked_opening_messages(&bundle, &question, window, output)
+            .map_err(|e| e.to_string())?
+    };
     let client = ProviderClient::build(&pcfg, key).map_err(|err| err.to_string())?;
+    let client = if local_tokenizer {
+        client.with_stream_usage()
+    } else {
+        client
+    };
     let req = ChatRequest {
         model: model.clone(),
         messages,
@@ -257,7 +371,11 @@ pub async fn list_models_tool(
         lookup_provider(&app.config, &params.provider).map_err(|err| err.to_string())?;
     // Lenient: a broken keychain must not hard-fail the listing; the fetch
     // then proceeds without a key and any failure is a tool error.
-    let key = resolve_key(&cfg, &id).unwrap_or(None);
+    let key = {
+        let cfg = cfg.clone();
+        let id = id.clone();
+        blocking_job(move || Ok(resolve_key(&cfg, &id).unwrap_or(None))).await?
+    };
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
@@ -279,11 +397,17 @@ pub async fn list_models_tool(
 /// Preview the context for the selected paths: the selection manifest
 /// (`roots`), per-file include/skip reasons, the tree, byte/token totals and
 /// the truncation flag. Never file contents or absolute paths.
-pub fn context_preview_tool(app: &AppContext, params: PreviewParams) -> Result<String, String> {
+pub(crate) fn context_preview_cancellable(
+    app: &AppContext,
+    params: PreviewParams,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<String, String> {
     let selections = validate_selected_paths(&params.paths)?;
-    let walked = walk(&selections, &app.config.context).map_err(|err| err.to_string())?;
+    let walked = walk_cancellable(&selections, &app.config.context, cancelled)
+        .map_err(|err| err.to_string())?;
     // Provider-independent: no context-window budget, only the byte cap.
-    let bundle = assemble(&walked, &app.config.context, None, 0).map_err(|err| err.to_string())?;
+    let bundle = assemble_cancellable(&walked, &app.config.context, None, 0, cancelled)
+        .map_err(|err| err.to_string())?;
     let roots = root_summaries(&walked, &bundle)?;
     serde_json::to_string(&serde_json::json!({
         "roots": roots,
@@ -366,21 +490,9 @@ fn has_key(cfg: &ProviderConfig, provider_id: &str) -> bool {
     }
 }
 
-/// True for self-hosted providers: a loopback base-url host needs no API key.
-/// Mirrors the `wit-cli` check.
+/// Use the same locality policy as CLI, desktop and the menu cache.
 fn is_local_provider(cfg: &ProviderConfig) -> bool {
-    let url = cfg.base_url.trim().to_ascii_lowercase();
-    let Some((_, rest)) = url.split_once("://") else {
-        return false;
-    };
-    let authority = rest.split('/').next().unwrap_or("");
-    let authority = authority.split('@').next_back().unwrap_or("");
-    let host = if let Some(after_bracket) = authority.strip_prefix('[') {
-        after_bracket.split(']').next().unwrap_or("")
-    } else {
-        authority.split(':').next().unwrap_or("")
-    };
-    matches!(host, "localhost" | "127.0.0.1" | "::1")
+    wit_core::is_local_provider(cfg)
 }
 
 /// Adapter kind as configured (`openai_compat`, `anthropic`, `gemini`).
@@ -414,6 +526,16 @@ fn validate_selected_paths(paths: &[String]) -> Result<Vec<PathBuf>, String> {
         return Err(format!(
             "too many paths: {} selected, maximum is {MAX_SELECTED_PATHS}",
             paths.len()
+        ));
+    }
+    let aggregate = paths
+        .iter()
+        .map(String::len)
+        .fold(0usize, usize::saturating_add);
+    if aggregate as u64 > wit_contract::request::MAX_REQUEST_BYTES {
+        return Err(format!(
+            "selected paths exceed {} aggregate bytes",
+            wit_contract::request::MAX_REQUEST_BYTES
         ));
     }
     let mut selections = Vec::with_capacity(paths.len());
@@ -750,6 +872,71 @@ fn describe_duration(limit: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wit_core::{assemble, walk};
+
+    #[tokio::test]
+    async fn dropping_mcp_job_signals_running_worker() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (stopped_tx, stopped_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(blocking_job_cancellable(move |cancelled| {
+            let _ = started_tx.send(());
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !cancelled() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let _ = stopped_tx.send(cancelled());
+            Ok(())
+        }));
+        tokio::time::timeout(Duration::from_secs(5), started_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        task.abort();
+        let _ = task.await;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), stopped_rx)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn blocking_jobs_are_bounded_under_concurrent_load() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..12 {
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            tasks.spawn(async move {
+                blocking_job(move || {
+                    let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(current, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(20));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    Ok(())
+                })
+                .await
+            });
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut completed = 0;
+            while let Some(result) = tasks.join_next().await {
+                result.unwrap().unwrap();
+                completed += 1;
+            }
+            assert_eq!(completed, 12);
+        })
+        .await
+        .unwrap();
+        assert!(peak.load(Ordering::SeqCst) <= MAX_BLOCKING_JOBS);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+    }
 
     #[test]
     fn absorb_drops_reasoning_and_keeps_answer_and_usage() {
@@ -814,6 +1001,9 @@ mod tests {
             "{error}"
         );
 
+        let aggregate = vec!["a".repeat(MAX_SELECTED_PATH_LEN); 9];
+        let error = validate_selected_paths(&aggregate).unwrap_err();
+        assert!(error.contains("aggregate bytes"), "{error}");
         let error = validate_selected_paths(&[String::new()]).unwrap_err();
         assert!(error.contains("must not be empty"), "{error}");
 

@@ -340,6 +340,46 @@ mod tests {
     }
 
     #[test]
+    fn seeded_chunk_fuzz_matches_unsplit_decoding() {
+        // Seeded corpus: arbitrary malformed bytes plus valid/mixed framing.
+        // Split every generated stream into pseudo-random short chunks and
+        // require equality to the unsplit reference decode.
+        let mut seed = 0x91b6_0423_712a_56edu64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..1000 {
+            let mut bytes = Vec::new();
+            for _ in 0..(next() % 20 + 1) {
+                match next() % 6 {
+                    0 => bytes.extend_from_slice(b"event: chunk\r\ndata: a\r\n\r\n"),
+                    1 => bytes.extend_from_slice(b"data: x\ndata: y\n\n"),
+                    2 => bytes.extend_from_slice(b": comment\r\n\r\n"),
+                    3 => bytes.extend_from_slice(b"data: \xff\xfe\n\n"),
+                    4 => bytes.extend_from_slice(b"data: tail\r\n"),
+                    _ => bytes.extend((0..(next() % 24)).map(|_| next() as u8)),
+                }
+            }
+            let mut reference = SseDecoder::default();
+            let mut expected = reference.push(&bytes).unwrap();
+            expected.extend(reference.finish().unwrap());
+            let mut split = SseDecoder::default();
+            let mut actual = Vec::new();
+            let mut pos = 0;
+            while pos < bytes.len() {
+                let end = (pos + (next() % 17 + 1) as usize).min(bytes.len());
+                actual.extend(split.push(&bytes[pos..end]).unwrap());
+                pos = end;
+            }
+            actual.extend(split.finish().unwrap());
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
     fn mixed_line_endings_split_correctly() {
         let mut d = SseDecoder::default();
         assert_eq!(

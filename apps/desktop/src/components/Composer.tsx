@@ -2,7 +2,7 @@
 // newline (IME-guarded). Disabled without context; while streaming the send
 // arrow becomes a stop button.
 
-import { forwardRef, useState } from "react";
+import { forwardRef, useEffect, useRef, useState } from "react";
 import type { Translate } from "./Header";
 
 interface ComposerProps {
@@ -11,13 +11,28 @@ interface ComposerProps {
   disabled: boolean;
   onSend: (prompt: string) => void;
   onStop: () => void;
+  suggestion?: { text: string; id: string } | null;
 }
 
 export const Composer = forwardRef<HTMLTextAreaElement, ComposerProps>(function Composer(
-  { t, streaming, disabled, onSend, onStop },
+  { t, streaming, disabled, onSend, onStop, suggestion },
   ref,
 ) {
   const [value, setValue] = useState("");
+  const area = useRef<HTMLTextAreaElement | null>(null);
+  useEffect(() => {
+    if (suggestion != null) {
+      setValue(suggestion.text);
+      area.current?.focus();
+    }
+  }, [suggestion]);
+  useEffect(() => {
+    const el = area.current;
+    if (el !== null) {
+      el.style.height = "auto";
+      el.style.height = `${Math.min(160, Math.max(52, el.scrollHeight))}px`;
+    }
+  }, [value]);
   const canSend = !disabled && !streaming && value.trim() !== "";
   return (
     <form
@@ -33,7 +48,7 @@ export const Composer = forwardRef<HTMLTextAreaElement, ComposerProps>(function 
     >
       <div className="composer-box">
         <textarea
-          ref={ref}
+          ref={el => { area.current = el; if (typeof ref === "function") ref(el); else if (ref) ref.current = el; }}
           aria-label={t("chat.placeholder")}
           placeholder={t("chat.placeholder")}
           value={value}

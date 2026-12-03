@@ -105,3 +105,27 @@ describe("Header model errors", () => {
     expect(details?.textContent).toContain("connection refused by provider");
   });
 });
+
+
+describe("Header model filtering", () => {
+  it("filters case insensitively and preserves the selected model", async () => {
+    const user = userEvent.setup();
+    const onModelChange = vi.fn();
+    renderHeader({ onModelChange, models: [...metadata, { id: "other", reasoningEfforts: [] }] });
+    const search = screen.getByRole("searchbox", { name: "header.searchModels" });
+    await user.type(search, "BARE");
+    const select = screen.getByLabelText("header.model") as HTMLSelectElement;
+    expect(Array.from(select.options).map((o) => o.value)).toEqual(["glm-5.3-flash", "bare"]);
+    await user.selectOptions(select, "bare");
+    expect(onModelChange).toHaveBeenCalledWith("bare");
+    await user.clear(search);
+    await user.type(search, "missing");
+    expect(Array.from(select.options).map((o) => o.value)).toEqual(["glm-5.3-flash"]);
+    expect(screen.getByRole("status").textContent).toContain("header.noModelMatches");
+  });
+
+  it("disables search while streaming", () => {
+    renderHeader({ streaming: true });
+    expect((screen.getByRole("searchbox") as HTMLInputElement).disabled).toBe(true);
+  });
+});

@@ -79,9 +79,37 @@ pub fn load_config(cli: &Cli) -> wit_core::Result<(AppPaths, LoadedConfig)> {
 /// inaccessible one get distinct messages: `NotFound` is "does not exist",
 /// every other I/O failure is "cannot access path …: <os error>".
 pub fn validate_selections(paths: &[PathBuf]) -> wit_core::Result<()> {
+    use wit_contract::request::{MAX_PATH_LEN, MAX_REQUEST_BYTES, MAX_REQUEST_PATHS};
+
+    if paths.is_empty() || paths.len() > MAX_REQUEST_PATHS {
+        return Err(WitError::Config(format!(
+            "select between 1 and {MAX_REQUEST_PATHS} paths"
+        )));
+    }
+    let aggregate = paths
+        .iter()
+        .map(|p| p.as_os_str().as_encoded_bytes().len())
+        .fold(0usize, usize::saturating_add);
+    if aggregate as u64 > MAX_REQUEST_BYTES {
+        return Err(WitError::Config(format!(
+            "selected paths exceed {MAX_REQUEST_BYTES} aggregate bytes"
+        )));
+    }
     for path in paths {
-        if let Err(err) = std::fs::symlink_metadata(path) {
-            return Err(selection_error(path, &err));
+        let bytes = path.as_os_str().as_encoded_bytes();
+        if bytes.is_empty() || bytes.len() > MAX_PATH_LEN || bytes.contains(&0) {
+            return Err(WitError::Config(format!(
+                "path must be nonempty, NUL-free and at most {MAX_PATH_LEN} bytes"
+            )));
+        }
+        let metadata =
+            std::fs::symlink_metadata(path).map_err(|err| selection_error(path, &err))?;
+        let kind = metadata.file_type();
+        if !(kind.is_file() || kind.is_dir() || kind.is_symlink()) {
+            return Err(WitError::Config(format!(
+                "path is not a file or directory: {}",
+                path_on_one_line(path)
+            )));
         }
     }
     Ok(())
@@ -90,9 +118,12 @@ pub fn validate_selections(paths: &[PathBuf]) -> wit_core::Result<()> {
 /// Map a failed selection stat to a config error with a precise message.
 fn selection_error(path: &Path, err: &std::io::Error) -> WitError {
     if err.kind() == std::io::ErrorKind::NotFound {
-        WitError::Config(format!("path does not exist: {}", path.display()))
+        WitError::Config(format!("path does not exist: {}", path_on_one_line(path)))
     } else {
-        WitError::Config(format!("cannot access path {}: {err}", path.display()))
+        WitError::Config(format!(
+            "cannot access path {}: {err}",
+            path_on_one_line(path)
+        ))
     }
 }
 
@@ -339,6 +370,25 @@ pub async fn collect_stream(
     req: ChatRequest,
     echo: bool,
 ) -> wit_core::Result<(String, Option<Usage>)> {
+    collect_stream_with(client, req, true, |piece| {
+        if echo {
+            use std::io::Write as _;
+            let mut stdout = std::io::stdout().lock();
+            stdout.write_all(piece.as_bytes())?;
+            stdout.flush()?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Forward answer deltas without retaining them when collect is false.
+pub async fn collect_stream_with(
+    client: ProviderClient,
+    req: ChatRequest,
+    collect: bool,
+    mut on_delta: impl FnMut(&str) -> wit_core::Result<()>,
+) -> wit_core::Result<(String, Option<Usage>)> {
     let (tx, mut rx) = mpsc::channel::<wit_core::Result<ChatEvent>>(32);
     // JoinSet aborts its tasks on drop, including on an I/O error or
     // cancellation of this collector.
@@ -346,6 +396,7 @@ pub async fn collect_stream(
     tasks.spawn(async move { client.stream_chat(req, tx).await });
     let mut text = String::new();
     let mut usage = None;
+    let mut completed = false;
     let deadline = tokio::time::sleep(STREAM_TOTAL_TIMEOUT);
     tokio::pin!(deadline);
     loop {
@@ -360,12 +411,10 @@ pub async fn collect_stream(
                 let Some(event) = event else { break };
                 match event? {
                     ChatEvent::Delta(piece) => {
-                        if echo {
-                            use std::io::Write as _;
-                            print!("{piece}");
-                            std::io::stdout().flush()?;
+                        on_delta(&piece)?;
+                        if collect {
+                            text.push_str(&piece);
                         }
-                        text.push_str(&piece);
                     }
                     // Reasoning is the model's scratch output, never the answer:
                     // drop it so it cannot reach stdout (plain or `--json`) and is
@@ -373,6 +422,7 @@ pub async fn collect_stream(
                     ChatEvent::Reasoning(_) => {}
                     ChatEvent::Done { usage: done_usage } => {
                         usage = done_usage;
+                        completed = true;
                     }
                 }
             }
@@ -384,6 +434,9 @@ pub async fn collect_stream(
             result
                 .ok_or_else(|| WitError::Provider("missing chat task".into()))?
                 .map_err(|err| WitError::Provider(format!("chat task failed: {err}")))??;
+            if !completed {
+                return Err(WitError::Provider("chat stream ended without completion".into()));
+            }
             Ok((text, usage))
         }
         _ = &mut deadline => Err(WitError::Provider(format!(
@@ -487,6 +540,23 @@ mod tests {
             path_on_one_line(Path::new("plain/path.toml")),
             "plain/path.toml"
         );
+    }
+
+    #[test]
+    fn selection_limits_and_diagnostics_match_launch_contract() {
+        use wit_contract::request::{MAX_PATH_LEN, MAX_REQUEST_PATHS};
+        assert!(validate_selections(&[]).is_err());
+        assert!(validate_selections(&vec![PathBuf::from("x"); MAX_REQUEST_PATHS + 1]).is_err());
+        assert!(validate_selections(&[PathBuf::from("x".repeat(MAX_PATH_LEN + 1))]).is_err());
+        assert!(validate_selections(&[PathBuf::from("bad\0path")]).is_err());
+        let error = selection_error(
+            Path::new("bad\npath\x1b[31m"),
+            &std::io::Error::from(std::io::ErrorKind::NotFound),
+        )
+        .to_string();
+        assert!(!error.contains('\n'));
+        assert!(!error.contains('\x1b'));
+        assert!(error.contains(r"\n"));
     }
 
     #[test]

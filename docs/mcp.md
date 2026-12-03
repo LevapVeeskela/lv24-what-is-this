@@ -50,6 +50,11 @@ writes nothing to stdout and exits `1` for argument, config, startup, serve and
 transport failures. Exit `4` is the CLI class for a failed server/provider
 transport, not a claim that a provider call was made.
 
+Blocking filesystem traversal, context assembly and keychain work share four
+worker permits per MCP process. A cancelled call retains its permit until any
+already-started blocking operation finishes; provider HTTP streams do not hold
+these permits and are cancelled when their consumer is dropped.
+
 Config validation happens once at startup; there is no config or key mutation through
 MCP in v1. Keys are resolved in memory only to call the provider; tools expose key
 *presence* (`has_key`), never values.
@@ -222,3 +227,46 @@ rewrite the models cache. The path caps bound the size of one request, not its s
 Do not connect an untrusted MCP client; run the server under an account scoped to the
 directories it should see. Symlinks are not followed by default, so a link inside a
 selected directory cannot widen the selection.
+
+## Wave 5: opt-in relevance and cooperative cancellation
+
+wit_ask accepts optional relevant (boolean, defaults to false). When true,
+directly selected text files and paths matching question terms are prioritized
+before applying existing caps. The response schema does not change.
+
+Dropping a running tool future signals its blocking worker to stop at
+the next cooperative checkpoint. OS calls already in progress may finish.
+A cancelled walk or assembly never returns a partial bundle as success.
+
+
+## Structured results (Wave 5)
+
+Successful wit_ask and wit_context_preview responses include structuredContent
+with the same object as the existing JSON text content block. The legacy
+text block remains available. Provider/model listing arrays retain their
+previous text-block format, and failures retain the tool-error contract.
+Question size and estimated opening-window limits match the CLI.
+
+
+## Content relevance, schemas and progress
+
+wit_ask accepts content_relevant (boolean, default false), mutually exclusive
+with relevant. It combines local path and bounded prefix token matches. No
+embedding request is issued. Object-shaped ask and preview results advertise
+outputSchema and retain both structuredContent and the original JSON text.
+
+A caller can supply _meta.progressToken on tools/call. Preview reports start
+and successful completion; ask also reports context prepared before
+generation. These are milestones, not token or file counts. Notifications
+contain only a token, progress/total and a generic phase description. A
+failed request does not emit a success completion. No notification is sent
+without a token.
+
+
+## Opt-in local embeddings and tokenizer
+
+wit_ask accepts embedding_provider (a configured local provider id,
+mutually exclusive with relevant and content_relevant) and local_tokenizer
+(boolean, default false). These share the CLI safety constraints. Preview
+remains offline. No new tool-level response shape or cloud fallback.
+See the CLI documentation for explicit trust and byte limits.

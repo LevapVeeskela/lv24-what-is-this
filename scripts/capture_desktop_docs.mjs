@@ -1,0 +1,228 @@
+// Real Tauri WebView2 screenshots with an isolated synthetic fixture.
+import { spawn, spawnSync } from "node:child_process";
+import { createServer } from "node:http";
+import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import { randomUUID } from "node:crypto";
+const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const exe = resolve(process.argv[2] ?? join(repo, "target/debug/what-is-this-desktop.exe"));
+const out = resolve(process.argv[3] ?? join(repo, "docs/screenshots"));
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const wait = async (fn, label, timeout = 30000) => {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    try { const value = await fn(); if (value) return value; } catch {}
+    await sleep(180);
+  }
+  throw Error("Timeout: " + label);
+};
+const ps = spawnSync("powershell.exe", ["-NoProfile", "-Command",
+  "if (Get-Process -Name WhatIsThis,what-is-this-desktop -ErrorAction SilentlyContinue) { exit 7 }"]);
+if (ps.status !== 0) throw Error("Close existing WhatIsThis instances before capture");
+for (const host of ["127.0.0.1", "::1"]) {
+  const probe = createServer();
+  try {
+    await new Promise((r, j) => probe.once("error", j).listen(1420, host, r));
+  } catch (err) {
+    if (err.code !== "EADDRNOTAVAIL" && err.code !== "EAFNOSUPPORT") throw err;
+  } finally {
+    if (probe.listening) await new Promise(r => probe.close(r));
+  }
+}
+const root = await mkdtemp(join(tmpdir(), "wit-docs-"));
+const configDir = join(root, "config");
+const fixture = join(root, "sample-project");
+await mkdir(configDir);
+await mkdir(fixture);
+await mkdir(out, { recursive: true });
+await writeFile(join(fixture, "README.md"), "# Example project\nA small HTTP service for reading project status.\n");
+await writeFile(join(fixture, "server.ts"), "export const status = () => ({ ok: true, version: '1.0' });\n");
+await writeFile(join(fixture, "config.json"), JSON.stringify({ port: 8080, logLevel: "info" }, null, 2));
+let chatCalls = 0;
+const answer = [
+  "## Project overview\n\n",
+  "This is a small **HTTP service** that exposes a health/status response. The selected files describe its behavior and configuration.\n\n",
+  "| File | Responsibility |\n| --- | --- |\n| README.md | Project overview |\n| server.ts | Status response |\n| config.json | Port and logging |\n\n",
+  "**Next step:** Add a test for the status route and validate configuration at startup.\n\n",
+  "The context is read-only; no files have been changed."
+];
+const server = createServer(async (req, res) => {
+  if (req.url === "/v1/models") {
+    res.setHeader("content-type", "application/json");
+    return res.end(JSON.stringify({ data: [{ id: "qwen3-demo" }, { id: "local-review-demo" }] }));
+  }
+  if (req.method !== "POST" || req.url !== "/v1/chat/completions") { res.writeHead(404); return res.end(); }
+  let body = "";
+  for await (const c of req) body += c;
+  const payload = JSON.parse(body);
+  if (!JSON.stringify(payload.messages).includes("status")) { res.writeHead(400); return res.end(); }
+  chatCalls++;
+  res.writeHead(200, { "Content-Type": "text/event-stream" });
+  await sleep(3500);
+  for (const content of answer) {
+    if (res.destroyed) return;
+    res.write("data: " + JSON.stringify({ choices: [{ delta: { content } }] }) + "\n\n");
+    await sleep(130);
+  }
+  res.end('data: {"choices":[],"usage":{"prompt_tokens":162,"completion_tokens":124}}\n\ndata: [DONE]\n\n');
+});
+await new Promise((r,j) => server.once("error",j).listen(0,"127.0.0.1",r));
+const apiPort = server.address().port;
+const vite = spawn("node", [join(repo, "apps/desktop/node_modules/vite/bin/vite.js"), "--host", "localhost", "--port", "1420", "--strictPort"], {
+  cwd: join(repo, "apps/desktop"), stdio: "ignore", windowsHide: true
+});
+let gui = null, ws = null, requestPath = null;
+async function stopGui() {
+  if (ws) { ws.close(); ws = null; }
+  if (gui && gui.exitCode === null && gui.signalCode === null) {
+    gui.kill();
+    await wait(() => gui.exitCode !== null || gui.signalCode !== null, "GUI exit", 10000);
+  }
+  gui = null;
+  if (requestPath) await rm(requestPath, { force: true });
+}
+async function open(theme, locale = "en") {
+  await stopGui();
+  await writeFile(join(configDir, "config.toml"), [
+    'default_provider = "demo"', '[ui]', 'locale = "' + locale + '"', 'theme = "' + theme + '"',
+    '[providers.demo]', 'kind = "openai_compat"', 'label = "Local demo"',
+    'base_url = "http://127.0.0.1:' + apiPort + '/v1"', 'model = "qwen3-demo"',
+    'api_key = "none"', 'context_window = 4096', 'max_output_tokens = 512',
+    '[providers.review]', 'kind = "openai_compat"', 'label = "Review demo"',
+    'base_url = "http://127.0.0.1:' + apiPort + '/v1"', 'model = "local-review-demo"',
+    'api_key = "none"', 'context_window = 4096', 'max_output_tokens = 512'
+  ].join("\n"));
+  const portProbe = createServer();
+  await new Promise((r,j) => portProbe.once("error",j).listen(0,"127.0.0.1",r));
+  const debugPort = portProbe.address().port;
+  await new Promise(r => portProbe.close(r));
+  const requestDir = join(tmpdir(), "what-is-this");
+  await mkdir(requestDir, { recursive: true });
+  requestPath = join(requestDir, "docs-" + randomUUID() + ".json");
+  await writeFile(requestPath, JSON.stringify({ version: 1, provider: "demo", paths: [fixture], settings: false, setup: false }));
+  gui = spawn(exe, ["--request-file", requestPath], {
+    env: { ...process.env, WIT_CONFIG_DIR: configDir, WIT_NO_UPDATE: "1",
+      WEBVIEW2_USER_DATA_FOLDER: join(root, "webview-" + theme + "-" + locale),
+      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: "--remote-debugging-port=" + debugPort + " --remote-debugging-address=127.0.0.1" },
+    stdio: "ignore"
+  });
+  const target = await wait(async () => {
+    if (gui.exitCode !== null) throw Error("GUI exited");
+    const list = await (await fetch("http://127.0.0.1:" + debugPort + "/json/list", {signal: AbortSignal.timeout(1000)})).json();
+    return list.find(x => x.type === "page" && x.url.startsWith("http://localhost:1420"));
+  }, "isolated WebView2 debug target", 30000);
+  ws = new WebSocket(target.webSocketDebuggerUrl);
+  await new Promise((r,j) => { ws.addEventListener("open",r,{once:true}); ws.addEventListener("error",j,{once:true}); });
+  let nextId = 1;
+  const pending = new Map();
+  ws.addEventListener("message", e => {
+    const msg = JSON.parse(e.data);
+    if (msg.id && pending.has(msg.id)) { const cb = pending.get(msg.id); pending.delete(msg.id); cb(msg); }
+  });
+  const cdp = (method, params = {}) => new Promise((r,j) => {
+    const id = nextId++;
+    const timer = setTimeout(() => { pending.delete(id); j(Error("CDP timeout " + method)); },10000);
+    pending.set(id, msg => { clearTimeout(timer); if (msg.error) j(Error(msg.error.message)); else r(msg.result); });
+    ws.send(JSON.stringify({id,method,params}));
+  });
+  const ev = async expression => {
+    const result = await cdp("Runtime.evaluate",{expression, returnByValue:true, awaitPromise:true});
+    if (result.exceptionDetails) throw Error("DOM evaluation failed: " + expression);
+    return result.result.value;
+  };
+  await wait(() => ev("!!document.querySelector('.suggestion-card') && document.documentElement.dataset.theme === " + JSON.stringify(theme)), "context ready");
+  await cdp("Emulation.setDeviceMetricsOverride", {width: 1200, height: 800, deviceScaleFactor: 1, mobile: false});
+  await sleep(300);
+  const capture = async name => {
+    const {data} = await cdp("Page.captureScreenshot",{format:"png",captureBeyondViewport:false});
+    await writeFile(join(out,name+".png"),Buffer.from(data,"base64"));
+    console.log("CAPTURE",name);
+  };
+  const resize = async (width, height) => {
+    await cdp("Emulation.setDeviceMetricsOverride", {width, height, deviceScaleFactor: 1, mobile: false});
+    await sleep(200);
+  };
+  const nativeViewport = async () => {
+    await cdp("Emulation.clearDeviceMetricsOverride");
+    await sleep(250);
+  };
+  return {ev, capture, resize, nativeViewport};
+}
+try {
+  await wait(async () => {
+    if (vite.exitCode !== null) throw Error("Vite exited");
+    return (await fetch("http://localhost:1420",{signal:AbortSignal.timeout(1000)})).ok;
+  }, "Vite");
+  let page;
+  const dragOnly = process.env.WIT_TEST_EXPLORER_DRAG_ONLY === "1";
+  if (!dragOnly) {
+  page = await open("light");
+  await page.capture("welcome-light");
+  await page.ev("document.querySelector('.sidebar-settings').click()");
+  await wait(() => page.ev("!!document.querySelector('.settings')"), "settings");
+  await sleep(300);
+  await page.capture("settings-light");
+  page = await open("dark");
+  await page.ev("document.querySelector('.suggestion-card').click()");
+  await wait(() => page.ev("document.querySelector('.composer textarea').value.length > 10"), "suggestion populated");
+  await page.ev("document.querySelector('.composer-action.send').click()");
+  await wait(() => page.ev("!!document.querySelector('.response-loading .skeleton-line')"), "response skeleton");
+  await page.capture("loading-dark");
+  await wait(() => page.ev("document.querySelector('.message-assistant')?.textContent.includes('context is read-only') && !document.querySelector('.response-loading')"), "answer complete",30000);
+  await sleep(350);
+  await page.ev("document.querySelector('.chat-scroll').scrollTop=0");
+  await sleep(250);
+  await page.capture("chat-dark");
+  // Stress Markdown intrinsic sizing without sending additional requests.
+  await page.ev("(() => { const body = document.querySelector('.message-assistant .message-body'); const p = document.createElement('p'); p.textContent = 'x'.repeat(1000); const pre = document.createElement('pre'); pre.textContent = 'long_code_'.repeat(120); const wrapper = document.createElement('div'); wrapper.className = 'markdown-table-scroll'; const table = document.createElement('table'); const row = table.insertRow(); for (let i=0;i<18;i++) row.insertCell().textContent = 'Column ' + i; wrapper.append(table); body.append(p,pre,wrapper); return true; })()");
+  for (const width of [1200, 1100, 900, 760, 640]) {
+    await page.resize(width, 680);
+    const layout = await page.ev("(() => { const selectors = ['.chat-main','.chat-scroll-wrap','.chat-scroll','.conversation','.message-assistant','.composer-box','.composer-action','.topbar']; return { width: innerWidth, pageWidth: document.documentElement.scrollWidth, overflow: selectors.map(s => ({ selector:s,right:document.querySelector(s).getBoundingClientRect().right })).filter(x => x.right>innerWidth+1), tableScroll: document.querySelector('.markdown-table-scroll:last-child').scrollWidth > document.querySelector('.markdown-table-scroll:last-child').clientWidth }; })()");
+    if (layout.pageWidth > layout.width+1 || layout.overflow.length || !layout.tableScroll) throw Error("Layout regression " + JSON.stringify(layout));
+    console.log("LAYOUT=PASS",width);
+  }
+  await page.nativeViewport();
+  for (const locale of ["ru", "zh-CN"]) {
+    page = await open("light", locale);
+    for (const width of [1200, 1100, 900, 760, 640]) {
+      await page.resize(width, 680);
+      const layout = await page.ev("(() => { const selectors = ['.chat-main','.conversation','.welcome','.composer-action','.topbar','.topbar-side','.suggestion-grid']; return { width: innerWidth, pageWidth: document.documentElement.scrollWidth, overflow: selectors.map(s => ({selector:s,right:document.querySelector(s).getBoundingClientRect().right})).filter(x => x.right>innerWidth+1), labels: [...document.querySelectorAll('.suggestion-card strong')].map(e=>e.textContent) }; })()");
+      if (layout.pageWidth > layout.width+1 || layout.overflow.length || layout.labels.includes("Summarize")) throw Error("Localized layout regression " + JSON.stringify(layout));
+      console.log("LOCALE_LAYOUT=PASS",locale,width);
+    }
+    await page.resize(1200,800);
+    await page.capture("welcome-"+locale);
+    await page.nativeViewport();
+  }
+  }
+  if (dragOnly || process.env.WIT_TEST_EXPLORER_DRAG === "1") {
+    page = await open("light");
+    await page.nativeViewport();
+    console.log("DRAG_AUDIT_SETUP", await page.ev("(async () => { window.__witDragAudit = []; const resource = performance.getEntriesByType('resource').find(e => e.name.includes('@tauri-apps_api_event.js')); if (!resource) return 'event module not found'; const mod = await import(resource.name); for (const type of [mod.TauriEvent.DRAG_ENTER,mod.TauriEvent.DRAG_DROP,mod.TauriEvent.DRAG_LEAVE]) await mod.listen(type, e => window.__witDragAudit.push({type, count:e.payload?.paths?.length ?? 0})); for (const type of ['dragenter','drop']) document.addEventListener(type, e => window.__witDragAudit.push({type, count:e.dataTransfer?.files.length ?? 0}), true); return 'audit installed'; })()"));
+    const dropDir = join(root, "drop-fixture");
+    await mkdir(dropDir);
+    const dropFile = join(dropDir, "drag-sample.txt");
+    await writeFile(dropFile, "Synthetic Explorer drag fixture.");
+    const result = spawnSync("powershell.exe", ["-NoProfile", "-File", join(repo, "scripts/wave5_explorer_drag.ps1"),
+      "-GuiPid", String(gui.pid), "-DropFile", dropFile], { encoding: "utf8", timeout: 45000 });
+    console.log(result.stdout);
+    if (result.status !== 0) throw Error("Explorer fixture drag failed: " + result.stderr);
+    try {
+      await wait(() => page.ev("document.querySelector('.context-chips')?.textContent.includes('4 files')"), "native context includes fourth file",12000);
+    } catch (err) {
+      console.log("DRAG_AUDIT", JSON.stringify(await page.ev("({events:window.__witDragAudit, summary:document.querySelector('.context-chips')?.textContent, notice:document.querySelector('.error-banner')?.textContent, status:document.querySelector('.context-progress')?.textContent})")));
+      throw err;
+    }
+    console.log("EXPLORER_DRAG_E2E=PASS");
+  }
+  if (chatCalls !== (dragOnly ? 0 : 1)) throw Error("Unexpected explicit chat request count");
+  if (!dragOnly) console.log("SCREENSHOTS=PASS");
+} finally {
+  await stopGui();
+  vite.kill();
+  server.closeAllConnections();
+  await new Promise(r=>server.close(r));
+  try { await rm(root,{recursive:true,force:true,maxRetries:4,retryDelay:300}); } catch { console.warn("Temporary fixture directory is still held by WebView2."); }
+}

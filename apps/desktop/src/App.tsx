@@ -19,9 +19,10 @@
 
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { listen, TauriEvent } from "@tauri-apps/api/event";
 import {
   cancelChat,
+  editContext,
   newChat as backendNewChat,
   popTurn,
   prepareSession,
@@ -45,6 +46,8 @@ import { saveSettings, settingsFromDto } from "./api/settings";
 import { applyUpdate, updateStatus } from "./api/update";
 import type { UpdateCheckDto } from "./api/update";
 import { Composer } from "./components/Composer";
+import { AppSkeleton } from "./components/Skeleton";
+import { Welcome } from "./components/Welcome";
 import type { ContextSummary } from "./components/ContextBar";
 import { isNearBottom } from "./components/autoscroll";
 import { ErrorBanner } from "./components/ErrorBanner";
@@ -109,6 +112,7 @@ function summaryFromSession(info: SessionInfo): ContextSummary {
     totalBytes: info.totalBytes,
     estimatedTokens: info.estimatedTokens,
     truncated: info.truncated,
+    contextRevision: info.contextRevision,
   };
 }
 
@@ -121,6 +125,11 @@ export function App() {
   const [localeChoice, setLocaleChoice] = useState<LocaleChoice>("system");
   const [chat, dispatch] = useReducer(chatReducer, initialChatState);
   const [sessionPaths, setSessionPaths] = useState<string[]>([]);
+  const [contextEditing, setContextEditing] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  const [preparing, setPreparing] = useState(false);
+  const [suggestion, setSuggestion] = useState<{ text: string; id: string } | null>(null);
+  const editInFlight = useRef<string | null>(null);
   const [summary, setSummary] = useState<ContextSummary | null>(null);
   const [sessionProvider, setSessionProviderId] = useState<string | null>(null);
   const [sessionModel, setSessionModel] = useState<string>("");
@@ -152,6 +161,9 @@ export function App() {
   const [dismissedUpdate, setDismissedUpdate] = useState<string | null>(null);
 
   const activeRequestId = useRef<string | null>(null);
+  // A fast backend can emit done before the start invoke resolves.
+  const completedRequestId = useRef<string | null>(null);
+  const modelListGeneration = useRef(0);
   /** Session epoch of the newest prepare/replacement applied or observed.
    * `prepare_session` responses carry the epoch they were built for; a lower
    * one belongs to a superseded selection and must never overwrite the
@@ -211,6 +223,7 @@ export function App() {
   const prepare = useCallback(
     (token: string, paths: string[], provider: string | null, model: string | null) => {
       latestPrepareToken.current = token;
+      setPreparing(true);
       void prepareSession(paths, provider, model, token)
         .then((prepared) => {
           if (!acceptPrepare(token, prepared.requestId)) {
@@ -231,6 +244,9 @@ export function App() {
           } else {
             setNotice(message);
           }
+        })
+        .finally(() => {
+          if (latestPrepareToken.current === token) setPreparing(false);
         });
     },
     [acceptPrepare],
@@ -242,8 +258,10 @@ export function App() {
    * with the stale error); both are consumed. */
   const applySessionSelection = useCallback(
     (provider: string | null, nextModel: string | null) => {
+      completedRequestId.current = null;
       const token = makeRequestId();
       latestPrepareToken.current = token;
+      setPreparing(true);
       const epochAtStart = latestPrepareEpoch.current;
       void setSessionProvider(provider, nextModel)
         .then((info) => {
@@ -275,6 +293,9 @@ export function App() {
           } else {
             setNotice(message);
           }
+        })
+        .finally(() => {
+          if (latestPrepareToken.current === token) setPreparing(false);
         });
     },
     [acceptPrepare],
@@ -378,7 +399,8 @@ export function App() {
             files: dto.contextSummary.fileCount,
             totalBytes: dto.contextSummary.totalBytes,
             estimatedTokens: dto.contextSummary.estimatedTokens,
-            truncated: false,
+            truncated: dto.contextSummary.truncated ?? false,
+            contextRevision: dto.contextSummary.contextRevision,
           });
         }
       })
@@ -413,6 +435,7 @@ export function App() {
   );
 
   const stopTurn = useCallback(() => {
+    completedRequestId.current = null;
     const id = activeRequestId.current;
     if (id === null) {
       return;
@@ -430,6 +453,11 @@ export function App() {
     (payload: RequestPayload) => {
       const requestId = payload.requestId ?? makeRequestId();
       latestPrepareToken.current = requestId;
+      completedRequestId.current = null;
+      editInFlight.current = null;
+      setContextEditing(false);
+      setPreparing(false);
+      setSuggestion(null);
       // The launch epoch orders every prepare: anything built for an older
       // replacement is stale even if it finishes later.
       const launchEpoch = parsePrepareEpoch(payload.requestId);
@@ -504,8 +532,10 @@ export function App() {
               startedAt !== null ? Math.max(1, Math.round((Date.now() - startedAt) / 1000)) : null,
             );
             if (event.payload.reason === "cancelled") {
+              completedRequestId.current = null;
               dispatch({ type: "cancel", requestId: event.payload.requestId });
             } else {
+              completedRequestId.current = event.payload.requestId;
               dispatch({
                 type: "done",
                 requestId: event.payload.requestId,
@@ -585,36 +615,37 @@ export function App() {
     };
   }, []);
 
-  // Model list follows the active provider.
-  useEffect(() => {
-    if (providerId === null) {
-      setModels([]);
-      return;
-    }
-    let cancelled = false;
+  // Automatic and manual model refresh share one request generation.
+  // A slow previous provider or cache response cannot replace a newer list.
+  const loadModels = useCallback((id: string, refresh: boolean) => {
+    const generation = ++modelListGeneration.current;
     setModelsLoading(true);
     setModelsError(null);
-    invoke<ModelInfoDto[]>("list_models", { id: providerId, refresh: false })
+    void invoke<ModelInfoDto[]>("list_models", { id, refresh })
       .then((list) => {
-        if (!cancelled) {
-          setModels(list);
-        }
+        if (modelListGeneration.current === generation) setModels(list);
       })
       .catch((err: unknown) => {
-        if (!cancelled) {
+        if (modelListGeneration.current === generation) {
           setModels([]);
           setModelsError(err instanceof Error ? err.message : String(err));
         }
       })
       .finally(() => {
-        if (!cancelled) {
-          setModelsLoading(false);
-        }
+        if (modelListGeneration.current === generation) setModelsLoading(false);
       });
-    return () => {
-      cancelled = true;
-    };
-  }, [providerId]);
+  }, []);
+
+  useEffect(() => {
+    setModels([]);
+    setModelsError(null);
+    if (providerId === null) {
+      setModelsLoading(false);
+    } else {
+      loadModels(providerId, false);
+    }
+    return () => { modelListGeneration.current += 1; };
+  }, [providerId, activeProvider?.baseUrl, activeProvider?.kind, activeProvider?.apiKeySource, loadModels]);
 
   // The effort select is derived from the selected model: when the selection
   // (or its loaded metadata) changes and the current effort is not among the
@@ -636,18 +667,26 @@ export function App() {
 
   const send = useCallback(
     (prompt: string) => {
-      if (activeRequestId.current !== null || sessionPaths.length === 0) {
+      if (editInFlight.current !== null || activeRequestId.current !== null || sessionPaths.length === 0) {
         return;
       }
       const id = makeRequestId();
+      completedRequestId.current = null;
       activeRequestId.current = id;
       dispatch({ type: "start", requestId: id, prompt });
+      setSuggestion(null);
       setNotice(null);
       setStatusNote(null);
       setReasoning({ requestId: id, text: "" });
       setTurnDuration(null);
       turnStartedAtRef.current = Date.now();
       void startChat(id, prompt, providerId, model !== "" ? model : null, effort)
+        .then((result) => {
+          if ((activeRequestId.current === id || completedRequestId.current === id) &&
+              result !== undefined && result.omittedMessages > 0) {
+            setStatusNote(translateRef.current("chat.historyOmitted", { count: result.omittedMessages }));
+          }
+        })
         .catch((err: unknown) => {
           if (activeRequestId.current === id) {
             activeRequestId.current = null;
@@ -669,7 +708,7 @@ export function App() {
    * completed exchange is never duplicated in the backend history. */
   const reaskLast = useCallback(
     (includeReply: boolean) => {
-      if (activeRequestId.current !== null || sessionPaths.length === 0) {
+      if (editInFlight.current !== null || activeRequestId.current !== null || sessionPaths.length === 0) {
         return;
       }
       let prompt: string | null = null;
@@ -684,6 +723,7 @@ export function App() {
         return;
       }
       const id = makeRequestId();
+      completedRequestId.current = null;
       activeRequestId.current = id;
       dispatch({ type: "restart", requestId: id });
       setNotice(null);
@@ -693,6 +733,12 @@ export function App() {
       turnStartedAtRef.current = Date.now();
       void popTurn(includeReply)
         .then(() => startChat(id, prompt, providerId, model !== "" ? model : null, effort))
+        .then((result) => {
+          if ((activeRequestId.current === id || completedRequestId.current === id) &&
+              result !== undefined && result.omittedMessages > 0) {
+            setStatusNote(translateRef.current("chat.historyOmitted", { count: result.omittedMessages }));
+          }
+        })
         .catch((err: unknown) => {
           if (activeRequestId.current === id) {
             activeRequestId.current = null;
@@ -712,7 +758,7 @@ export function App() {
    * the current estimate when unset), persist it to the config, rebuild the
    * bundle under the new cap and restart the chat over the smaller context. */
   const reduceContext = useCallback(() => {
-    if (state === null || !state.configWritable || sessionPaths.length === 0) {
+    if (editInFlight.current !== null || state === null || !state.configWritable || sessionPaths.length === 0) {
       return;
     }
     if (activeRequestId.current !== null) {
@@ -725,7 +771,9 @@ export function App() {
         ? Math.max(MIN_CONTEXT_TOKENS, Math.floor(current / 2))
         : Math.max(MIN_CONTEXT_TOKENS, Math.ceil(estimated / 2));
     const prepareId = makeRequestId();
+    completedRequestId.current = null;
     latestPrepareToken.current = prepareId;
+    setPreparing(true);
     const epochAtStart = latestPrepareEpoch.current;
     void saveSettings(settingsFromDto(state, { maxContextTokens: next }))
       .then((dto) => {
@@ -772,12 +820,97 @@ export function App() {
         } else {
           setNotice(message);
         }
+      })
+      .finally(() => {
+        if (latestPrepareToken.current === prepareId) setPreparing(false);
       });
   }, [state, sessionPaths, providerId, model, summary, t, acceptPrepare]);
 
+  const applyContextEdit = useCallback(
+    (paths: string[]) => {
+      if (editInFlight.current !== null || activeRequestId.current !== null ||
+          view !== "chat" || providerId === null) {
+        return;
+      }
+      const token = makeRequestId();
+      completedRequestId.current = null;
+      editInFlight.current = token;
+      latestPrepareToken.current = token;
+      setContextEditing(true);
+      setPreparing(false);
+      setNotice(null);
+      setStatusNote(null);
+      const unique = [...new Set(paths)];
+      void editContext(sessionPaths, summary?.contextRevision ?? null, unique)
+        .then((info) => {
+          if (!acceptPrepare(token, info.requestId)) return;
+          setSessionPaths(unique);
+          setSuggestion(null);
+          setSummary(summaryFromSession(info));
+          setSessionProviderId(info.provider);
+          setSessionModel(info.model);
+          dispatch({ type: "reset" });
+          setReasoning(null);
+          setTurnDuration(null);
+          setEffort(DEFAULT_EFFORT);
+          setStatusNote(translateRef.current("context.editComplete"));
+          composerRef.current?.focus();
+        })
+        .catch((err: unknown) => {
+          if (latestPrepareToken.current !== token) return;
+          const message = err instanceof Error ? err.message : String(err);
+          if (isStalePrepareError(message)) {
+            setStatusNote(translateRef.current("chat.staleResult"));
+          } else {
+            setNotice(message);
+          }
+        })
+        .finally(() => {
+          if (editInFlight.current === token) {
+            editInFlight.current = null;
+            setContextEditing(false);
+          }
+        });
+    },
+    [acceptPrepare, providerId, sessionPaths, summary?.contextRevision, view],
+  );
+
+  const dropHandlerRef = useRef<(paths: string[]) => void>(() => undefined);
+  useEffect(() => {
+    dropHandlerRef.current = (paths) => {
+      if (paths.length > 0) applyContextEdit([...sessionPaths, ...paths]);
+    };
+  }, [applyContextEdit, sessionPaths]);
+  // Native Tauri event: the OS supplies paths (browser File objects do not).
+  useEffect(() => {
+    let disposed = false;
+    const unlisteners: Array<() => void> = [];
+    const retain = (registration: Promise<() => void>) => {
+      void registration.then(fn => {
+        if (disposed) fn();
+        else unlisteners.push(fn);
+      }).catch(() => undefined);
+    };
+    retain(listen<{ paths: string[] }>(TauriEvent.DRAG_ENTER, ({ payload }) => {
+      if (!disposed && Array.isArray(payload?.paths) && payload.paths.length > 0 &&
+          payload.paths.every(path => typeof path === "string")) setDragging(true);
+    }));
+    retain(listen(TauriEvent.DRAG_LEAVE, () => { if (!disposed) setDragging(false); }));
+    retain(listen<{ paths: string[] }>(TauriEvent.DRAG_DROP, ({ payload }) => {
+      if (disposed) return;
+      setDragging(false);
+      if (Array.isArray(payload?.paths) && payload.paths.every(path => typeof path === "string")) {
+        dropHandlerRef.current(payload.paths);
+      }
+    }));
+    return () => { disposed = true; unlisteners.forEach(fn => fn()); };
+  }, []);
+
   const newChat = useCallback(() => {
+    if (editInFlight.current !== null) return;
     stopTurn();
     dispatch({ type: "reset" });
+    setSuggestion(null);
     setNotice(null);
     setStatusNote(null);
     setMenuWarningVisible(false);
@@ -796,6 +929,7 @@ export function App() {
 
   const changeProvider = useCallback(
     (id: string) => {
+      if (editInFlight.current !== null) return;
       // Switching mid-stream terminates the UI turn first: the backend
       // aborts the handle, and `stopTurn` emits the terminal cancelled
       // event so the composer never sticks in "Thinking…".
@@ -809,7 +943,7 @@ export function App() {
 
   const changeModel = useCallback(
     (next: string) => {
-      if (providerId === null) {
+      if (editInFlight.current !== null || providerId === null) {
         return;
       }
       if (activeRequestId.current !== null) {
@@ -824,16 +958,8 @@ export function App() {
     if (providerId === null) {
       return;
     }
-    setModelsLoading(true);
-    setModelsError(null);
-    invoke<ModelInfoDto[]>("list_models", { id: providerId, refresh: true })
-      .then((list) => setModels(list))
-      .catch((err: unknown) => {
-        setModels([]);
-        setModelsError(err instanceof Error ? err.message : String(err));
-      })
-      .finally(() => setModelsLoading(false));
-  }, [providerId]);
+    loadModels(providerId, true);
+  }, [providerId, loadModels]);
 
   const openSettings = useCallback(() => setView("settings"), []);
   const openSetup = useCallback(() => setView("wizard"), []);
@@ -868,12 +994,22 @@ export function App() {
 
   const applyState = useCallback((dto: AppStateDto) => {
     setState({ ...dto, pendingView: null });
+    if (summary?.contextRevision != null && dto.contextSummary.contextRevision == null &&
+        dto.sessionPaths.length > 0 &&
+        JSON.stringify(dto.sessionPaths) === JSON.stringify(sessionPaths)) {
+      stopTurn();
+      dispatch({ type: "reset" });
+      setReasoning(null);
+      setTurnDuration(null);
+      setSummary({ files: dto.sessionPaths.length, totalBytes: 0, estimatedTokens: 0, truncated: false });
+      prepare(makeRequestId(), dto.sessionPaths, dto.sessionProvider, dto.sessionModel);
+    }
     setLocaleChoice(
       dto.localeSetting === "en" || dto.localeSetting === "ru" || dto.localeSetting === "zh-CN"
         ? dto.localeSetting
         : "system",
     );
-  }, []);
+  }, [prepare, sessionPaths, stopTurn, summary?.contextRevision]);
 
   const pendingViewBanner = (pending: PendingView): MessageKey =>
     pending === "settings" ? "settings.needed" : "setup.needed";
@@ -888,12 +1024,7 @@ export function App() {
   }
 
   if (state === null) {
-    return (
-      <main className="page">
-        <h1>{FALLBACK_TITLE}</h1>
-        <p>{t("app.loading")}</p>
-      </main>
-    );
+    return <AppSkeleton t={t} />;
   }
 
   if (view === "settings") {
@@ -934,7 +1065,7 @@ export function App() {
     summary ?? { files: 0, totalBytes: 0, estimatedTokens: 0, truncated: false };
   const lastMessage = chat.messages[chat.messages.length - 1] ?? null;
   const canRegenerate =
-    !streaming &&
+    !streaming && !contextEditing &&
     lastMessage !== null &&
     lastMessage.role === "assistant" &&
     !lastMessage.pending &&
@@ -954,6 +1085,12 @@ export function App() {
 
   return (
     <div className="app">
+      {dragging && providerId !== null && !streaming && !contextEditing && !preparing &&
+        <div className="drop-overlay" role="status"><div className="drop-overlay-card">
+          <span className="drop-overlay-icon" aria-hidden="true">+</span>
+          <strong>{t("context.dropActive")}</strong>
+          <span>{t("context.dropHint")}</span>
+        </div></div>}
       <Sidebar
         t={t}
         providers={providers}
@@ -962,7 +1099,9 @@ export function App() {
         summary={contextSummary}
         paths={sessionPaths}
         maxContextTokens={state.maxContextTokens}
-        canReduceContext={state.configWritable && !streaming}
+        canReduceContext={state.configWritable && !streaming && !contextEditing}
+        contextEditing={contextEditing || preparing}
+        onEditContext={providerId === null ? undefined : applyContextEdit}
         onNewChat={newChat}
         onProviderChange={changeProvider}
         onReduceContext={reduceContext}
@@ -978,7 +1117,7 @@ export function App() {
           modelsLoading={modelsLoading}
           modelsError={modelsError}
           summary={contextSummary}
-          streaming={streaming}
+          streaming={streaming || contextEditing || preparing}
           effort={effort}
           localeChoice={localeChoice}
           systemLocale={systemLocale}
@@ -1083,13 +1222,17 @@ export function App() {
             }
           >
             <div className="conversation">
-              <MessageList
+              {chat.messages.length === 0 ? <Welcome
+                t={t} hasContext={sessionPaths.length > 0} busy={preparing || contextEditing}
+                onPrompt={text => setSuggestion({ text, id: makeRequestId() })}
+                onSettings={openSettings}
+              /> : <MessageList
                 t={t}
                 messages={chat.messages}
                 thinking={streaming}
                 elapsed={elapsedSeconds}
                 reasoning={reasoningView}
-              />
+              />}
               {canRegenerate && (
                 <div className="message-actions">
                   <button type="button" className="ghost-button" onClick={() => reaskLast(true)}>
@@ -1127,7 +1270,8 @@ export function App() {
           ref={composerRef}
           t={t}
           streaming={streaming}
-          disabled={sessionPaths.length === 0}
+          disabled={sessionPaths.length === 0 || contextEditing || preparing || providerId === null}
+          suggestion={suggestion}
           onSend={send}
           onStop={stopTurn}
         />

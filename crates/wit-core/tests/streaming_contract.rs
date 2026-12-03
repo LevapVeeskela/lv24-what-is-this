@@ -516,3 +516,106 @@ async fn stream_usage_object_does_not_erase_counts() {
         "an empty usage object must not erase previously seen counts"
     );
 }
+
+#[tokio::test]
+async fn all_adapters_cancel_while_waiting_for_headers() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(sse_response(happy_body()).set_delay(Duration::from_secs(10)))
+        .expect(3)
+        .mount(&server)
+        .await;
+    let mut receivers = Vec::new();
+    let mut tasks = tokio::task::JoinSet::new();
+    for kind in [
+        ProviderKind::OpenAiCompat,
+        ProviderKind::Anthropic,
+        ProviderKind::Gemini,
+    ] {
+        let mut cfg = v1_cfg(&server);
+        cfg.kind = kind;
+        let client = ProviderClient::build(&cfg, None).unwrap();
+        let (tx, rx) = mpsc::channel(8);
+        receivers.push(rx);
+        tasks.spawn(async move { client.stream_chat(chat_req(), tx).await });
+    }
+    // Prove that all requests are in flight before cancellation, not merely
+    // that the adapters skip requests with an already closed receiver.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if server.received_requests().await.unwrap().len() == 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("all adapters must reach the provider");
+    drop(receivers);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(result) = tasks.join_next().await {
+            result.unwrap().unwrap();
+        }
+    })
+    .await
+    .expect("closed receivers must interrupt pending HTTP requests");
+}
+
+#[tokio::test]
+async fn split_openai_usage_does_not_erase_previous_counts() {
+    let server = MockServer::start().await;
+    let body = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+        "data: {\"usage\":{\"prompt_tokens\":17}}\n\n",
+        "data: {\"usage\":{\"completion_tokens\":5}}\n\n",
+        "data: [DONE]"
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(sse_response(body.to_string()))
+        .mount(&server)
+        .await;
+    let client = ProviderClient::build(&v1_cfg(&server), None).unwrap();
+    let (tx, rx) = mpsc::channel(8);
+    run_stream(&client, chat_req(), tx).await.unwrap();
+    assert_eq!(
+        collect_ok(rx).await,
+        vec![
+            ChatEvent::Delta("ok".to_string()),
+            ChatEvent::Done {
+                usage: Some(Usage {
+                    input_tokens: Some(17),
+                    output_tokens: Some(5)
+                })
+            }
+        ]
+    );
+}
+
+#[tokio::test]
+async fn streaming_usage_is_explicit_and_default_shape_unchanged() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(sse_response(happy_body()))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let base = ProviderClient::build(&v1_cfg(&server), None).unwrap();
+    for client in [base.clone(), base.with_stream_usage()] {
+        let (tx, rx) = mpsc::channel(8);
+        run_stream(&client, chat_req(), tx).await.unwrap();
+        assert!(matches!(
+            collect_ok(rx).await.last(),
+            Some(ChatEvent::Done { usage: Some(_) })
+        ));
+    }
+    let requests = server.received_requests().await.unwrap();
+    let plain: serde_json::Value = requests[0].body_json().unwrap();
+    let opted: serde_json::Value = requests[1].body_json().unwrap();
+    assert!(plain.get("stream_options").is_none());
+    assert_eq!(
+        opted["stream_options"],
+        serde_json::json!({"include_usage":true})
+    );
+}
