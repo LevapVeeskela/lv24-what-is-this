@@ -34,6 +34,24 @@ function setup(installable=false) {
 afterEach(() => {cleanup();vi.restoreAllMocks();});
 
 describe("MCP integrations", () => {
+  it("opts into modern HTTP only explicitly and disables the server on protocol change",async()=>{
+    const calls=setup();
+    const user=userEvent.setup();
+    const card=(await screen.findByText("lv24-brain")).closest("article")!;
+    await user.click(within(card).getByText(t("mcp.edit")));
+    await user.selectOptions(within(card).getByLabelText(t("mcp.transport")),"http");
+    await user.type(within(card).getByLabelText(t("mcp.httpUrl")),"https://example.org/mcp");
+    const protocol=within(card).getByLabelText(t("mcp.protocol")) as HTMLSelectElement;
+    expect(protocol.value).toBe("legacy");
+    await user.click(within(card).getByRole("checkbox",{name:t("mcp.enable")}));
+    await user.selectOptions(protocol,"stateless_2026");
+    expect((within(card).getByRole("checkbox",{name:t("mcp.enable")}) as HTMLInputElement).checked).toBe(false);
+    expect(calls.mock.calls.map(c=>c[0])).toEqual(["mcp_get"]);
+    await user.click(screen.getByRole("button",{name:t("mcp.save")}));
+    await waitFor(()=>expect(calls.mock.calls.map(c=>c[0])).toEqual(["mcp_get","mcp_save"]));
+    expect(calls.mock.calls[1]?.[1]).toMatchObject({registry:{servers:{"lv24-brain":{enabled:false,http:{url:"https://example.org/mcp",protocol:"stateless_2026"}}}}});
+  });
+
   it("requires explicit confirmation for a managed package and does not enable it",async()=>{
     const calls=setup(true);const user=userEvent.setup();
     await screen.findByText("filesystem");

@@ -5,7 +5,7 @@ import { LoadingBlock } from "./Skeleton";
 
 interface Server {
   enabled: boolean;
-  http?: { url: string; bearer_env?: string };
+  http?: { url: string; bearer_env?: string; protocol?: "legacy" | "stateless_2026" };
   command: string;
   args: string[];
   env: string[];
@@ -157,6 +157,12 @@ export function McpManager({ t, onClose }: { t: Translate; onClose: () => void }
                     onChange={e=>patch(id,{http:{...server.http!,url:e.target.value}})}/></label>
                   <label>{t("mcp.bearerEnv")}<input value={server.http.bearer_env??""} disabled={busy!==null}
                     onChange={e=>patch(id,{http:{...server.http!,bearer_env:e.target.value.trim()||undefined}})}/></label>
+                  <label>{t("mcp.protocol")}<select value={server.http.protocol??"legacy"} disabled={busy!==null}
+                    onChange={e=>patch(id,{enabled:false,http:{...server.http!,protocol:e.target.value==="stateless_2026"?"stateless_2026":undefined}})}>
+                    <option value="legacy">{t("mcp.protocolLegacy")}</option>
+                    <option value="stateless_2026">{t("mcp.protocolModern")}</option>
+                  </select></label>
+                  {server.http.protocol==="stateless_2026"&&<p>{t("mcp.protocolModernNotice")}</p>}
                   <p>{t("mcp.httpNotice")}</p>
                 </> : <>
                 <label>{t("mcp.command")}<input value={server.command} disabled={busy !== null}

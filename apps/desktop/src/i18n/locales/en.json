@@ -319,5 +319,9 @@
   "voice.checkService": "Check local service",
   "voice.serviceReady": "Speech model ready",
   "voice.serviceNotReady": "Service is running, but the model is not ready",
-  "voice.serviceHint": "Start a compatible LV24 Voice API locally. See docs/voice.md for the isolated setup script. Checking does not record or send audio."
+  "voice.serviceHint": "Start a compatible LV24 Voice API locally. See docs/voice.md for the isolated setup script. Checking does not record or send audio.",
+  "mcp.protocol": "Protocol lifecycle",
+  "mcp.protocolLegacy": "Legacy (2025 handshake)",
+  "mcp.protocolModern": "2026-07-28 stateless (limited tools)",
+  "mcp.protocolModernNotice": "Explicit stateless discovery and tool calls only. No automatic downgrade, extra input requests, parameter headers, tasks or OAuth. Tools requiring unsupported headers are hidden. Changing protocol disables this server until enabled and saved again."
 }

@@ -31,6 +31,7 @@ impl SearchClient {
         let endpoint = HttpConfig {
             url: endpoint.into(),
             bearer_env: None,
+            protocol: crate::mcp_host::HttpProtocol::Legacy,
         }
         .endpoint()?;
         if endpoint.path() != "/search" {

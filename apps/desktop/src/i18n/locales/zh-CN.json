@@ -319,5 +319,9 @@
   "voice.checkService": "检查本地服务",
   "voice.serviceReady": "语音模型已就绪",
   "voice.serviceNotReady": "服务正在运行，但模型尚未就绪",
-  "voice.serviceHint": "请在本地启动兼容的 LV24 Voice API。隔离安装脚本见 docs/voice.md。检查不会录制或发送音频。"
+  "voice.serviceHint": "请在本地启动兼容的 LV24 Voice API。隔离安装脚本见 docs/voice.md。检查不会录制或发送音频。",
+  "mcp.protocol": "协议生命周期",
+  "mcp.protocolLegacy": "旧版（2025 握手）",
+  "mcp.protocolModern": "2026-07-28 无状态（有限工具）",
+  "mcp.protocolModernNotice": "仅支持无状态发现和普通工具调用。不自动降级，不支持额外输入请求、参数头、任务或 OAuth。隐藏需要不受支持请求头的工具。更改协议会禁用服务，需重新启用并保存。"
 }

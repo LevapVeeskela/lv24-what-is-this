@@ -373,8 +373,9 @@ not a substitute for a current regression run.
 Unverified or unsupported scope must stay explicit: actual internet
 search through a configured Brave or SearXNG service; production
 Anthropic/Gemini tool calling; physical microphone and installed voice
-playback through WebView2; autonomous voice-engine installation; MCP
-2026 stateless lifecycle and OAuth. Do not represent fixture-only tests
+playback through WebView2; autonomous voice-engine installation; full MCP
+2026 compatibility (including parameter headers, MRTR, modern stdio and
+extensions) and OAuth. Do not represent fixture-only tests
 as live external service results. Manual hardware checks require user
 participation; publishing requires the agreed release gate and user
 authorization.
@@ -413,3 +414,43 @@ Search hardening: six additional SearXNG regression tests passed (eight
 total): 403 and generic error responses, exact/oversized 1 MiB body,
 UTF-8 boundaries, unsafe/credential-bearing result URLs and normalized
 URL deduplication. Core Clippy passed. These are loopback fixtures.
+
+## Explicit modern HTTP tools (2026-07-28 subset)
+
+In an HTTP server card, select the protocol lifecycle explicitly. Existing
+configuration without a protocol field continues to use the legacy
+handshake; modern selection is persisted as:
+
+    "http": {
+      "url": "https://example.org/mcp",
+      "protocol": "stateless_2026"
+    }
+
+The URL is illustrative, not a tested endpoint. Switching protocols in
+the card disables the server until it is explicitly enabled and saved.
+The optional bearer_env reference and existing endpoint validation remain
+unchanged. No credential values are stored.
+
+The modern path sends server/discover, checks supportedVersions and the
+tools capability, and sends version/client metadata plus Mcp-Method on
+each POST and Mcp-Name on calls. It accepts complete JSON or request-scoped
+SSE results, refuses session headers, and sends neither initialize nor
+notifications/initialized nor session DELETE. It surfaces failures
+without automatic downgrade or retry. Existing catalogue and argument
+bounds, explicit tool execution, and result review remain in place.
+
+This is a deliberately limited subset, not a claim of complete 2026-07-28
+compliance. Tools whose input schema contains x-mcp-header anywhere or
+whose names are outside the supported ASCII syntax are excluded.
+MRTR input-required results and task handles are not supported. Modern
+stdio, subscriptions, parameter header mirroring, extensions, OAuth
+and live interoperability with a modern SDK remain future work.
+
+Validation: 11 MCP tests passed, 3 opt-in tests excluded in that run.
+Four new fixtures cover backwards-compatible configuration, modern
+discovery and SSE, absence of legacy lifecycle traffic, excluded tools,
+MRTR refusal and session-header refusal. The Desktop selector has a
+regression test verifying explicit opt-in and disable-on-change. The
+separate historical [transport audit](mcp-2026-audit.md) was reviewed.
+Official specification:
+https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http

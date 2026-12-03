@@ -15,7 +15,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 #[path = "mcp_http.rs"]
 mod http;
-pub use http::HttpConfig;
+pub use http::{HttpConfig, HttpProtocol};
 
 const CONFIG_CAP: usize = 128 * 1024;
 const FRAME_CAP: usize = 1024 * 1024;
@@ -525,6 +525,20 @@ impl Peer {
         Ok(peer)
     }
     async fn initialize(&mut self) -> Result<()> {
+        if self.modern() {
+            let result = self.request("server/discover", json!({})).await?;
+            if !result["supportedVersions"]
+                .as_array()
+                .is_some_and(|versions| versions.iter().any(|v| v == "2026-07-28"))
+                || !result["capabilities"]["tools"].is_object()
+            {
+                return Err(err(
+                    "server does not advertise the configured modern tools protocol",
+                ));
+            }
+            return Ok(());
+        }
+
         let init=self.request("initialize",json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"what-is-this","version":crate::VERSION}})).await?;
         let version = init["protocolVersion"]
             .as_str()
@@ -557,6 +571,9 @@ impl Peer {
             p.close().await;
         }
     }
+    fn modern(&self) -> bool {
+        matches!(&self.transport,Transport::Http(p) if p.modern())
+    }
     async fn tools(&mut self) -> Result<Vec<Tool>> {
         let mut cursor: Option<String> = None;
         let mut seen = BTreeSet::new();
@@ -583,9 +600,14 @@ impl Peer {
                 if !schema.is_object()
                     || schema["type"] != "object"
                     || !names.insert(name.to_string())
-                    || tools.len() == MAX_TOOLS
+                    || names.len() > MAX_TOOLS
                 {
                     return Err(err("invalid, duplicate or excessive tools"));
+                }
+                if self.modern()
+                    && (!http::modern_name(name) || http::requires_parameter_headers(schema))
+                {
+                    continue;
                 }
                 let description = value["description"].as_str().unwrap_or_default();
                 if description.len() > 8192 || serde_json::to_vec(schema)?.len() > 32768 {

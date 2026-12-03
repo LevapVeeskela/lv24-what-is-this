@@ -1000,3 +1000,20 @@ tools, unsupported content and incomplete responses fail closed. Keep
 native declarations but disable new calls after four proposals. Explicit
 execution and result disclosure remain distinct gates. No automatic
 fallback to a different provider or retry; regular streaming unchanged.
+
+### Explicit modern HTTP tool transport (2026-07-28)
+Keep the legacy HTTP lifecycle as the default for existing registries.
+An explicit protocol selector enables a restricted modern tool client:
+server/discover, per-request version/client info/capabilities metadata,
+Mcp-Method and Mcp-Name routing headers, JSON and request-scoped SSE,
+no initialize/notification/session ID/DELETE. Require complete results
+and refuse MRTR input_required or task handles; never replay a call or
+automatically downgrade. Initially exclude tools with x-mcp-header
+annotations (including nested or invalid annotations) or names outside
+ASCII tool-name syntax, rather than transmit unexpected argument headers.
+This is a bounded subset, not complete 2026 compliance. Existing
+approval, metadata revalidation, timeout and response limits remain.
+OAuth, parameter-header mirroring, modern stdio and extensions remain
+separate work. Reference the final specification, not draft examples:
+https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http
+https://modelcontextprotocol.io/specification/2026-07-28/server/discover

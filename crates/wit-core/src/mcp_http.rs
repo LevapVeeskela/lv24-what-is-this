@@ -1,4 +1,4 @@
-//! Bounded handshake-era Streamable HTTP MCP. No OAuth, GET SSE,
+//! Bounded legacy and explicit modern HTTP tool subset. No OAuth, GET SSE,
 //! resumptions or implicit retries. Only explicit user-configured endpoints.
 use super::{FRAME_CAP, clean, env_name, err};
 use crate::Result;
@@ -11,10 +11,26 @@ use serde_json::{Value, json};
 use std::time::Duration;
 use url::{Host, Url};
 
+const MODERN_VERSION: &str = "2026-07-28";
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HttpProtocol {
+    #[default]
+    Legacy,
+    #[serde(rename = "stateless_2026")]
+    Stateless2026,
+}
+impl HttpProtocol {
+    fn is_legacy(&self) -> bool {
+        *self == Self::Legacy
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HttpConfig {
     pub url: String,
+    #[serde(default, skip_serializing_if = "HttpProtocol::is_legacy")]
+    pub protocol: HttpProtocol,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bearer_env: Option<String>,
 }
@@ -52,6 +68,7 @@ pub(super) struct HttpPeer {
     bearer: Option<HeaderValue>,
     session: Option<HeaderValue>,
     version: Option<String>,
+    modern: bool,
 }
 impl HttpPeer {
     pub(super) fn new(cfg: &HttpConfig) -> Result<Self> {
@@ -83,8 +100,13 @@ impl HttpPeer {
             url,
             bearer,
             session: None,
-            version: None,
+            version: (cfg.protocol == HttpProtocol::Stateless2026)
+                .then(|| MODERN_VERSION.to_owned()),
+            modern: cfg.protocol == HttpProtocol::Stateless2026,
         })
+    }
+    pub(super) fn modern(&self) -> bool {
+        self.modern
     }
     pub(super) fn negotiate(&mut self, version: &str) -> Result<()> {
         if !matches!(version, "2025-03-26" | "2025-06-18" | "2025-11-25") {
@@ -111,9 +133,23 @@ impl HttpPeer {
         if body.len() > FRAME_CAP {
             return Err(err("HTTP MCP request too large"));
         }
-        let response = self
+        let mut request = self
             .headers(self.client.post(self.url.clone()))
-            .header(CONTENT_TYPE, "application/json")
+            .header(CONTENT_TYPE, "application/json");
+        if self.modern {
+            let method = value["method"]
+                .as_str()
+                .ok_or_else(|| err("missing modern method"))?;
+            request = request.header("Mcp-Method", method);
+            if method == "tools/call" {
+                let name = value["params"]["name"]
+                    .as_str()
+                    .filter(|n| modern_name(n))
+                    .ok_or_else(|| err("unsupported modern tool name"))?;
+                request = request.header("Mcp-Name", name);
+            }
+        }
+        let response = request
             .body(body)
             .send()
             .await
@@ -125,6 +161,9 @@ impl HttpPeer {
             )));
         }
         if let Some(session) = response.headers().get("Mcp-Session-Id") {
+            if self.modern {
+                return Err(err("unexpected session ID in stateless protocol"));
+            }
             if session.as_bytes().is_empty()
                 || session.as_bytes().len() > 256
                 || !session.as_bytes().iter().all(|b| (0x21..=0x7e).contains(b))
@@ -146,7 +185,20 @@ impl HttpPeer {
         }
         Ok(())
     }
-    pub(super) async fn request(&mut self, id: u64, method: &str, params: Value) -> Result<Value> {
+    pub(super) async fn request(
+        &mut self,
+        id: u64,
+        method: &str,
+        mut params: Value,
+    ) -> Result<Value> {
+        if self.modern {
+            if !matches!(method, "server/discover" | "tools/list" | "tools/call") {
+                return Err(err("unsupported modern MCP method"));
+            }
+            params["_meta"] = json!({"io.modelcontextprotocol/protocolVersion":MODERN_VERSION,
+                "io.modelcontextprotocol/clientInfo":{"name":"what-is-this","version":crate::VERSION},
+                "io.modelcontextprotocol/clientCapabilities":{}});
+        }
         let mut response = self
             .post(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
             .await?;
@@ -173,7 +225,9 @@ impl HttpPeer {
                 bytes.extend_from_slice(&chunk);
             }
             let value = serde_json::from_slice(&bytes).map_err(|_| err("invalid HTTP MCP JSON"))?;
-            return parse_response(value, id)?.ok_or_else(|| err("missing HTTP MCP response"));
+            return self.complete(
+                parse_response(value, id)?.ok_or_else(|| err("missing HTTP MCP response"))?,
+            );
         }
         if mime != "text/event-stream" {
             return Err(err("unsupported HTTP MCP response type"));
@@ -201,14 +255,27 @@ impl HttpPeer {
                 let value =
                     serde_json::from_str(&event.data).map_err(|_| err("invalid HTTP MCP event"))?;
                 if let Some(result) = parse_response(value, id)? {
-                    return Ok(result);
+                    return self.complete(result);
                 }
             }
         }
         Err(err("HTTP MCP stream ended without a complete response"))
     }
+    fn complete(&self, result: Value) -> Result<Value> {
+        if self.modern
+            && (result["resultType"] != "complete"
+                || result.get("inputRequests").is_some()
+                || result.get("requestState").is_some()
+                || result.get("task").is_some())
+        {
+            return Err(err(
+                "unsupported or incomplete modern MCP result; no automatic retry",
+            ));
+        }
+        Ok(result)
+    }
     pub(super) async fn close(&self) {
-        if self.session.is_some() {
+        if !self.modern && self.session.is_some() {
             // Session termination is best-effort and never retries a tool.
             let _ = tokio::time::timeout(
                 Duration::from_secs(1),
@@ -216,6 +283,22 @@ impl HttpPeer {
             )
             .await;
         }
+    }
+}
+pub(super) fn modern_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+pub(super) fn requires_parameter_headers(schema: &Value) -> bool {
+    match schema {
+        Value::Object(map) => {
+            map.contains_key("x-mcp-header") || map.values().any(requires_parameter_headers)
+        }
+        Value::Array(items) => items.iter().any(requires_parameter_headers),
+        _ => false,
     }
 }
 fn parse_response(msg: Value, id: u64) -> Result<Option<Value>> {
@@ -258,6 +341,7 @@ mod tests {
                 http: Some(HttpConfig {
                     url,
                     bearer_env: None,
+                    protocol: HttpProtocol::Legacy,
                 }),
                 command: String::new(),
                 args: vec![],
@@ -322,6 +406,138 @@ mod tests {
             .push("unexpected".into());
         assert!(r.validate().is_err());
     }
+    fn modern_registry(url: String) -> Registry {
+        let mut r = registry(url);
+        r.servers
+            .get_mut("remote")
+            .unwrap()
+            .http
+            .as_mut()
+            .unwrap()
+            .protocol = HttpProtocol::Stateless2026;
+        r
+    }
+    fn modern_meta() -> Value {
+        json!({"io.modelcontextprotocol/protocolVersion":MODERN_VERSION,
+            "io.modelcontextprotocol/clientInfo":{"name":"what-is-this","version":crate::VERSION},
+            "io.modelcontextprotocol/clientCapabilities":{}})
+    }
+    async fn modern_discover(server: &MockServer) {
+        Mock::given(method("POST")).and(path("/mcp"))
+            .and(header("mcp-protocol-version",MODERN_VERSION))
+            .and(header("mcp-method","server/discover"))
+            .and(body_partial_json(json!({"id":1,"method":"server/discover","params":{"_meta":modern_meta()}})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(reply(1,json!({"resultType":"complete","supportedVersions":[MODERN_VERSION],"capabilities":{"tools":{}}}))))
+            .mount(server).await;
+    }
+    async fn modern_list(server: &MockServer) {
+        let tools = json!([
+            {"name":"echo","description":"fixture","inputSchema":{"type":"object"}},
+            {"name":"annotated","inputSchema":{"type":"object","properties":{"route":{"type":"string","x-mcp-header":"Route"}}}},
+            {"name":"bad name","inputSchema":{"type":"object"}}
+        ]);
+        Mock::given(method("POST"))
+            .and(path("/mcp"))
+            .and(header("mcp-protocol-version", MODERN_VERSION))
+            .and(header("mcp-method", "tools/list"))
+            .and(body_partial_json(
+                json!({"id":2,"method":"tools/list","params":{"_meta":modern_meta()}}),
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(reply(2, json!({"resultType":"complete","tools":tools}))),
+            )
+            .mount(server)
+            .await;
+    }
+    #[test]
+    fn legacy_config_stays_compatible_and_modern_is_explicit() {
+        let legacy = registry("https://example.org/mcp".into());
+        let value = serde_json::to_value(&legacy).unwrap();
+        assert!(value["servers"]["remote"]["http"].get("protocol").is_none());
+        let modern = modern_registry("https://example.org/mcp".into());
+        let value = serde_json::to_value(&modern).unwrap();
+        assert_eq!(
+            value["servers"]["remote"]["http"]["protocol"],
+            "stateless_2026"
+        );
+        assert_eq!(
+            Registry::parse(&serde_json::to_vec(&value).unwrap()).unwrap(),
+            modern
+        );
+        let mut invalid = value;
+        invalid["servers"]["remote"]["http"]["protocol"] = json!("unknown");
+        assert!(Registry::parse(&serde_json::to_vec(&invalid).unwrap()).is_err());
+    }
+    #[tokio::test]
+    async fn modern_discovery_and_sse_have_no_legacy_lifecycle() {
+        let server = MockServer::start().await;
+        modern_discover(&server).await;
+        modern_list(&server).await;
+        let result = reply(
+            3,
+            json!({"resultType":"complete","content":[{"type":"text","text":"modern fixture"}]}),
+        );
+        Mock::given(method("POST")).and(path("/mcp")).and(header("mcp-protocol-version",MODERN_VERSION))
+            .and(header("mcp-method","tools/call")).and(header("mcp-name","echo"))
+            .and(body_partial_json(json!({"id":3,"method":"tools/call","params":{"name":"echo","arguments":{"q":"fixture"},"_meta":modern_meta()}})))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(format!("data: {result}\n\n"),"text/event-stream"))
+            .expect(1).mount(&server).await;
+        let r = modern_registry(format!("{}/mcp", server.uri()));
+        let tools = list_tools(&r, "remote").await.unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "echo");
+        let result = call_selected_tool(&r, "remote", &tools[0], json!({"q":"fixture"}))
+            .await
+            .unwrap();
+        assert_eq!(result["content"][0]["text"], "modern fixture");
+        server.verify().await;
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 5);
+        assert!(
+            requests
+                .iter()
+                .all(|r| r.method == wiremock::http::Method::POST
+                    && !r.headers.contains_key("mcp-session-id"))
+        );
+    }
+    #[tokio::test]
+    async fn modern_refuses_mrtr_without_retry_and_excludes_annotated_tools() {
+        let server = MockServer::start().await;
+        modern_discover(&server).await;
+        modern_list(&server).await;
+        Mock::given(method("POST")).and(path("/mcp")).and(header("mcp-method","tools/call"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(reply(3,json!({"resultType":"input_required","inputRequests":{"fixture":{"method":"elicitation/create"}},"requestState":"opaque"}))))
+            .expect(1).mount(&server).await;
+        let r = modern_registry(format!("{}/mcp", server.uri()));
+        assert!(
+            crate::mcp_host::call_tool(&r, "remote", "annotated", json!({}))
+                .await
+                .is_err()
+        );
+        assert!(
+            crate::mcp_host::call_tool(&r, "remote", "echo", json!({}))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("no automatic retry")
+        );
+        server.verify().await;
+        assert_eq!(server.received_requests().await.unwrap().len(), 5);
+    }
+    #[tokio::test]
+    async fn modern_refuses_legacy_session_and_never_downgrades() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/mcp")).and(header("mcp-method","server/discover"))
+            .respond_with(ResponseTemplate::new(200).insert_header("Mcp-Session-Id","unexpected")
+                .set_body_json(reply(1,json!({"resultType":"complete","supportedVersions":[MODERN_VERSION],"capabilities":{"tools":{}}}))))
+            .expect(1).mount(&server).await;
+        let r = modern_registry(format!("{}/mcp", server.uri()));
+        assert!(list_tools(&r, "remote").await.is_err());
+        server.verify().await;
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
     #[tokio::test]
     async fn session_json_discovery_and_sse_call() {
         let server = MockServer::start().await;
