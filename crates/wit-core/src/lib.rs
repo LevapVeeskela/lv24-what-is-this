@@ -14,6 +14,7 @@ pub mod menu;
 pub mod paths;
 pub mod providers;
 pub mod secrets;
+pub mod voice;
 
 pub use chat::{
     ChatProjection, ChatSession, CompactProjection, MAX_QUESTION_BYTES, SYSTEM_PROMPT,

@@ -41,6 +41,8 @@ await writeFile(join(fixture, "README.md"), "# Example project\nA small HTTP ser
 await writeFile(join(fixture, "server.ts"), "export const status = () => ({ ok: true, version: '1.0' });\n");
 await writeFile(join(fixture, "config.json"), JSON.stringify({ port: 8080, logLevel: "info" }, null, 2));
 const agentOnly = process.env.WIT_TEST_AGENT_ONLY === "1";
+const voiceOnly = process.env.WIT_TEST_VOICE_ONLY === "1";
+let voiceCalls=0;
 const marker = join(root,"agent-executions.txt");
 let agentRounds = 0;
 let chatCalls = 0;
@@ -67,6 +69,20 @@ const answer = [
   "The context is read-only; no files have been changed."
 ];
 const server = createServer(async (req, res) => {
+  if (voiceOnly && req.method==="POST" && req.url==="/transcribe") {
+    const chunks=[];
+    for await(const c of req)chunks.push(c);
+    const body=Buffer.concat(chunks).toString("utf8");
+    if(!req.headers["content-type"]?.startsWith("multipart/form-data; boundary=") ||
+        !body.includes('name="file"; filename="voice.webm"') ||
+        !body.includes("SYNTHETIC_AUDIO_FIXTURE") ||
+        !body.includes('name="language"\r\n\r\nauto')) {
+      res.writeHead(400);return res.end();
+    }
+    voiceCalls++;
+    res.setHeader("content-type","application/json");
+    return res.end(JSON.stringify({text:"Synthetic voice transcription.",language:"en",durationSec:1.0}));
+  }
   if (req.url === "/v1/models") {
     res.setHeader("content-type", "application/json");
     return res.end(JSON.stringify({ data: [{ id: "qwen3-demo" }, { id: "local-review-demo" }] }));
@@ -99,6 +115,8 @@ const server = createServer(async (req, res) => {
 });
 await new Promise((r,j) => server.once("error",j).listen(0,"127.0.0.1",r));
 const apiPort = server.address().port;
+if (voiceOnly) await writeFile(join(configDir,"voice.json"),JSON.stringify({enabled:true,endpoint:"http://127.0.0.1:"+apiPort+"/transcribe",language:"auto"}));
+
 const vite = spawn("node", [join(repo, "apps/desktop/node_modules/vite/bin/vite.js"), "--host", "localhost", "--port", "1420", "--strictPort"], {
   cwd: join(repo, "apps/desktop"), stdio: "ignore", windowsHide: true
 });
@@ -186,7 +204,31 @@ try {
   }, "Vite");
   let page;
   const dragOnly = process.env.WIT_TEST_EXPLORER_DRAG_ONLY === "1";
-  if (agentOnly) {
+  if(voiceOnly){
+    page=await open("light");
+    // Synthetic MediaRecorder: never acquire the user's physical microphone.
+    await page.ev("(() => { window.__witMicStops=0; Object.defineProperty(navigator,'mediaDevices',{configurable:true,value:{getUserMedia:async()=>({getTracks:()=>[{stop:()=>window.__witMicStops++}]})}}); window.MediaRecorder=class { static isTypeSupported(){return true;} state='inactive'; start(){this.state='recording';} stop(){this.state='inactive';this.ondataavailable?.({data:new Blob(['SYNTHETIC_AUDIO_FIXTURE'],{type:'audio/webm'})});this.onstop?.();} }; return true; })()");
+    await page.ev("document.querySelector('.voice-mic').click()");
+    await wait(()=>page.ev("Array.from(document.querySelectorAll('.voice-panel button')).some(b=>b.textContent==='Record'&&!b.disabled)"),"voice settings loaded");
+    await page.capture("voice-settings");
+    await page.ev("Array.from(document.querySelectorAll('.voice-panel button')).find(b=>b.textContent==='Record').click()");
+    await wait(()=>page.ev("document.querySelector('.voice-panel')?.textContent.includes('Recording')"),"recording state");
+    if(voiceCalls!==0)throw Error("Voice uploaded before stop");
+    await page.capture("voice-recording");
+    await page.ev("Array.from(document.querySelectorAll('.voice-panel button')).find(b=>b.textContent==='Stop and transcribe').click()");
+    await wait(()=>page.ev("document.querySelector('.composer textarea').value.includes('Synthetic voice transcription.')"),"transcript in draft");
+    if(voiceCalls!==1||chatCalls!==0||await page.ev("window.__witMicStops")!==1)throw Error("Voice lifecycle mismatch");
+    for(const width of [640,760,900,1200]){
+      await page.resize(width,680);
+      const bounds=await page.ev("(() => { const items=[...document.querySelectorAll('.voice-panel,.composer-box,.voice-mic,.composer-action.send')];return items.every(e=>{const r=e.getBoundingClientRect();return r.right<=innerWidth+1&&r.bottom<=innerHeight+1&&r.left>=0;}); })()");
+      if(!bounds)throw Error("Voice layout overflow at "+width);
+      console.log("VOICE_LAYOUT=PASS",width);
+    }
+    await page.resize(1200,800);
+    await page.capture("voice-draft");
+    console.log("NATIVE_VOICE_FIXTURE=PASS");
+  }
+  if (agentOnly && !voiceOnly) {
     page=await open("light");
     await page.ev("document.querySelector('.agent-toolbar button').click()");
     await wait(()=>page.ev("!!document.querySelector('.agent-server button') && !document.querySelector('.agent-server button').disabled"),"enabled MCP fixture");
@@ -216,7 +258,7 @@ try {
     await page.capture("agent-answer");
     console.log("NATIVE_AGENT=PASS");
   }
-  if (!dragOnly && !agentOnly) {
+  if (!dragOnly && !agentOnly && !voiceOnly) {
   page = await open("light");
   await page.capture("welcome-light");
   await page.ev("document.querySelector('.sidebar-settings').click()");
@@ -256,7 +298,7 @@ try {
     await page.nativeViewport();
   }
   }
-  if (!agentOnly && (dragOnly || process.env.WIT_TEST_EXPLORER_DRAG === "1")) {
+  if (!agentOnly && !voiceOnly && (dragOnly || process.env.WIT_TEST_EXPLORER_DRAG === "1")) {
     page = await open("light");
     await page.nativeViewport();
     console.log("DRAG_AUDIT_SETUP", await page.ev("(async () => { window.__witDragAudit = []; const resource = performance.getEntriesByType('resource').find(e => e.name.includes('@tauri-apps_api_event.js')); if (!resource) return 'event module not found'; const mod = await import(resource.name); for (const type of [mod.TauriEvent.DRAG_ENTER,mod.TauriEvent.DRAG_DROP,mod.TauriEvent.DRAG_LEAVE]) await mod.listen(type, e => window.__witDragAudit.push({type, count:e.payload?.paths?.length ?? 0})); for (const type of ['dragenter','drop']) document.addEventListener(type, e => window.__witDragAudit.push({type, count:e.dataTransfer?.files.length ?? 0}), true); return 'audit installed'; })()"));
@@ -276,8 +318,8 @@ try {
     }
     console.log("EXPLORER_DRAG_E2E=PASS");
   }
-  if (chatCalls !== (dragOnly || agentOnly ? 0 : 1)) throw Error("Unexpected explicit chat request count");
-  if (!dragOnly && !agentOnly) console.log("SCREENSHOTS=PASS");
+  if (chatCalls !== (dragOnly || agentOnly || voiceOnly ? 0 : 1)) throw Error("Unexpected explicit chat request count");
+  if (!dragOnly && !agentOnly && !voiceOnly) console.log("SCREENSHOTS=PASS");
 } finally {
   await stopGui();
   vite.kill();

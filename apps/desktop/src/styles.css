@@ -1297,3 +1297,16 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .agent-approval pre { white-space:pre-wrap; overflow-wrap:anywhere; max-height:120px; overflow:auto; background:var(--bg); padding:10px; border-radius:8px; }
 .agent-approval-actions { justify-content:flex-end; }
 @media(max-width:760px) { .agent-toolbar {padding-inline:10px;} .agent-picker,.agent-approval {margin-inline:10px;} }
+
+.message-footer { display:flex; flex-wrap:wrap; align-items:center; gap:6px; }
+.voice-read { white-space:nowrap; }
+.voice-status { font-size:.78rem; color:var(--text-secondary); overflow-wrap:anywhere; }
+
+.voice-panel { max-width:792px; min-width:0; max-height: min(34vh,300px); overflow:auto; margin:0 auto 8px; border:1px solid var(--border); border-radius:12px; background:var(--bg-elevated); padding:12px; }
+.voice-panel p { font-size:.82rem; color:var(--text-secondary); margin:6px 0; }
+.voice-panel details { font-size:.84rem; margin:8px 0; }
+.voice-panel details label { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin:8px 0; }
+.voice-panel details input:not([type=checkbox]) { min-width:0; flex:1; }
+.voice-panel input[type=checkbox] { min-height:0; }
+.voice-mic { flex-shrink:0; display:grid; place-items:center; color:var(--text-secondary); background:transparent; border:1px solid var(--border); }
+.voice-mic[aria-pressed=true] { color:var(--accent); border-color:var(--accent); background:var(--accent-soft); }

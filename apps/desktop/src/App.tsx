@@ -134,6 +134,7 @@ export function App() {
   const [dragging, setDragging] = useState(false);
   const [preparing, setPreparing] = useState(false);
   const [agentMode, setAgentMode] = useState(false);
+  const [voiceEpoch,setVoiceEpoch]=useState(0);
   const [agentSelection, setAgentSelection] = useState<AgentSelection[]>([]);
   const [agentDecision, setAgentDecision] = useState<AgentDecision | null>(null);
   const [decisionBusy, setDecisionBusy] = useState(false);
@@ -494,6 +495,7 @@ export function App() {
       setAgentMode(false);
       setAgentSelection([]);
       setLastAgentTurn(false);
+      setVoiceEpoch(n=>n+1);
       dispatch({ type: "request_replacement" });
       setNotice(null);
       setStatusNote(null);
@@ -872,7 +874,8 @@ export function App() {
           return;
         }
         setSummary(summaryFromSession(prepared));
-        dispatch({ type: "reset" });
+        setVoiceEpoch(n=>n+1);
+    dispatch({ type: "reset" });
         setReasoning(null);
         setTurnDuration(null);
         setNotice(t("context.reduced"));
@@ -916,7 +919,8 @@ export function App() {
           setSummary(summaryFromSession(info));
           setSessionProviderId(info.provider);
           setSessionModel(info.model);
-          dispatch({ type: "reset" });
+          setVoiceEpoch(n=>n+1);
+    dispatch({ type: "reset" });
           setReasoning(null);
           setTurnDuration(null);
           setEffort(DEFAULT_EFFORT);
@@ -976,6 +980,7 @@ export function App() {
   const newChat = useCallback(() => {
     if (editInFlight.current !== null) return;
     stopTurn();
+    setVoiceEpoch(n=>n+1);
     dispatch({ type: "reset" });
     setLastAgentTurn(false);
     setAgentMode(false);
@@ -1068,7 +1073,8 @@ export function App() {
         dto.sessionPaths.length > 0 &&
         JSON.stringify(dto.sessionPaths) === JSON.stringify(sessionPaths)) {
       stopTurn();
-      dispatch({ type: "reset" });
+      setVoiceEpoch(n=>n+1);
+    dispatch({ type: "reset" });
       setReasoning(null);
       setTurnDuration(null);
       setSummary({ files: dto.sessionPaths.length, totalBytes: 0, estimatedTokens: 0, truncated: false });
@@ -1355,6 +1361,7 @@ export function App() {
           streaming={streaming}
           disabled={(agentMode && agentAvailable ? agentSelection.length===0 : sessionPaths.length===0) || contextEditing || preparing || providerId === null}
           suggestion={suggestion}
+          voiceScope={JSON.stringify([voiceEpoch,providerId,model,contextSummary.contextRevision])}
           onSend={send}
           onStop={stopTurn}
         />

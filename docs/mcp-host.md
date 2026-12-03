@@ -160,3 +160,11 @@ and WIT_LIVE_LLM_MODEL to the loaded model ID. Run:
 
 The Brave web-search preset is still unverified against a live service:
 BRAVE_API_KEY was absent. No key was requested, copied or fabricated.
+
+## Stage 5: voice UI
+
+Opt-in loopback STT and local read-aloud are implemented in Desktop; see
+[voice setup and validation](voice.md). Actual Whisper and physical
+microphone/voice playback checks remain outstanding. The filesystem package
+was installed in a temporary test prefix, not shipped or globally installed.
+The search preset requires the user's service/key and remains unverified.

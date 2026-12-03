@@ -188,6 +188,7 @@ pub fn run() {
         .manage(app_state)
         .manage(commands::mcp::McpRuntime::default())
         .manage(commands::agent::AgentRuntime::default())
+        .manage(commands::voice::VoiceRuntime::default())
         .manage(commands::update::UpdateRuntime::default())
         .setup(move |app| {
             apply_startup_title(app.handle());
@@ -207,6 +208,10 @@ pub fn run() {
             commands::mcp::mcp_call,
             commands::agent::agent_start,
             commands::agent::agent_decide,
+            commands::voice::voice_get,
+            commands::voice::voice_save,
+            commands::voice::voice_transcribe,
+            commands::voice::voice_cancel,
             commands::state::save_settings,
             commands::providers::save_provider,
             commands::providers::remove_provider,

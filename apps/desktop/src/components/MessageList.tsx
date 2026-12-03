@@ -10,6 +10,7 @@ import remarkGfm from "remark-gfm";
 import type { ChatMessage } from "../api/chatReducer";
 import type { Translate } from "./Header";
 import { Skeleton } from "./Skeleton";
+import { useReadAloud } from "./useReadAloud";
 
 /** Reasoning stream for one request, derived from `chat://reasoning` events. */
 export interface ReasoningView {
@@ -171,6 +172,11 @@ const MarkdownBody = memo(function MarkdownBody({
 });
 
 export function MessageList({ t, messages, thinking, elapsed, reasoning }: MessageListProps) {
+  const speech=useReadAloud();
+  useEffect(()=>{
+    if(speech.state.id!==null && (thinking || !messages.some(m=>m.id===speech.state.id&&!m.pending)))speech.stop();
+  },[messages,thinking,speech.state.id]);
+
   if (messages.length === 0) {
     return (
       <section className="messages" aria-label="messages">
@@ -218,7 +224,18 @@ export function MessageList({ t, messages, thinking, elapsed, reasoning }: Messa
                 <div className="response-loading" aria-busy="true"><p className="thinking">{thinkingLabel}</p><Skeleton lines={3} /></div>
               )}
             </div>
-            {!m.pending && m.text !== "" && <CopyButton t={t} text={m.text} />}
+            {!m.pending && m.text !== "" && <div className="message-footer">
+              <CopyButton t={t} text={m.text}/>
+              {m.role==="assistant" && !thinking && <>
+                <button type="button" className="copy-button voice-read" onClick={()=>{
+                  if(speech.state.id===m.id && (speech.state.status==="starting"||speech.state.status==="speaking"))speech.stop();
+                  else speech.read(m.id,m.text);
+                }}>{t(speech.state.id===m.id && (speech.state.status==="starting"||speech.state.status==="speaking")?"voice.stop":"voice.read")}</button>
+                {speech.state.id===m.id && speech.state.status!=="idle" && <span className="voice-status" aria-live="polite">{t(
+                  speech.state.status==="starting"?"voice.starting":speech.state.status==="speaking"?"voice.speaking":speech.state.status==="unavailable"?"voice.unavailable":"voice.failed"
+                )}</span>}
+              </>}
+            </div>}
           </article>
         );
       })}

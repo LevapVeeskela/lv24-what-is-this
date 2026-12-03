@@ -13,6 +13,7 @@ pub mod setup;
 pub mod state;
 pub mod turn;
 pub mod update;
+pub mod voice;
 
 use wit_core::{KEYRING_SERVICE, KeyringStore, ProviderConfig, SecretString};
 
