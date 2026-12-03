@@ -921,3 +921,20 @@ Launch-request cleanup also uses the verified parent boundary: unlinkat on
 Unix and pinned ancestor handles during Windows removal. A final entry
 replacement is not an identity guarantee; cleanup must not follow a
 symlinked ancestor to delete a foreign file.
+
+
+### Release stabilization: Windows path and UI boundaries
+Windows no-follow regular reads and request cleanup reject non-filesystem
+device namespaces, alternate data streams, ambiguous trailing dot/space
+components and named-pipe shares. Retain non-reparse ancestor handles with
+read-only sharing (no write/delete sharing), and recheck attributes on
+the pinned handles immediately before and after the final open. This is
+defense in depth, not NT handle-relative traversal: network redirectors,
+privileged mount changes and concurrent reparse metadata changes cannot
+be claimed race-free under the no-unsafe policy.
+
+Desktop keeps its existing workspace layout with localized quick prompts
+that fill but never send the composer, actual-operation loading skeletons,
+reduced-motion support, drag-enter feedback and constrained Markdown scroll
+regions. The resizable viewport must retain the full composer and header
+at narrow sizes in all supported locales.
