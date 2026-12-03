@@ -1310,3 +1310,8 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .voice-panel input[type=checkbox] { min-height:0; }
 .voice-mic { flex-shrink:0; display:grid; place-items:center; color:var(--text-secondary); background:transparent; border:1px solid var(--border); }
 .voice-mic[aria-pressed=true] { color:var(--accent); border-color:var(--accent); background:var(--accent-soft); }
+
+.mcp-install,.mcp-install-confirm { display:flex; align-items:center; flex-wrap:wrap; gap:8px; padding:8px 0; min-width:0; }
+.mcp-install code { overflow-wrap:anywhere; flex:1; font-size:.78rem; color:var(--text-secondary); }
+.mcp-install-confirm { border-top:1px solid var(--border); }
+.mcp-install-confirm p { flex-basis:100%; margin:0; }

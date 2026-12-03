@@ -80,3 +80,47 @@ pub async fn mcp_call(
         .await
         .map_err(|e| e.to_string())
 }
+
+#[tauri::command(async)]
+pub async fn mcp_install(
+    runtime: State<'_, McpRuntime>,
+    id: String,
+    expected: Registry,
+) -> Result<McpSnapshot, String> {
+    let _guard = runtime
+        .0
+        .try_lock()
+        .map_err(|_| "MCP operation in progress".to_owned())?;
+    let paths = paths()?;
+    let registry = Registry::load(&paths).map_err(|e| e.to_string())?;
+    if registry != expected {
+        return Err("MCP configuration changed; reload first".into());
+    }
+    let server = registry.servers.get(&id).ok_or("Unknown MCP preset")?;
+    if server.enabled || server.http.is_some() || !server.command.is_empty() {
+        return Err("Disable the standard preset before installing".into());
+    }
+    wit_core::managed_mcp::install(&paths, &id)
+        .await
+        .map_err(|e| e.to_string())?;
+    snapshot(&paths)
+}
+
+#[tauri::command(async)]
+pub async fn mcp_restore_defaults(
+    runtime: State<'_, McpRuntime>,
+    expected: Registry,
+) -> Result<McpSnapshot, String> {
+    let _guard = runtime
+        .0
+        .try_lock()
+        .map_err(|_| "MCP operation in progress".to_owned())?;
+    let paths = paths()?;
+    let mut registry = Registry::load(&paths).map_err(|e| e.to_string())?;
+    if registry != expected {
+        return Err("MCP configuration changed; reload first".into());
+    }
+    registry.restore_defaults().map_err(|e| e.to_string())?;
+    registry.save(&paths).map_err(|e| e.to_string())?;
+    snapshot(&paths)
+}

@@ -310,5 +310,14 @@
   "mcp.bearerEnv": "Bearer token environment variable (optional)",
   "mcp.httpNotice": "HTTPS or explicit loopback HTTP. Requests go to this server only. OAuth and automatic reconnect are not supported.",
   "mcp.httpConfigured": "Endpoint configured",
-  "mcp.searxng": "Keyless SearXNG search. Run a trusted JSON-enabled instance and configure its /search URL as the second argument."
+  "mcp.searxng": "Keyless SearXNG search. Run a trusted JSON-enabled instance and configure its /search URL as the second argument.",
+  "mcp.restoreDefaults": "Restore missing presets",
+  "mcp.install": "Install package",
+  "mcp.installNotice": "Install this locked package in the application directory? Requires Node.js 24+. No global installation, lifecycle scripts or automatic activation. Only install software you trust.",
+  "mcp.installConfirm": "Install selected package",
+  "mcp.installing": "Installing locked dependencies...",
+  "voice.checkService": "Check local service",
+  "voice.serviceReady": "Speech model ready",
+  "voice.serviceNotReady": "Service is running, but the model is not ready",
+  "voice.serviceHint": "Start a compatible LV24 Voice API locally. See docs/voice.md for the isolated setup script. Checking does not record or send audio."
 }

@@ -170,6 +170,16 @@ impl Registry {
         }
         Ok(())
     }
+    /// Add missing defaults on explicit request, preserving all existing entries.
+    pub fn restore_defaults(&mut self) -> Result<()> {
+        let mut candidate = self.clone();
+        for (id, server) in Self::default().servers {
+            candidate.servers.entry(id).or_insert(server);
+        }
+        candidate.validate()?;
+        *self = candidate;
+        Ok(())
+    }
     pub fn path(paths: &AppPaths) -> PathBuf {
         paths.config_dir.join("mcp.json")
     }
@@ -230,7 +240,7 @@ fn validate_executable(p: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn installed(name: &str) -> Option<PathBuf> {
+pub(crate) fn installed(name: &str) -> Option<PathBuf> {
     let name = if cfg!(windows) {
         format!("{name}.exe")
     } else {
@@ -332,7 +342,10 @@ fn resolve(id: &str, server: &Server) -> Result<(PathBuf, Vec<String>)> {
     };
     let node =
         installed("node").ok_or_else(|| err("Node.js not found; set executable explicitly"))?;
-    let script = node_package(&node, package, bin)
+    let script = AppPaths::discover()
+        .ok()
+        .and_then(|paths| crate::managed_mcp::managed_script(&paths, id))
+        .or_else(|| node_package(&node, package, bin))
         .ok_or_else(|| err("preset package is not installed; configure an absolute executable"))?;
     args.insert(0, script.to_string_lossy().into_owned());
     Ok((node, args))
@@ -343,6 +356,8 @@ pub struct ServerInfo {
     pub id: String,
     pub enabled: bool,
     pub installed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub install_package: Option<String>,
 }
 pub fn catalog(registry: &Registry) -> Vec<ServerInfo> {
     registry
@@ -351,6 +366,11 @@ pub fn catalog(registry: &Registry) -> Vec<ServerInfo> {
         .map(|(id, s)| ServerInfo {
             id: id.clone(),
             enabled: s.enabled,
+            install_package: if s.http.is_none() && s.command.is_empty() {
+                crate::managed_mcp::package_label(id)
+            } else {
+                None
+            },
             installed: s.http.as_ref().map_or_else(
                 || resolve(id, s).is_ok(),
                 |h| {
@@ -663,6 +683,27 @@ mod tests {
         assert!(registry.enabled("lv24-brain").is_err());
         assert_eq!(registry.servers["lv24-brain"].args, ["mcp", "--read-only"]);
         assert!(registry.validate().is_ok());
+    }
+    #[test]
+    fn restore_defaults_is_additive_and_keeps_existing_settings() {
+        let mut registry = Registry::default();
+        registry.servers.remove("web-search-searxng");
+        registry
+            .servers
+            .get_mut("lv24-brain")
+            .unwrap()
+            .args
+            .push("--custom-flag".into());
+        let before = registry.clone();
+        registry.restore_defaults().unwrap();
+        assert_eq!(registry.servers.len(), 5);
+        assert!(!registry.servers["web-search-searxng"].enabled);
+        for (id, server) in before.servers {
+            assert_eq!(registry.servers[&id], server);
+        }
+        let restored = registry.clone();
+        registry.restore_defaults().unwrap();
+        assert_eq!(registry, restored);
     }
     #[test]
     fn user_config_round_trip_and_project_file_ignored() {

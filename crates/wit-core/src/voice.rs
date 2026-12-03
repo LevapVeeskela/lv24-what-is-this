@@ -87,6 +87,65 @@ impl VoiceConfig {
         Ok(())
     }
 }
+/// No recording or audio upload: inspect the configured local service.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct VoiceHealth {
+    pub ready: bool,
+    pub model: Option<String>,
+}
+pub async fn health(cfg: &VoiceConfig) -> Result<VoiceHealth> {
+    let mut url = cfg.url()?;
+    let path = if url.path() == "/api/voice/transcribe" {
+        "/api/voice/health"
+    } else {
+        "/health"
+    };
+    url.set_path(path);
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|_| err("cannot construct voice health client"))?;
+    let mut response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|_| err("local voice service unavailable"))?;
+    if response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+        return Ok(VoiceHealth {
+            ready: false,
+            model: None,
+        });
+    }
+    if !response.status().is_success() {
+        return Err(err("voice health endpoint returned an error"));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| err("voice health response failed"))?
+    {
+        if bytes.len() + chunk.len() > 8192 {
+            return Err(err("voice health response too large"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let body: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_| err("invalid voice health response"))?;
+    let ready = body["status"] == "ok" && body["loaded"] == true;
+    if !ready {
+        return Err(err("voice service did not report a loaded model"));
+    }
+    let model = body["model"]
+        .as_str()
+        .filter(|v| v.len() <= 128 && !v.chars().any(char::is_control))
+        .map(str::to_owned);
+    Ok(VoiceHealth { ready, model })
+}
+
 fn multipart(audio: &[u8], mime: &str, lang: &str) -> Result<(String, Vec<u8>)> {
     if audio.is_empty() || audio.len() > MAX_AUDIO {
         return Err(err("audio is empty or exceeds the upload limit"));
@@ -230,6 +289,64 @@ mod tests {
             "LIVE_WHISPER=PASS elapsed_ms={} transcript={text}",
             start.elapsed().as_millis()
         );
+    }
+
+    #[tokio::test]
+    async fn health_checks_model_without_audio_or_redirects() {
+        let server = MockServer::start().await;
+        let cfg = VoiceConfig {
+            enabled: false,
+            endpoint: format!("{}/transcribe", server.uri()),
+            language: "auto".into(),
+        };
+        Mock::given(method("GET"))
+            .and(path("/health"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"status":"ok","loaded":true,"model":"small"}),
+                ),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert_eq!(
+            health(&cfg).await.unwrap(),
+            VoiceHealth {
+                ready: true,
+                model: Some("small".into())
+            }
+        );
+        server.verify().await;
+        server.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/health"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert!(!health(&cfg).await.unwrap().ready);
+        server.verify().await;
+    }
+    #[tokio::test]
+    async fn health_rejects_redirect() {
+        let server = MockServer::start().await;
+        let target = MockServer::start().await;
+        let cfg = VoiceConfig {
+            enabled: false,
+            endpoint: format!("{}/transcribe", server.uri()),
+            language: "auto".into(),
+        };
+        Mock::given(method("GET"))
+            .and(path("/health"))
+            .respond_with(
+                ResponseTemplate::new(307)
+                    .insert_header("Location", format!("{}/health", target.uri()).as_str()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert!(health(&cfg).await.is_err());
+        assert!(target.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]

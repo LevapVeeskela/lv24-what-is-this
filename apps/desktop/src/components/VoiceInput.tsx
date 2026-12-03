@@ -29,6 +29,13 @@ export function VoiceInput({t,disabled,onTranscript,onBusy,onClose}:{
   const [phase,setPhase]=useState<Phase>("idle");
   const [loading,setLoading]=useState(true);
   const [error,setError]=useState("");
+  const [health,setHealth]=useState<{ready:boolean;model:string|null}|null>(null);
+  const checkHealth=async()=>{
+    if(!config)return;
+    setHealth(null);setError("");setLoading(true);
+    try{setHealth(await invoke<{ready:boolean;model:string|null}>("voice_health",{expected:config}));}
+    catch(e){setError(errorText(e));}finally{setLoading(false);}
+  };
   const generation=useRef(0);
   const media=useRef<MediaStream|null>(null);
   const recorder=useRef<MediaRecorder|null>(null);
@@ -62,7 +69,7 @@ export function VoiceInput({t,disabled,onTranscript,onBusy,onClose}:{
   async function save(){
     if(!draft||!config)return;
     setLoading(true);setError("");
-    try{const value=await invoke<VoiceConfig>("voice_save",{config:draft,expected:config});setConfig(value);setDraft(value);}
+    try{setHealth(null);const value=await invoke<VoiceConfig>("voice_save",{config:draft,expected:config});setConfig(value);setDraft(value);}
     catch(e){setError(errorText(e));}finally{setLoading(false);}
   }
   async function begin(){
@@ -125,6 +132,10 @@ export function VoiceInput({t,disabled,onTranscript,onBusy,onClose}:{
           <option value="auto">Auto</option><option value="en">English</option><option value="ru">Русский</option><option value="zh">中文</option>
         </select></label>
         <button type="button" disabled={!dirty||busy||loading} onClick={()=>void save()}>{t("mcp.save")}</button>
+        <button type="button" disabled={dirty||busy||loading} onClick={()=>void checkHealth()}>{t("voice.checkService")}</button>
+        {health&&!dirty&&<p role="status">{t(health.ready?"voice.serviceReady":"voice.serviceNotReady")}{health.ready&&health.model?" · "+health.model:""}</p>}
+        <p>{t("voice.serviceHint")}</p>
+
       </details>
       <div className="agent-approval-actions">
         {phase==="idle"?<button type="button" disabled={disabled||loading||dirty||!config?.enabled} onClick={()=>void begin()}>{t("voice.record")}</button>:<>

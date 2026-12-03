@@ -14,7 +14,7 @@ interface Server {
 interface Registry { version: number; servers: Record<string, Server> }
 interface Snapshot {
   registry: Registry;
-  servers: Array<{ id: string; enabled: boolean; installed: boolean }>;
+  servers: Array<{ id: string; enabled: boolean; installed: boolean; installPackage?: string }>;
   configPath: string;
 }
 interface Tool { name: string; description: string; inputSchema: unknown; readOnly: boolean }
@@ -43,7 +43,7 @@ export function McpManager({ t, onClose }: { t: Translate; onClose: () => void }
   const [saved, setSaved] = useState(false);
   const dirty = draft !== null && JSON.stringify(draft) !== JSON.stringify(snapshot?.registry);
   const apply = (data: Snapshot) => {
-    setSnapshot(data); setDraft(data.registry); setTools({}); setSelected(null);
+    setInstallChoice(null); setSnapshot(data); setDraft(data.registry); setTools({}); setSelected(null);
     setResult(""); setApprove(false); setRaw(JSON.stringify(data.registry, null, 2)); setRawMode(false);
   };
   const refresh = async () => {
@@ -54,7 +54,7 @@ export function McpManager({ t, onClose }: { t: Translate; onClose: () => void }
   };
   useEffect(() => { void refresh(); }, []);
   const patch = (id: string, update: Partial<Server>) => {
-    setSaved(false);
+    setInstallChoice(null); setSaved(false);
     setApprove(false);
     setDraft(prev => prev ? { ...prev, servers: { ...prev.servers, [id]: { ...prev.servers[id], ...update } } } : prev);
   };
@@ -67,6 +67,19 @@ export function McpManager({ t, onClose }: { t: Translate; onClose: () => void }
       setSaved(true);
     } catch (e) { setError(message(e)); }
     finally { setBusy(null); }
+  };
+  const [installChoice,setInstallChoice]=useState<string|null>(null);
+  const install = async(id:string) => {
+    if (!snapshot || dirty || rawMode) return;
+    setInstallChoice(null);setBusy("install:"+id);setError("");setSaved(false);
+    try {apply(await invoke<Snapshot>("mcp_install",{id,expected:snapshot.registry}));}
+    catch(e){setError(message(e));}finally{setBusy(null);}
+  };
+  const restore = async() => {
+    if(!snapshot || dirty || rawMode)return;
+    setBusy("restore");setError("");setSaved(false);
+    try{apply(await invoke<Snapshot>("mcp_restore_defaults",{expected:snapshot.registry}));setSaved(true);}
+    catch(e){setError(message(e));}finally{setBusy(null);}
   };
   const probe = async (id: string) => {
     setBusy(id); setError(""); setSelected(null); setResult("");
@@ -104,6 +117,7 @@ export function McpManager({ t, onClose }: { t: Translate; onClose: () => void }
           setRawMode(!rawMode);
         }}>{t(rawMode ? "mcp.cards" : "mcp.json")}</button>
         <button type="button" disabled={busy !== null} onClick={() => void refresh()}>{t("mcp.reload")}</button>
+        <button type="button" disabled={busy!==null||dirty||rawMode} onClick={()=>void restore()}>{t("mcp.restoreDefaults")}</button>
         <button type="button" className="primary" disabled={busy !== null || (!dirty && !rawMode)} onClick={() => void save()}>{t("mcp.save")}</button>
       </div>
       {rawMode ? <textarea className="mcp-json" aria-label={t("mcp.json")} value={raw} onChange={e => setRaw(e.target.value)} rows={22} spellCheck={false}/> : <>
@@ -120,6 +134,18 @@ export function McpManager({ t, onClose }: { t: Translate; onClose: () => void }
                 <span className="chip">{t(server.http ? (status?.installed ? "mcp.httpConfigured" : "mcp.notFound") : (status?.installed ? "mcp.installed" : "mcp.notFound"))}</span>
                 <button type="button" disabled={busy !== null || dirty || !server.enabled} onClick={()=>void probe(id)}>{t("mcp.probe")}</button>
               </div>
+              {status?.installPackage && !status.installed && !server.http && !server.command && <>
+                <div className="mcp-install">
+                  <code>{status.installPackage}</code>
+                  <button type="button" disabled={busy!==null||dirty||server.enabled}
+                    onClick={()=>setInstallChoice(id)}>{t("mcp.install")}</button>
+                </div>
+                {installChoice===id && <div className="mcp-install-confirm">
+                  <p>{t("mcp.installNotice")}</p>
+                  <button type="button" disabled={busy!==null||dirty||server.enabled} onClick={()=>void install(id)}>{t("mcp.installConfirm")}</button>
+                  <button type="button" onClick={()=>setInstallChoice(null)}>{t("common.close")}</button>
+                </div>}
+              </>}
               <details>
                 <summary>{t("mcp.edit")}</summary>
                 <label>{t("mcp.transport")}<select value={server.http ? "http" : "stdio"} disabled={busy!==null}
@@ -147,6 +173,7 @@ export function McpManager({ t, onClose }: { t: Translate; onClose: () => void }
                   setSaved(false);
                 }}>{t("mcp.remove")}</button>
               </details>
+              {busy === "install:"+id && <LoadingBlock label={t("mcp.installing")} lines={2}/>}
               {busy === id && <LoadingBlock label={t("mcp.connecting")} lines={2}/>}
               {tools[id] && <div className="mcp-tools">
                 <p>{t("mcp.toolCount",{ count:tools[id].length })}</p>

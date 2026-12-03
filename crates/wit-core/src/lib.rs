@@ -9,6 +9,7 @@ pub mod config;
 pub mod context;
 pub mod error;
 pub mod locale;
+pub mod managed_mcp;
 pub mod mcp_host;
 pub mod menu;
 pub mod paths;

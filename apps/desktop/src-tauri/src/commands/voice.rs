@@ -141,3 +141,22 @@ pub async fn voice_cancel(
     }
     Ok(())
 }
+
+/// Explicit readiness check uses the saved endpoint and uploads no audio.
+#[tauri::command(async)]
+pub async fn voice_health(
+    runtime: State<'_, VoiceRuntime>,
+    expected: VoiceConfig,
+) -> Result<wit_core::voice::VoiceHealth, String> {
+    let _operation = runtime
+        .operation
+        .try_lock()
+        .map_err(|_| "Voice operation in progress".to_owned())?;
+    let config = VoiceConfig::load(&paths()?).map_err(|e| e.to_string())?;
+    if config != expected {
+        return Err("Voice settings changed; reopen settings".into());
+    }
+    wit_core::voice::health(&config)
+        .await
+        .map_err(|e| e.to_string())
+}

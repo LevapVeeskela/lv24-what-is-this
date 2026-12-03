@@ -23,6 +23,7 @@ function setup(defer=false){
   mockIPC((cmd,args)=>{
     calls(cmd,args);
     if(cmd==="voice_get")return cfg;
+    if(cmd==="voice_health")return {ready:true,model:"small"};
     if(cmd==="voice_transcribe")return defer?new Promise<string>(resolve=>{resolveTranscript=resolve;}):"dictated text";
     if(cmd==="voice_cancel")return undefined;
     throw Error("unexpected "+cmd);
@@ -38,6 +39,16 @@ async function record(){
 }
 afterEach(()=>{cleanup();vi.unstubAllGlobals();delete (navigator as unknown as Record<string,unknown>).mediaDevices;});
 describe("Voice input",()=>{
+  it("checks only the saved local service without microphone access",async()=>{
+    const {calls,gum}=setup();
+    fireEvent.click(screen.getByRole("button",{name:"voice.input"}));
+    fireEvent.click(await screen.findByRole("button",{name:"voice.checkService",hidden:true}));
+    await screen.findByText("voice.serviceReady / small".replace(" / "," \u00b7 "));
+    expect(gum).not.toHaveBeenCalled();
+    expect(calls.mock.calls.map(c=>c[0])).toEqual(["voice_get","voice_health"]);
+    expect(calls.mock.calls[1]?.[1]).toEqual({expected:cfg});
+  });
+
   it("records only after explicit start, inserts into draft without sending",async()=>{
     const {calls,gum,stop,onSend}=setup();
     const box=screen.getByRole("textbox",{name:"chat.placeholder"}) as HTMLTextAreaElement;

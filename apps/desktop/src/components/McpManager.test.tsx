@@ -10,10 +10,11 @@ const t: Translate = (key, vars) => translate("en", key, vars);
 const server = { enabled: false, command: "", args: ["mcp", "--read-only"], env: [], cwd: null };
 const tool = { name: "brain_search", description: "Fixture", inputSchema: {type: "object"}, readOnly: true };
 type Registry = { version: number; servers: Record<string, typeof server> };
-function setup() {
-  let registry: Registry = {version:1,servers:{"lv24-brain": {...server}}};
+function setup(installable=false) {
+  const id=installable?"filesystem":"lv24-brain";
+  let registry: Registry = {version:1,servers:{[id]: {...server}}};
   const calls = vi.fn();
-  const snapshot = () => ({registry,servers:[{id:"lv24-brain",enabled:registry.servers["lv24-brain"].enabled,installed:true}],configPath:"fixture/mcp.json"});
+  const snapshot = () => ({registry,servers:[{id,enabled:registry.servers[id].enabled,installed:!installable,...(installable?{installPackage:"@modelcontextprotocol/server-filesystem@2.4.1"}:{})}],configPath:"fixture/mcp.json"});
   mockIPC((cmd, args) => {
     calls(cmd,args);
     if (cmd === "mcp_get") return snapshot();
@@ -21,6 +22,8 @@ function setup() {
       registry = (args as {registry: Registry}).registry;
       return snapshot();
     }
+    if (cmd === "mcp_install") return snapshot();
+    if (cmd === "mcp_restore_defaults") return snapshot();
     if (cmd === "mcp_probe") return [tool];
     if (cmd === "mcp_call") return {content:[{type:"text",text:"fixture result"}]};
     throw Error("unexpected command");
@@ -31,6 +34,17 @@ function setup() {
 afterEach(() => {cleanup();vi.restoreAllMocks();});
 
 describe("MCP integrations", () => {
+  it("requires explicit confirmation for a managed package and does not enable it",async()=>{
+    const calls=setup(true);const user=userEvent.setup();
+    await screen.findByText("filesystem");
+    await user.click(screen.getByRole("button",{name:t("mcp.install")}));
+    expect(calls.mock.calls.map(c=>c[0])).toEqual(["mcp_get"]);
+    await user.click(screen.getByRole("button",{name:t("mcp.installConfirm")}));
+    await waitFor(()=>expect(calls.mock.calls.map(c=>c[0])).toEqual(["mcp_get","mcp_install"]));
+    expect(calls.mock.calls[1]?.[1]).toEqual({id:"filesystem",expected:{version:1,servers:{"filesystem":server}}});
+    expect((screen.getByRole("checkbox",{name:t("mcp.enable")}) as HTMLInputElement).checked).toBe(false);
+  });
+
   it("does not start disabled servers on opening or toggling the page", async () => {
     const calls = setup();
     const user = userEvent.setup();

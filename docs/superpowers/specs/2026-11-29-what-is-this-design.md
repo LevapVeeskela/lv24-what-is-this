@@ -967,3 +967,24 @@ insert only (no automatic send). Read aloud uses OS/browser speech
 synthesis per assistant message with stop, failure feedback and no
 implicit cloud voice requests. No audio persistence. Voice is a separate
 stage after the MCP host.
+
+### MCP onboarding and local voice readiness
+Default cards remain disabled; restoring missing presets is explicit,
+additive and never overwrites existing custom entries. For the three
+known npm presets (LV24 Diagram, Filesystem, Brave Search), an explicit
+install action uses a reviewed, bundled package lock with fixed direct
+versions, the installed Node/npm runtime and a private per-user prefix.
+Require Node 24+, no lifecycle scripts, no global installation, no
+arbitrary package name or shell command, no implicit activation or probe.
+Stage before publication; refuse to overwrite a broken existing prefix.
+The user must still set allowed filesystem roots, supply a Brave key
+when required, and enable/connect trusted software. Brain remains an
+external executable; SearXNG uses the bundled adapter and a separately
+configured service. Installation is not sandboxing; npm package contents
+and the local Node runtime are trusted software.
+Voice setup exposes a local /health readiness probe (no recording, no
+audio upload, no proxy or redirect). A reproducible optional local
+bootstrap script uses the user's explicitly supplied LV24 voice-api
+source checkout, isolated Python environment, Whisper Small model and
+loopback serving; no auto-start from the application. Do not install
+global packages or change user voice.json automatically.

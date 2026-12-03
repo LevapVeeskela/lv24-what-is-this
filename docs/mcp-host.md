@@ -248,3 +248,39 @@ Validation: two Core search tests plus real shipped binary stdio MCP
 integration test against a synthetic local SearXNG JSON response passed.
 No live upstream search results were retrieved; Docker/SearXNG was not
 available as a running local service. Brave still requires its API key.
+
+## Stage 8: managed package onboarding
+
+On a missing, disabled standard npm preset, choose Install package,
+review the exact package/version and confirm. Node.js 24+ and npm are
+required. The app installs a fixed dependency tree from its bundled
+lock into <config_dir>/integrations/<preset>-<version>, using npm ci
+with lifecycle scripts disabled, an isolated npm configuration and
+no global install. Only three IDs are accepted:
+
+| Preset | Direct package |
+|---|---|
+| filesystem | @modelcontextprotocol/server-filesystem@2.4.1 |
+| lv24-diagram | lv24-diagram@0.2.1 |
+| web-search | @brave/brave-search-mcp-server@2.2.0 |
+
+Lock entries are structurally checked for npm registry URLs and
+integrity records. This is reproducibility, not a security audit of
+package contents. No automatic activation, discovery, API calls or
+execution of server tools follows installation. The Node runtime and
+packages still require trust. Installation requires network access.
+The installed prefix is preferred to global discovery. An invalid
+existing prefix is not overwritten. To remove a managed installation,
+disable the preset and remove its specific versioned directory manually.
+
+Restore missing presets adds only absent standard entries (disabled)
+and never rewrites an existing server's settings. Save any edits first.
+Brain still requires its external executable; SearXNG requires a
+separately running JSON-enabled instance. Filesystem still requires
+specific non-root allowed paths, and Brave needs BRAVE_API_KEY.
+
+Windows opt-in tests used fresh temporary configuration roots:
+Filesystem install + discovery (16 tools), Diagram install + discovery
+(14 tools), and Brave install + entry-point validation all passed.
+Brave was not started or queried without a key. Tests do not establish
+a successful public search or a complete package security assessment.

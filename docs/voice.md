@@ -92,3 +92,33 @@ To rerun, start the trusted LV24 voice-api locally, set WIT_LIVE_STT_URL
 and WIT_LIVE_STT_WAV to the explicit loopback endpoint and synthetic WAV,
 and run cargo test -p wit-core --lib live_lv24_whisper_transcription --
 --ignored --nocapture. The fixture expects the words local, test, assistant.
+
+## Local setup helper and service readiness
+
+The optional Windows PowerShell helper prepares the original trusted
+LV24 voice-api source in a user-owned Python virtual environment. It
+requires Python 3.12, uv, and access to that source checkout; it does not
+download the source or install global dependencies. Example from the
+repository root (replace the path with your trusted checkout):
+
+    powershell -NoProfile -File scripts/setup_local_voice.ps1 -Source C:/path/to/lv24/voice-api -Prepare
+
+Preparing explicitly downloads the requirements and Whisper Small weights.
+The helper defaults to %LOCALAPPDATA%/LV24/WhatIsThis/voice-runtime;
+-DataDir overrides this location. -PrepareOnly installs and validates
+without running a server. Subsequent invocations without -Prepare use the
+existing environment and model offline. The original source requirements
+pin direct packages, not the entire Python dependency graph.
+
+The foreground server binds only 127.0.0.1:3792 (override with -Port);
+Ctrl+C stops it. Configure the displayed /transcribe URL in Voice settings,
+enable local transcription, save, and choose Check local service.
+This sends only a bounded GET /health (or /api/voice/health for the
+corresponding endpoint path), never audio. A 503 reports an unloaded
+model rather than readiness; redirects and changed saved settings are
+refused. There is no automatic microphone permission or server startup.
+
+The helper's -PrepareOnly path was tested using the previously prepared
+isolated runtime and cached Whisper Small model. The original live STT
+test established actual English transcription; this readiness check is
+not a new physical microphone or TTS playback test.

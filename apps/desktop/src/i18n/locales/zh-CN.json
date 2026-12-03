@@ -310,5 +310,14 @@
   "mcp.bearerEnv": "Bearer 令牌环境变量名（可选）",
   "mcp.httpNotice": "使用 HTTPS 或显式回环 IP 的 HTTP。仅向此服务发送请求。不支持 OAuth 和自动重连。",
   "mcp.httpConfigured": "地址已配置",
-  "mcp.searxng": "SearXNG 无需 API 密钥的搜索。配置支持 JSON 的可信实例，将 /search 地址设为第二个参数。"
+  "mcp.searxng": "SearXNG 无需 API 密钥的搜索。配置支持 JSON 的可信实例，将 /search 地址设为第二个参数。",
+  "mcp.restoreDefaults": "恢复缺少的预设",
+  "mcp.install": "安装软件包",
+  "mcp.installNotice": "将此锁定依赖的软件包安装到应用目录？需要 Node.js 24+。不全局安装，不运行生命周期脚本，不自动启用。仅安装可信软件。",
+  "mcp.installConfirm": "确认安装",
+  "mcp.installing": "正在安装锁定的依赖...",
+  "voice.checkService": "检查本地服务",
+  "voice.serviceReady": "语音模型已就绪",
+  "voice.serviceNotReady": "服务正在运行，但模型尚未就绪",
+  "voice.serviceHint": "请在本地启动兼容的 LV24 Voice API。隔离安装脚本见 docs/voice.md。检查不会录制或发送音频。"
 }
