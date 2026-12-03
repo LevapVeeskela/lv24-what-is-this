@@ -210,6 +210,29 @@ mod tests {
         assert!(multipart(&vec![0; MAX_AUDIO + 1], "audio/webm", "auto").is_err());
     }
     #[tokio::test]
+    #[ignore = "requires isolated LV24 voice-api and synthetic WAV"]
+    async fn live_lv24_whisper_transcription() {
+        let cfg = VoiceConfig {
+            enabled: true,
+            endpoint: std::env::var("WIT_LIVE_STT_URL").expect("local URL"),
+            language: "en".into(),
+        };
+        let audio =
+            std::fs::read(std::env::var_os("WIT_LIVE_STT_WAV").expect("synthetic WAV")).unwrap();
+        let start = std::time::Instant::now();
+        let text = transcribe(&cfg, &audio, "audio/wav").await.unwrap();
+        let lower = text.to_lowercase();
+        assert!(
+            lower.contains("local") && lower.contains("test") && lower.contains("assistant"),
+            "synthetic transcript mismatch: {text}"
+        );
+        println!(
+            "LIVE_WHISPER=PASS elapsed_ms={} transcript={text}",
+            start.elapsed().as_millis()
+        );
+    }
+
+    #[tokio::test]
     async fn lv24_multipart_contract() {
         let server = MockServer::start().await;
         let cfg = VoiceConfig {

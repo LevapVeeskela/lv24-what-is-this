@@ -73,3 +73,22 @@ Screenshots:
 - [Voice settings](screenshots/voice-settings.png)
 - [Recording](screenshots/voice-recording.png)
 - [Transcript in draft](screenshots/voice-draft.png)
+
+## Actual Whisper smoke (Windows)
+
+The original LV24 voice-api requirements were installed in an isolated
+Python 3.12 virtual environment. Whisper Small weights were downloaded
+once, then the service was started on an ephemeral loopback port with
+HF_HUB_OFFLINE=1, CPU INT8 and four threads. Windows SAPI (Microsoft Zira
+Desktop) produced a synthetic WAV saying "This is a local test of the
+assistant." Core's live_lv24_whisper_transcription opt-in test called the
+real multipart endpoint and reproduced the phrase exactly in 2485 ms.
+The owned server was stopped. This is a single English synthetic sample,
+not a multilingual recognition-quality benchmark. Physical microphone
+permission and WebView2 voice playback remain unverified. The isolated
+Python environment and model cache are not distributed with the app.
+
+To rerun, start the trusted LV24 voice-api locally, set WIT_LIVE_STT_URL
+and WIT_LIVE_STT_WAV to the explicit loopback endpoint and synthetic WAV,
+and run cargo test -p wit-core --lib live_lv24_whisper_transcription --
+--ignored --nocapture. The fixture expects the words local, test, assistant.
