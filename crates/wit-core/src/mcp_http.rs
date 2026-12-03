@@ -366,6 +366,122 @@ mod tests {
             2
         );
     }
+    /// A real SDK server, not a handcrafted JSON-RPC fixture. Opt-in:
+    /// WIT_LIVE_MCP_SDK points at an existing @modelcontextprotocol/sdk package.
+    #[tokio::test]
+    #[ignore = "requires Node.js and explicitly supplied MCP SDK directory"]
+    async fn live_sdk_streamable_http() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let sdk = std::path::PathBuf::from(
+            std::env::var_os("WIT_LIVE_MCP_SDK").expect("explicit SDK directory"),
+        );
+        assert!(sdk.is_absolute() && sdk.join("dist/esm/server/index.js").is_file());
+        let root = tempfile::tempdir().unwrap();
+        let script = root.path().join("sdk-server.mjs");
+        std::fs::write(&script, r#"
+import { createServer } from 'node:http';
+import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+const sdk = process.argv[2];
+const load = p => import(pathToFileURL(join(sdk, 'dist/esm', p)).href);
+const { Server } = await load('server/index.js');
+const { StreamableHTTPServerTransport } = await load('server/streamableHttp.js');
+const { ListToolsRequestSchema, CallToolRequestSchema, isInitializeRequest } = await load('types.js');
+const sessions = new Map();
+let calls = 0;
+const listener = createServer(async (req, res) => {
+  try {
+    if (req.url !== '/mcp') { res.writeHead(404); res.end(); return; }
+    if (req.headers.authorization !== 'Bearer wit-synthetic-http-fixture') {
+      res.writeHead(401); res.end(); return;
+    }
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of req) {
+      size += chunk.length;
+      if (size > 65536) { res.writeHead(413); res.end(); return; }
+      chunks.push(chunk);
+    }
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : undefined;
+    const sid = req.headers['mcp-session-id'];
+    let transport = sid ? sessions.get(sid) : undefined;
+    if (!transport && !sid && req.method === 'POST' && isInitializeRequest(body)) {
+      const server = new Server({name:'wit-sdk-fixture',version:'1'}, {capabilities:{tools:{}}});
+      server.setRequestHandler(ListToolsRequestSchema, async () => ({
+        tools:[{name:'echo',description:'Synthetic SDK evidence',inputSchema:{type:'object',properties:{text:{type:'string'}},required:['text']},annotations:{readOnlyHint:true}}]
+      }));
+      server.setRequestHandler(CallToolRequestSchema, async request => {
+        if (request.params.name !== 'echo') throw Error('unexpected tool');
+        calls++;
+        return {content:[{type:'text',text:request.params.arguments.text + ':' + calls}]};
+      });
+      transport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: randomUUID,
+        onsessioninitialized: id => sessions.set(id,transport),
+      });
+      transport.onclose = () => { if (transport.sessionId) sessions.delete(transport.sessionId); };
+      await server.connect(transport);
+    }
+    if (!transport) { res.writeHead(404); res.end(); return; }
+    await transport.handleRequest(req,res,body);
+  } catch {
+    if (!res.headersSent) res.writeHead(500);
+    res.end();
+  }
+});
+listener.listen(0,'127.0.0.1',() => console.log('http://127.0.0.1:'+listener.address().port+'/mcp'));
+"#).unwrap();
+        let node = crate::mcp_host::installed("node").expect("installed Node.js");
+        let mut child = tokio::process::Command::new(node)
+            .arg(&script)
+            .arg(&sdk)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let endpoint = tokio::time::timeout(std::time::Duration::from_secs(8), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("SDK listening URL");
+        assert!(endpoint.starts_with("http://127.0.0.1:"));
+        let mut registry = registry(endpoint);
+        // This process receives a synthetic test value, never an account token.
+        assert_eq!(
+            std::env::var("WIT_LIVE_MCP_HTTP_BEARER").as_deref(),
+            Ok("wit-synthetic-http-fixture")
+        );
+        assert!(list_tools(&registry, "remote").await.is_err());
+        registry
+            .servers
+            .get_mut("remote")
+            .unwrap()
+            .http
+            .as_mut()
+            .unwrap()
+            .bearer_env = Some("WIT_LIVE_MCP_HTTP_BEARER".into());
+        let tools = list_tools(&registry, "remote").await.unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "echo");
+        assert!(tools[0].read_only);
+        let result = call_selected_tool(
+            &registry,
+            "remote",
+            &tools[0],
+            json!({"text":"sdk-evidence"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["content"][0]["text"], "sdk-evidence:1");
+        child.kill().await.unwrap();
+        child.wait().await.unwrap();
+        println!("LIVE_HTTP_SDK=PASS");
+    }
+
     #[tokio::test]
     async fn redirect_and_unsolicited_request_fail_closed() {
         let server = MockServer::start().await;

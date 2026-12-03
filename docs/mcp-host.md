@@ -305,3 +305,25 @@ call limits. Two live/stdio opt-in tests were not part of this run.
 Rust Clippy passed. Actual Anthropic and Gemini production endpoints
 have not been exercised; credentials and live model compatibility
 are not assumed from fixture success.
+
+## Live Streamable HTTP interoperability (SDK 1.32.2)
+
+The opt-in live_sdk_streamable_http test starts a real installed
+@modelcontextprotocol/sdk server on an ephemeral loopback port, using
+its StreamableHTTPServerTransport rather than handcrafted JSON-RPC
+responses. It verifies refusal without authorization, a synthetic
+Bearer environment reference, handshake and session headers, tool
+discovery, metadata revalidation and a single SSE tool result. No
+account credentials, external endpoint or user data are used. The
+owned Node process is terminated after the test.
+
+For reproduction, set WIT_LIVE_MCP_SDK to the absolute directory of a
+trusted installed @modelcontextprotocol/sdk (tested with 1.32.2), and
+WIT_LIVE_MCP_HTTP_BEARER to the synthetic fixture value
+wit-synthetic-http-fixture in the test process only. Run:
+
+    cargo test -p wit-core --lib live_sdk_streamable_http -- --ignored --nocapture
+
+Windows: LIVE_HTTP_SDK=PASS (0.44 s test execution). This checks a real
+handshake-era SDK implementation, not production OAuth, remote service
+availability or the 2026-07-28 stateless protocol.
