@@ -27,6 +27,8 @@ pub struct SseEvent {
 #[derive(Debug, Default)]
 pub struct SseDecoder {
     buf: Vec<u8>,
+    // Earliest possible delimiter start not yet fully examined.
+    scan: usize,
 }
 
 impl SseDecoder {
@@ -56,6 +58,7 @@ impl SseDecoder {
         if self.buf.is_empty() {
             return Ok(events);
         }
+        self.scan = 0;
         let rest = std::mem::take(&mut self.buf);
         if rest.iter().all(|b| matches!(b, b'\r' | b'\n')) {
             return Ok(events);
@@ -71,14 +74,18 @@ impl SseDecoder {
     fn drain_complete(&mut self) -> Result<Vec<SseEvent>> {
         let mut events = Vec::new();
         let mut start = 0;
-        while let Some((rel, len)) = find_delimiter(&self.buf[start..]) {
-            let end = start + rel;
+        while let Some((rel, len)) = find_delimiter(&self.buf[self.scan..]) {
+            let end = self.scan + rel;
             if end - start > MAX_SSE_EVENT_BYTES {
                 return Err(oversized_event_error());
             }
             events.extend(parse_block(&self.buf[start..end]));
             start = end + len;
+            self.scan = start;
         }
+        // Retain at most three previously scanned bytes for a delimiter
+        // split across chunks. Never rescan the entire pending event.
+        self.scan = self.buf.len().saturating_sub(3).max(start) - start;
         self.buf.drain(..start);
         if self.buf.len() > MAX_SSE_EVENT_BYTES {
             return Err(oversized_event_error());
@@ -94,19 +101,15 @@ fn oversized_event_error() -> WitError {
 
 /// Locate the earliest blank-line delimiter: `(offset, length)`.
 fn find_delimiter(buf: &[u8]) -> Option<(usize, usize)> {
-    let crlf = buf
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|pos| (pos, 4));
-    let lf = buf
-        .windows(2)
-        .position(|w| w == b"\n\n")
-        .map(|pos| (pos, 2));
-    match (crlf, lf) {
-        (Some((a, _)), Some((b, _))) if b < a => lf,
-        (Some(_), _) => crlf,
-        (None, lf) => lf,
+    for (pos, byte) in buf.iter().enumerate() {
+        let tail = &buf[pos..];
+        match byte {
+            b'\r' if tail.starts_with(b"\r\n\r\n") => return Some((pos, 4)),
+            b'\n' if tail.starts_with(b"\n\n") => return Some((pos, 2)),
+            _ => {}
+        }
     }
+    None
 }
 
 /// Parse one delimiter-stripped block. Returns `None` when the block carries
@@ -229,6 +232,24 @@ mod tests {
                 data: "x".into()
             }]
         );
+    }
+
+    #[test]
+    fn fragmented_stream_matches_bulk_decoding() {
+        let mut input = b"data: ".to_vec();
+        input.extend(std::iter::repeat_n(b'x', 32_768));
+        input.extend_from_slice(b"\r\n\r\ndata: second\n\n");
+        let expected = SseDecoder::default().push(&input).unwrap();
+        for size in [1, 2, 3, 7, 1024] {
+            let mut decoder = SseDecoder::default();
+            let mut events = Vec::new();
+            for chunk in input.chunks(size) {
+                events.extend(decoder.push(chunk).unwrap());
+                assert!(decoder.buf.len() - decoder.scan <= 3);
+            }
+            events.extend(decoder.finish().unwrap());
+            assert_eq!(events, expected);
+        }
     }
 
     #[test]

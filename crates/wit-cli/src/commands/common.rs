@@ -340,7 +340,10 @@ pub async fn collect_stream(
     echo: bool,
 ) -> wit_core::Result<(String, Option<Usage>)> {
     let (tx, mut rx) = mpsc::channel::<wit_core::Result<ChatEvent>>(32);
-    let task = tokio::spawn(async move { client.stream_chat(req, tx).await });
+    // JoinSet aborts its tasks on drop, including on an I/O error or
+    // cancellation of this collector.
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(async move { client.stream_chat(req, tx).await });
     let mut text = String::new();
     let mut usage = None;
     let deadline = tokio::time::sleep(STREAM_TOTAL_TIMEOUT);
@@ -348,7 +351,6 @@ pub async fn collect_stream(
     loop {
         tokio::select! {
             _ = &mut deadline => {
-                task.abort();
                 return Err(WitError::Provider(format!(
                     "chat stream exceeded the {} minute total limit",
                     STREAM_TOTAL_TIMEOUT.as_secs() / 60
@@ -376,9 +378,19 @@ pub async fn collect_stream(
             }
         }
     }
-    task.await
-        .map_err(|err| WitError::Provider(format!("chat task failed: {err}")))??;
-    Ok((text, usage))
+    tokio::select! {
+        biased;
+        result = tasks.join_next() => {
+            result
+                .ok_or_else(|| WitError::Provider("missing chat task".into()))?
+                .map_err(|err| WitError::Provider(format!("chat task failed: {err}")))??;
+            Ok((text, usage))
+        }
+        _ = &mut deadline => Err(WitError::Provider(format!(
+            "chat stream exceeded the {} minute total limit",
+            STREAM_TOTAL_TIMEOUT.as_secs() / 60
+        ))),
+    }
 }
 
 #[cfg(test)]

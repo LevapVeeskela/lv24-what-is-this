@@ -66,6 +66,7 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         activeRequestId: action.requestId,
         error: null,
         cancelled: false,
+        lastUsage: null,
       };
     }
     case "restart": {

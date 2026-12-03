@@ -3,7 +3,7 @@
 // Assistant turns carry an optional collapsible reasoning panel (`chat://reasoning`)
 // above the answer; the pending placeholder shows a live elapsed timer.
 
-import { useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import type { ComponentProps } from "react";
 import ReactMarkdown, { type ExtraProps } from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -73,6 +73,17 @@ function CopyButton({
   className?: string;
 }) {
   const [copied, setCopied] = useState(false);
+  const resetTimer = useRef<number | null>(null);
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      if (resetTimer.current !== null) {
+        window.clearTimeout(resetTimer.current);
+      }
+    };
+  }, []);
   return (
     <button
       type="button"
@@ -81,8 +92,17 @@ function CopyButton({
         void navigator.clipboard
           .writeText(text)
           .then(() => {
+            if (!mounted.current) {
+              return;
+            }
             setCopied(true);
-            window.setTimeout(() => setCopied(false), 1500);
+            if (resetTimer.current !== null) {
+              window.clearTimeout(resetTimer.current);
+            }
+            resetTimer.current = window.setTimeout(() => {
+              resetTimer.current = null;
+              setCopied(false);
+            }, 1500);
           })
           .catch(() => undefined);
       }}
@@ -126,13 +146,28 @@ function CodeBlock({ t, children, node }: PreProps & { t: Translate }) {
   );
 }
 
-export function MessageList({ t, messages, thinking, elapsed, reasoning }: MessageListProps) {
+// A streaming delta or timer tick must not reparse every previous answer.
+const MarkdownBody = memo(function MarkdownBody({
+  t,
+  text,
+}: {
+  t: Translate;
+  text: string;
+}) {
   const markdownComponents = useMemo(
     () => ({
       pre: (props: PreProps) => <CodeBlock t={t} {...props} />,
     }),
     [t],
   );
+  return (
+    <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
+      {text}
+    </ReactMarkdown>
+  );
+});
+
+export function MessageList({ t, messages, thinking, elapsed, reasoning }: MessageListProps) {
   if (messages.length === 0) {
     return (
       <section className="messages" aria-label="messages">
@@ -172,9 +207,7 @@ export function MessageList({ t, messages, thinking, elapsed, reasoning }: Messa
             )}
             <div className="message-body">
               {m.role === "assistant" ? (
-                <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
-                  {m.text}
-                </ReactMarkdown>
+                <MarkdownBody t={t} text={m.text} />
               ) : (
                 <p>{m.text}</p>
               )}

@@ -185,12 +185,18 @@ pub async fn ask_tool(app: &AppContext, params: AskParams) -> Result<String, Str
         ));
     }
 
-    let bundle = build_bundle(
-        config,
-        &selections,
-        pcfg.context_window,
-        pcfg.max_output_tokens,
-    )?;
+    // Filesystem traversal and prompt assembly are blocking work; do not
+    // occupy an async runtime worker while another MCP call needs it.
+    let context = config.context.clone();
+    let context_window = pcfg.context_window;
+    let max_output_tokens = pcfg.max_output_tokens;
+    let bundle = tokio::task::spawn_blocking(move || {
+        let walked = walk(&selections, &context).map_err(|err| err.to_string())?;
+        assemble(&walked, &context, context_window, max_output_tokens)
+            .map_err(|err| err.to_string())
+    })
+    .await
+    .map_err(|err| format!("context assembly task failed: {err}"))??;
     let messages = build_messages(&bundle, &params.question);
     let client = ProviderClient::build(&pcfg, key).map_err(|err| err.to_string())?;
     let req = ChatRequest {
@@ -543,19 +549,6 @@ fn is_display_control(ch: char) -> bool {
     )
 }
 
-/// Walk the validated selections and assemble the prompt under the provider
-/// budget.
-fn build_bundle(
-    config: &Config,
-    selections: &[PathBuf],
-    context_window: Option<u32>,
-    max_output_tokens: u32,
-) -> Result<ContextBundle, String> {
-    let walked = walk(selections, &config.context).map_err(|err| err.to_string())?;
-    assemble(&walked, &config.context, context_window, max_output_tokens)
-        .map_err(|err| err.to_string())
-}
-
 /// One `- <name> (<kind>)` line of the assembled context's `## Selected`
 /// manifest.
 #[derive(Debug, PartialEq, Eq)]
@@ -686,7 +679,10 @@ async fn collect_answer_within(
     limit: Duration,
 ) -> wit_core::Result<(String, Option<Usage>)> {
     let (tx, mut rx) = mpsc::channel::<wit_core::Result<ChatEvent>>(32);
-    let task = tokio::spawn(async move { client.stream_chat(req, tx).await });
+    // Dropping an MCP call (e.g. client cancellation) must abort its
+    // provider request even when no further stream events arrive.
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(async move { client.stream_chat(req, tx).await });
     let deadline_at = tokio::time::Instant::now() + limit;
     let deadline = tokio::time::sleep_until(deadline_at);
     tokio::pin!(deadline);
@@ -695,9 +691,7 @@ async fn collect_answer_within(
     loop {
         tokio::select! {
             _ = &mut deadline => {
-                task.abort();
-                // Reap the aborted task so it cannot linger detached.
-                let _ = task.await;
+                tasks.shutdown().await;
                 return Err(stream_timeout_error(limit));
             }
             event = rx.recv() => {
@@ -706,25 +700,25 @@ async fn collect_answer_within(
                     Ok(event) => absorb(event, &mut text, &mut usage),
                     Err(err) => {
                         // Do not leave a task that reported an error running.
-                        task.abort();
-                        let _ = task.await;
+                        tasks.shutdown().await;
                         return Err(err);
                     }
                 }
             }
         }
     }
-    let abort = task.abort_handle();
     tokio::select! {
         // A completed task wins a tie with the deadline; the join itself is
         // still bounded, so an early channel close cannot bypass the limit.
         biased;
-        result = task => {
-            result.map_err(|err| WitError::Provider(format!("chat task failed: {err}")))??;
+        result = tasks.join_next() => {
+            result
+                .ok_or_else(|| WitError::Provider("missing chat task".into()))?
+                .map_err(|err| WitError::Provider(format!("chat task failed: {err}")))??;
             Ok((text, usage))
         }
         _ = &mut deadline => {
-            abort.abort();
+            tasks.shutdown().await;
             Err(stream_timeout_error(limit))
         }
     }

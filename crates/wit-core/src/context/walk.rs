@@ -134,7 +134,7 @@ const SECRET_GLOBS: &[&str] = &[
 ];
 
 /// Number of leading bytes sniffed for a NUL byte.
-const SNIFF_LEN: u64 = 8192;
+pub(super) const SNIFF_LEN: usize = 8192;
 
 /// Walk `paths` and classify every file found.
 ///
@@ -173,7 +173,7 @@ pub fn walk(paths: &[PathBuf], cfg: &ContextConfig) -> Result<WalkResult> {
             });
             continue;
         }
-        if std::fs::metadata(root).is_ok_and(|meta| meta.is_file()) {
+        if !std::fs::metadata(root).is_ok_and(|meta| meta.is_dir()) {
             let absolute = absolutize(root);
             let relative = file_name(root);
             files.push(classify_file(&absolute, &relative, cfg, &extra, &secrets));
@@ -360,7 +360,9 @@ fn classify_file(
     }
 
     let bytes = match std::fs::metadata(absolute) {
-        Ok(meta) => meta.len(),
+        Ok(meta) if meta.is_file() => meta.len(),
+        // FIFOs, sockets and device nodes are not readable document files.
+        Ok(meta) => return sized(meta.len(), WalkStatus::Unreadable),
         Err(_) => return sized(0, WalkStatus::Unreadable),
     };
     if bytes > cfg.max_file_bytes as u64 {
@@ -380,7 +382,7 @@ fn classify_file(
 /// resolved target's file name or any ancestor directory name matches (a
 /// followed `notes.txt -> ~/.ssh/id_rsa`), or an unresolved ancestor does
 /// (a directly selected `~/.ssh/config`).
-fn secret_match(absolute: &Path, relative: &str, secrets: &GlobSet) -> bool {
+pub(super) fn secret_match(absolute: &Path, relative: &str, secrets: &GlobSet) -> bool {
     if matches(secrets, &file_name(absolute), relative) {
         return true;
     }
@@ -428,7 +430,7 @@ fn build_matcher(patterns: &[String]) -> Result<GlobSet> {
 }
 
 /// Build the fixed secret-name matcher.
-fn build_secret_matcher() -> Result<GlobSet> {
+pub(super) fn build_secret_matcher() -> Result<GlobSet> {
     let patterns: Vec<String> = SECRET_GLOBS.iter().map(ToString::to_string).collect();
     build_matcher(&patterns)
 }
@@ -439,7 +441,7 @@ fn matches(set: &GlobSet, name: &str, relative: &str) -> bool {
 }
 
 /// True when `path` itself is a symlink (never follows).
-fn is_symlink(path: &Path) -> bool {
+pub(super) fn is_symlink(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
 }
 
@@ -474,7 +476,7 @@ fn absolutize(path: &Path) -> PathBuf {
 /// Read at most the first 8192 bytes; true when a NUL byte is present.
 fn head_contains_nul(file: std::fs::File) -> std::io::Result<bool> {
     let mut head = Vec::new();
-    file.take(SNIFF_LEN).read_to_end(&mut head)?;
+    file.take(SNIFF_LEN as u64).read_to_end(&mut head)?;
     Ok(head.contains(&0))
 }
 

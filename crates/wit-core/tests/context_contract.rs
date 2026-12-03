@@ -490,3 +490,22 @@ fn secret_filename_table_is_classified_secret() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn special_files_are_listed_without_opening_them() {
+    use std::os::unix::net::UnixListener;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let socket = tmp.path().join("socket");
+    let _listener = UnixListener::bind(&socket).unwrap();
+    let cfg = test_config(&[]);
+    let direct = walk(std::slice::from_ref(&socket), &cfg).unwrap();
+    assert_eq!(direct.files.len(), 1);
+    assert_eq!(direct.files[0].status, WalkStatus::Unreadable);
+    let directory = walk(&[tmp.path().to_path_buf()], &cfg).unwrap();
+    assert_eq!(
+        by_relative(&directory, "socket").status,
+        WalkStatus::Unreadable
+    );
+}

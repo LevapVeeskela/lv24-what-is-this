@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::{ContextConfig, Result, WalkResult, WalkStatus, WalkedFile, WitError};
 
 use super::budget::{effective_byte_budget, estimate_tokens};
-use super::walk::RootAttribution;
+use super::walk::{RootAttribution, SNIFF_LEN, build_secret_matcher, is_symlink, secret_match};
 
 /// Maximum rendered tree size; larger trees are cut with a marker.
 const TREE_CAP_BYTES: usize = 4_000;
@@ -222,6 +222,10 @@ pub fn assemble(
     let mut used = provisional_base;
     let mut outcomes: Vec<Outcome> = Vec::with_capacity(walk.files.len());
     let mut cap_truncated = false;
+    let secrets = cfg
+        .skip_secret_files
+        .then(build_secret_matcher)
+        .transpose()?;
 
     for (index, walked) in walk.files.iter().enumerate() {
         if over_cap[index] {
@@ -250,14 +254,34 @@ pub fn assemble(
             });
             continue;
         }
+        // A previously classified text file can change before assembly.
+        // Recheck the privacy policy before opening it (including followed
+        // links that now point into a secret-named path).
+        let reason = if !cfg.follow_symlinks && is_symlink(&walked.absolute) {
+            Some(SkipReason::Symlink)
+        } else if secrets
+            .as_ref()
+            .is_some_and(|matcher| secret_match(&walked.absolute, &walked.relative, matcher))
+        {
+            Some(SkipReason::Secret)
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            outcomes.push(Outcome::AssemblySkip {
+                reason,
+                bytes: None,
+            });
+            continue;
+        }
         // Check the size from metadata before reading; the read itself is
         // bounded, so an over-cap file never lands in memory in full even if
         // it grew after the walk.
         let metadata = match std::fs::metadata(&walked.absolute) {
-            Ok(metadata) => metadata,
-            // The file vanished or became unreadable after the walk:
-            // report it instead of aborting the whole bundle.
-            Err(_) => {
+            Ok(metadata) if metadata.is_file() => metadata,
+            // The file vanished, became unreadable or was replaced by a
+            // special file after the walk. Never intentionally open a FIFO.
+            _ => {
                 outcomes.push(Outcome::AssemblySkip {
                     reason: SkipReason::Unreadable,
                     bytes: None,
@@ -290,6 +314,13 @@ pub fn assemble(
             outcomes.push(Outcome::AssemblySkip {
                 reason: SkipReason::TooLarge,
                 bytes: Some(raw.len()),
+            });
+            continue;
+        }
+        if raw.iter().take(SNIFF_LEN).any(|byte| *byte == 0) {
+            outcomes.push(Outcome::AssemblySkip {
+                reason: SkipReason::Binary,
+                bytes: Some(usize::try_from(metadata.len()).unwrap_or(usize::MAX)),
             });
             continue;
         }
