@@ -1,7 +1,7 @@
 fn main() {
     // Stage bundle resources so a clean clone configures, builds and tests
-    // without prebuilt CLI/MCP/launcher/DLL artifacts: copy real release
-    // binaries when they exist, otherwise leave empty placeholders
+    // without prebuilt CLI/MCP/update-helper/launcher/DLL artifacts: copy real
+    // release binaries when they exist, otherwise leave empty placeholders
     // (tauri-build only checks existence at compile time). The strict staging
     // for actual bundles lives in `apps/desktop/scripts/prepare-resources.mjs`,
     // wired as `beforeBuildCommand`, which fails loudly when release binaries
@@ -18,6 +18,7 @@ fn main() {
     for (src, dest) in [
         ("what-is-this.exe", "what-is-this.exe"),
         ("what-is-this-mcp.exe", "what-is-this-mcp.exe"),
+        ("wit-update-helper.exe", "wit-update-helper.exe"),
         ("wit-menu-open.exe", "wit-menu-open.exe"),
         ("wit_menu.dll", "WhatIsThis.Menu.dll"),
     ] {

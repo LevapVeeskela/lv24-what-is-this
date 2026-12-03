@@ -4,7 +4,7 @@
 //!
 //! The binary takes a global `--config <FILE>` override plus one subcommand:
 //! `setup`, `config`, `providers`, `doctor`, `ask`, `open`, `menu`, `mcp` or
-//! `update`.
+//! `context` or `update`.
 
 use std::path::PathBuf;
 
@@ -94,11 +94,51 @@ pub enum Command {
         #[arg(long, value_name = "MODEL")]
         model: Option<String>,
         /// Print exactly one JSON object instead of streaming text.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "ndjson")]
         json: bool,
+        /// Stream versioned newline-delimited JSON records.
+        #[arg(long, conflicts_with = "json")]
+        ndjson: bool,
+        /// Prefer files whose paths match the question.
+        #[arg(long, conflicts_with_all = ["content_relevant", "embedding_provider"])]
+        relevant: bool,
+        /// Rank by path and bounded local content-prefix matches.
+        #[arg(long, conflicts_with_all = ["relevant", "embedding_provider"])]
+        content_relevant: bool,
+        /// Explicit local keyless embedding provider id; sends bounded candidate text to it.
+        #[arg(long, value_name = "ID", conflicts_with_all = ["relevant", "content_relevant"])]
+        embedding_provider: Option<String>,
+        /// Count the chat prompt via a local single-model llama.cpp-compatible tokenizer.
+        #[arg(long)]
+        local_tokenizer: bool,
         /// Files or directories to ask about.
         #[arg(value_name = "PATH", num_args(1..), required = true)]
         paths: Vec<PathBuf>,
+    },
+    /// Run a multi-turn chat over a fixed local context snapshot.
+    Chat {
+        #[arg(long, value_name = "ID")]
+        provider: Option<String>,
+        #[arg(long, value_name = "MODEL")]
+        model: Option<String>,
+        /// Count the projected chat prompt using the local server tokenizer.
+        #[arg(long)]
+        local_tokenizer: bool,
+        /// Fit bounded verbatim excerpts of older complete turns in remaining history budget.
+        #[arg(long)]
+        compact_history: bool,
+        #[arg(value_name = "PATH", num_args(1..), required = true)]
+        paths: Vec<PathBuf>,
+    },
+    /// Inspect context without contacting an LLM or resolving keys.
+    Context {
+        #[command(subcommand)]
+        action: ContextAction,
+    },
+    /// Generate an offline shell completion script on stdout.
+    Completions {
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
     },
     /// Check for, apply or roll back a release update.
     Update(UpdateArgs),
@@ -165,6 +205,26 @@ pub struct SetupArgs {
     pub no_menu: bool,
 }
 
+/// Context inspection subcommands.
+#[derive(Debug, Subcommand)]
+pub enum ContextAction {
+    /// Print a JSON context summary (never file bodies).
+    Preview {
+        /// Use this configured provider's context window and output reserve.
+        #[arg(long, value_name = "ID")]
+        provider: Option<String>,
+        /// Prefer paths that match these question terms.
+        #[arg(short, long, value_name = "QUESTION")]
+        question: Option<String>,
+        /// Include bounded local content-prefix matches in ranking.
+        #[arg(long, requires = "question")]
+        content_relevant: bool,
+        /// Files or directories to preview.
+        #[arg(value_name = "PATH", num_args(1..), required = true)]
+        paths: Vec<PathBuf>,
+    },
+}
+
 /// `config` subcommand actions.
 #[derive(Debug, Subcommand)]
 pub enum ConfigAction {
@@ -225,6 +285,8 @@ pub enum MenuAction {
 /// `providers` subcommand actions.
 #[derive(Debug, Subcommand)]
 pub enum ProvidersAction {
+    /// Probe the fixed local provider presets without keys or configuration.
+    Discover,
     /// List configured providers and their key state (never prints secrets).
     List,
     /// Print cached model ids for a provider (`--refresh` refetches).

@@ -473,3 +473,11 @@ mod tests {
         assert!(candidate.validate().is_err());
     }
 }
+
+/// Explicit read-only loopback discovery; never resolves stored keys.
+#[tauri::command]
+pub async fn discover_local_providers() -> Result<Vec<wit_core::DiscoveredProvider>, String> {
+    wit_core::discover_local_providers()
+        .await
+        .map_err(|e| sanitize_error(&e))
+}

@@ -2,10 +2,12 @@
 // locale switch on the left, compact context chips on the right. No app
 // title here — the native window title is the single source (no duplicate).
 
+import { useState } from "react";
 import type { ReasoningEffort } from "../api/chat";
 import { effortOptionsFor } from "../api/chat";
 import type { ModelInfoDto, ProviderDto } from "../api/state";
 import { ContextBar } from "./ContextBar";
+import { Skeleton } from "./Skeleton";
 import type { ContextSummary } from "./ContextBar";
 import type { Locale, MessageKey } from "../i18n";
 
@@ -67,8 +69,13 @@ export function Header(props: HeaderProps) {
     onRefreshModels,
     onLocaleChange,
   } = props;
-  const modelIds = models.map((m) => m.id);
-  const modelOptions = modelIds.includes(model) ? modelIds : [model, ...modelIds];
+  const [search, setSearch] = useState({ providerId, query: "" });
+  const query = search.providerId === providerId ? search.query : "";
+  const normalized = query.trim().toLowerCase();
+  const modelIds = Array.from(new Set(models.map((m) => m.id)));
+  const matches = modelIds.filter((id) => id.toLowerCase().includes(normalized));
+  // Keep the current selection visible even when it does not match.
+  const modelOptions = matches.includes(model) ? matches : [model, ...matches];
   // The effort select follows the selected model: Auto first, then exactly
   // the levels that model reports (empty metadata → Auto only).
   const effortOptions = effortOptionsFor(model, models);
@@ -82,7 +89,10 @@ export function Header(props: HeaderProps) {
               aria-label={t("header.provider")}
               value={providerId ?? ""}
               disabled={providers.length === 0 || streaming}
-              onChange={(e) => onProviderChange(e.target.value)}
+              onChange={(e) => {
+                setSearch({ providerId: e.target.value, query: "" });
+                onProviderChange(e.target.value);
+              }}
             >
               {providers.map((p) => (
                 <option key={p.id} value={p.id}>
@@ -91,6 +101,22 @@ export function Header(props: HeaderProps) {
               ))}
             </select>
           </label>
+          {modelIds.length > 1 && (
+            <label className="topbar-field model-search">
+              <span className="visually-hidden">{t("header.searchModels")}</span>
+              <input
+                type="search"
+                aria-label={t("header.searchModels")}
+                placeholder={t("header.searchModels")}
+                value={query}
+                disabled={providerId === null || modelsLoading || streaming}
+                onChange={(e) => setSearch({ providerId, query: e.target.value })}
+              />
+              {normalized !== "" && matches.length === 0 && (
+                <span className="visually-hidden" role="status">{t("header.noModelMatches")}</span>
+              )}
+            </label>
+          )}
           <label className="topbar-field">
             <span className="visually-hidden">{t("header.model")}</span>
             <select
@@ -149,6 +175,9 @@ export function Header(props: HeaderProps) {
           </label>
         </div>
       </div>
+      {modelsLoading && <div className="model-loading" role="status" aria-busy="true">
+        <span>{t("header.modelsLoading")}</span><Skeleton lines={1} />
+      </div>}
       {modelsError !== null && (
         <div className="inline-error" role="alert">
           <span>{t("header.modelsFailed")}</span>

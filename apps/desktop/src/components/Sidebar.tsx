@@ -7,6 +7,8 @@ import type { ProviderDto } from "../api/state";
 import { formatBytes, formatTokens, LARGE_CONTEXT_TOKENS } from "./ContextBar";
 import type { ContextSummary } from "./ContextBar";
 import type { Translate } from "./Header";
+import { ContextFiles } from "./ContextFiles";
+import { Skeleton } from "./Skeleton";
 
 interface SidebarProps {
   t: Translate;
@@ -24,6 +26,9 @@ interface SidebarProps {
   onProviderChange: (id: string) => void;
   onReduceContext: () => void;
   onOpenSettings: () => void;
+  /** Optional for read-only embeddings of the sidebar. */
+  onEditContext?: (paths: string[]) => void;
+  contextEditing?: boolean;
 }
 
 export function Sidebar({
@@ -39,9 +44,12 @@ export function Sidebar({
   onProviderChange,
   onReduceContext,
   onOpenSettings,
+  onEditContext,
+  contextEditing = false,
 }: SidebarProps) {
   const [expanded, setExpanded] = useState(false);
   const large = summary.estimatedTokens > LARGE_CONTEXT_TOKENS;
+  const editDisabled = streaming || contextEditing;
   return (
     <aside className="sidebar">
       <div className="sidebar-brand">
@@ -50,16 +58,16 @@ export function Sidebar({
         </span>
         <span className="brand-name">{t("app.title")}</span>
       </div>
-      <button type="button" className="new-chat" onClick={onNewChat}>
+      <button type="button" className="new-chat" disabled={contextEditing} onClick={onNewChat}>
         <span className="new-chat-icon" aria-hidden="true">
           ＋
         </span>
         {t("header.newChat")}
       </button>
 
-      <section className="sidebar-section" aria-label="context">
+      <section className="sidebar-section" aria-label="context" aria-busy={contextEditing}>
         <h2 className="sidebar-heading">{t("sidebar.context")}</h2>
-        {summary.files === 0 ? (
+        {summary.files === 0 && paths.length === 0 ? (
           <p className="sidebar-empty">{t("context.empty")}</p>
         ) : (
           <div className="context-block">
@@ -98,12 +106,39 @@ export function Sidebar({
               </button>
             </div>
             {expanded && (
-              <ul className="context-files">
-                {paths.map((p) => (
-                  <li key={p}>{p}</li>
-                ))}
-              </ul>
+              <div className="context-details">
+                <p className="context-line">{t("context.selectedRoots")}</p>
+                <ul className="context-files">
+                  {[...new Set(paths)].map((p) => (
+                    <li key={p} title={p} className="context-root">
+                      <span>{p}</span>
+                      {onEditContext !== undefined && (
+                        <button type="button" className="link-button" disabled={editDisabled}
+                          aria-label={t("context.removeRoot", { path: p })}
+                          onClick={() => onEditContext(paths.filter((path) => path !== p))}>
+                          {t("context.remove")}
+                        </button>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+                {summary.contextRevision != null && (
+                  <ContextFiles key={summary.contextRevision} t={t} revision={summary.contextRevision} />
+                )}
+              </div>
             )}
+          </div>
+        )}
+        {onEditContext !== undefined && (
+          <div className="context-edit">
+            <p className="context-line">{t("context.dropHint")}</p>
+            <div className="context-actions">
+              <button type="button" className="link-button" disabled={editDisabled || paths.length === 0}
+                onClick={() => onEditContext(paths)}>{t("context.refreshSelection")}</button>
+              <button type="button" className="link-button" disabled={editDisabled || paths.length === 0}
+                onClick={() => onEditContext([])}>{t("context.clearSelection")}</button>
+            </div>
+            {contextEditing && <div className="context-progress" role="status"><span>{t("context.editing")}</span><Skeleton lines={2} /></div>}
           </div>
         )}
       </section>
@@ -117,7 +152,7 @@ export function Sidebar({
                 <button
                   type="button"
                   className={`provider-item${p.id === providerId ? " active" : ""}`}
-                  disabled={streaming}
+                  disabled={streaming || contextEditing}
                   aria-current={p.id === providerId || undefined}
                   onClick={() => onProviderChange(p.id)}
                 >
@@ -131,7 +166,7 @@ export function Sidebar({
       )}
 
       <div className="sidebar-footer">
-        <button type="button" className="sidebar-settings" onClick={onOpenSettings}>
+        <button type="button" className="sidebar-settings" disabled={contextEditing} onClick={onOpenSettings}>
           <span aria-hidden="true">⚙</span>
           {t("header.settings")}
         </button>

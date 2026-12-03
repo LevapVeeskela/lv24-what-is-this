@@ -51,6 +51,19 @@ describe("i18n catalogs", () => {
       "overlay.error",
       "errors.localeSaveFailed",
       "errors.newChatFailed",
+      "update.section",
+      "update.current",
+      "update.check",
+      "update.checking",
+      "update.title",
+      "update.available",
+      "update.install",
+      "update.later",
+      "update.applying",
+      "update.restarting",
+      "update.applyFailed",
+      "update.checkFailed",
+      "update.upToDate",
     ] as const;
     for (const locale of ["en", "ru", "zh-CN"] as const satisfies Locale[]) {
       for (const key of required) {

@@ -143,6 +143,120 @@ fn ask_json_stdout_is_exactly_one_object() {
 }
 
 #[test]
+fn ndjson_stream_is_versioned_and_excludes_reasoning_and_context_bodies() {
+    let mock = MockProvider::start();
+    let home = TestHome::new();
+    mock_openai(&home, &mock);
+    let target = home.work_file("a.txt", "PRIVATE_CONTEXT_FIXTURE");
+    let proxy = MockProvider::start();
+    proxy.mount(
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0),
+    );
+    let body = format!(
+        "data: {{\"choices\":[{{\"delta\":{{\"reasoning_content\":\"PRIVATE_REASONING\"}}}}]}}\n\n{}",
+        chat_sse(&["Hello\n", "world"], Some((3, 2)))
+    );
+    mock.mount(
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .expect(1),
+    );
+    let out = home
+        .cmd()
+        .env(KEY_ENV, KEY_VALUE)
+        .env("HTTP_PROXY", proxy.base_uri())
+        .env("HTTPS_PROXY", proxy.base_uri())
+        .env("ALL_PROXY", proxy.base_uri())
+        .env("NO_PROXY", "")
+        .args(ask_args(&target, &["--ndjson"]))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(!text.contains("PRIVATE_"));
+    let records: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        records
+            .iter()
+            .map(|r| r["type"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["start", "delta", "delta", "done"]
+    );
+    assert!(records.iter().all(|r| r["version"] == 1));
+    assert_eq!(records[0]["provider"], "openai");
+    assert_eq!(records[0]["context"]["files"][0]["path"], "a.txt");
+    assert_eq!(records[1]["text"], "Hello\n");
+    assert_eq!(records[2]["text"], "world");
+    assert_eq!(records[3]["usage"]["output_tokens"], 2);
+}
+
+#[test]
+fn ndjson_partial_stream_has_no_done_on_error() {
+    let mock = MockProvider::start();
+    let home = TestHome::new();
+    mock_openai(&home, &mock);
+    let target = home.work_file("a.txt", "context");
+    mock.mount(
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"part\"}}]}\n\n",
+                "data: {\"error\":{\"message\":\"failed\"}}\n\n"
+            )))
+            .expect(1),
+    );
+    let out = home
+        .cmd()
+        .env(KEY_ENV, KEY_VALUE)
+        .args(ask_args(&target, &["--ndjson"]))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(4));
+    let records: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[1]["text"], "part");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("failed"));
+    home.cmd()
+        .args(ask_args(&target, &["--ndjson", "--json"]))
+        .assert()
+        .code(2)
+        .stdout("");
+}
+
+#[test]
+fn oversized_question_fails_before_provider_request() {
+    let mock = MockProvider::start();
+    let home = TestHome::new();
+    home.write_config(&format!("version = 1\n[providers.openai]\nkind = \"openai_compat\"\nlabel = \"Mock\"\nbase_url = \"{}/v1\"\nmodel = \"m\"\napi_key = \"none\"\ncontext_window = 2048\nmax_output_tokens = 512\n",mock.base_uri()));
+    let target = home.work_file("a.txt", "fixture");
+    mock.mount(
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0),
+    );
+    home.cmd()
+        .args(["ask", "--provider", "openai", "-q", &"x".repeat(6000)])
+        .arg(target)
+        .assert()
+        .code(3)
+        .stdout("")
+        .stderr(predicate::str::contains("exceed the provider window"));
+}
+
+#[test]
 fn ask_secret_only_selection_exits_5() {
     let mock = MockProvider::start();
     let home = TestHome::new();

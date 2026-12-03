@@ -59,10 +59,12 @@ fn menu_rejects_an_unknown_action() {
     cmd.args(["menu", "bogus"]).assert().failure().code(2);
 }
 
+#[cfg(windows)]
 #[test]
 fn menu_install_validates_the_external_dir_before_any_write() {
     // A missing external dir is a config error (exit 3) raised before any
-    // registry or package write, so this is side-effect free everywhere.
+    // registry or package write. On non-Windows the platform gate fires
+    // first, so the external-dir validation itself is Windows-only.
     let home = TestHome::new();
     let missing = TempDir::new()
         .expect("temp dir")
@@ -74,7 +76,11 @@ fn menu_install_validates_the_external_dir_before_any_write() {
         .assert()
         .failure()
         .code(3)
-        .stderr(predicate::str::contains("external dir"))
+        .stderr(predicate::str::contains(if cfg!(windows) {
+            "external dir"
+        } else {
+            "only supported on Windows"
+        }))
         .stdout(predicate::str::is_empty());
 }
 

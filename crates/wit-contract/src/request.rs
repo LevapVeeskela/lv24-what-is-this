@@ -95,6 +95,9 @@ impl LaunchRequest {
                     path.display()
                 )));
             }
+            if path.as_os_str().as_encoded_bytes().contains(&0) {
+                return Err(RequestError::Invalid("path contains a NUL byte".into()));
+            }
             if path.as_os_str().as_encoded_bytes().len() > MAX_PATH_LEN {
                 return Err(RequestError::Invalid(format!(
                     "path exceeds {MAX_PATH_LEN} bytes: {}",
@@ -161,7 +164,19 @@ pub fn write_request(req: &LaunchRequest, dir: &Path) -> Result<PathBuf, Request
 /// from disk, so a huge or sparse file cannot exhaust memory; anything over
 /// the cap is rejected with [`RequestError::TooLarge`].
 pub fn read_request(path: &Path) -> Result<LaunchRequest, RequestError> {
-    let file = std::fs::File::open(path)?;
+    // Refuse special files even when named *.json. In particular, a FIFO
+    // must not block the GUI while waiting for its writer.
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err(RequestError::Invalid(
+            "request must be a regular file".into(),
+        ));
+    }
+    let file = crate::safe_file::open_regular(path, false)?;
+    let metadata = file.metadata()?;
+    if metadata.len() > MAX_REQUEST_BYTES {
+        return Err(RequestError::TooLarge);
+    }
     let mut limited = file.take(MAX_REQUEST_BYTES + 1);
     let mut raw = Vec::new();
     limited.read_to_end(&mut raw)?;
