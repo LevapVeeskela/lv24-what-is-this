@@ -249,7 +249,7 @@ mod tests {
     fn malformed_embeddings_fail_closed() {
         for v in [
             json!({"data":[{"index":0,"embedding":[1,0]},{"index":0,"embedding":[0,1]}]}),
-            json!({"data":[{"index":0,"embedding":[1,0]},{"index":1,"embedding":[0]}]}),
+            json!({"data":[{"index":0,"embedding":[1,0]},{"index":1,"embedding":[1]}]}),
             json!({"data":[{"index":0,"embedding":[0,0]},{"index":1,"embedding":[0,1]}]}),
         ] {
             assert!(parse_embeddings(&v, 2).is_err());

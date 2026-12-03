@@ -181,7 +181,13 @@ Reproducible opt-in harnesses:
 - scripts/wave5_mutations.py: six targeted mutants in a disposable
   git archive, never the working tree. Compiler errors do not count as kills.
 
-A dedicated embedding model was not found in the examined local model
-directory; vector quality on a real embedding model remains unmeasured.
+The existing local BGE-M3 GGUF was found in the Ollama blob store. A
+three-file smoke exposed an equal-weight rank-fusion tie despite cosine
+scores 0.337, 0.595, and 0.325 (the second file is relevant). Opt-in
+semantic mode now weights lexical:semantic ranks 1:2; the mock regression
+covers the exact rank reversal. See scripts/wave5_embedding_smoke.py.
+Native WebView2/UIA smoke passed launch, streamed answer and context clear.
+The mutation campaign exposed a redundant dimension-mismatch fixture;
+its mismatched vector is now nonzero to isolate the dimension guard.
 The tokenizer is a server-specific measured count, not a universal
 tokenizer guarantee. Native OS drag/drop itself is not covered by UIA.

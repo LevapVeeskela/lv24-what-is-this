@@ -180,7 +180,7 @@ keys nor credential-derived hashes are persisted.
 
 The semantic path uses verified lexical candidates, up to 32 non-direct
 text prefixes of 2048 bytes, one local embedding batch, normalized cosine
-ranking and reciprocal rank fusion. No vector/body persistence. A
+ranking and reciprocal rank fusion (lexical:semantic weights 1:2). No vector/body persistence. A
 single-model llama.cpp-compatible server may explicitly supply template
 and tokenizer counts. This does not make unrelated gateway tokenizers
 exact. Extractive compaction adds older verbatim excerpts only within

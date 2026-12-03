@@ -890,7 +890,7 @@ Rerank at most 32 non-direct text candidates from the lexical order, each
 using up to 2048 freshly verified UTF-8 bytes. Embed question + candidates
 in one bounded /v1/embeddings request, validate indices/dimensions/finite
 nonzero vectors and combine cosine rank and lexical rank by reciprocal
-rank fusion (k=20). Preserve direct selections and unranked slots.
+rank fusion (k=20; lexical weight 1, semantic weight 2). Preserve direct selections and unranked slots.
 No automatic external embedding, credential, proxy, redirect, persistence
 or fallback on errors. Preview remains offline.
 

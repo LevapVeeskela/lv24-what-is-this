@@ -99,7 +99,7 @@ impl SemanticInput {
         })
     }
 
-    /// Fuse lexical and semantic ranks, with stable lexical ties.
+    /// Fuse lexical and semantic ranks (weights 1:2), with stable lexical ties.
     /// Unscored slots and explicit roots remain unchanged.
     pub async fn rank(mut self, client: &LocalInference) -> Result<WalkResult> {
         if self.slots.is_empty() {
@@ -116,7 +116,7 @@ impl SemanticInput {
         let mut fusion: Vec<_> = semantic
             .into_iter()
             .enumerate()
-            .map(|(rank, (i, _))| (i, 1.0 / (21 + i) as f64 + 1.0 / (21 + rank) as f64))
+            .map(|(rank, (i, _))| (i, 1.0 / (21 + i) as f64 + 2.0 / (21 + rank) as f64))
             .collect();
         fusion.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         let ordered: Vec<_> = fusion
@@ -168,8 +168,8 @@ mod tests {
                 json!({"model":"embedding","input":input.inputs}),
             ))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":[
-                {"index":0,"embedding":[1,0]},{"index":1,"embedding":[-1,0]},
-                {"index":2,"embedding":[1,0]},{"index":3,"embedding":[0,1]}
+                {"index":0,"embedding":[1,0]},{"index":1,"embedding":[0,1]},
+                {"index":2,"embedding":[1,0]},{"index":3,"embedding":[-1,0]}
             ]})))
             .expect(1)
             .mount(&server)
