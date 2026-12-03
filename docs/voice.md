@@ -50,7 +50,7 @@ and Markdown link URLs are omitted from spoken text. A single answer is
 bounded to 32,000 characters of prepared speech; playback is chunked. Moving
 to another chat or starting another turn stops playback.
 
-## Verification
+## Stage 5 verification (historical UI fixture)
 
 - Frontend: 138 tests, all passed. Synthetic recording, cancellation, stale
   transcript refusal, explicit speech action and local-voice fallback tested.
@@ -62,9 +62,10 @@ to another chat or starting another turn stops playback.
   entered the draft, microphone tracks released. Layout passed at 640, 760,
   900 and 1200 CSS pixels.
 
-The actual faster-whisper service was not running locally, and installed
-speech synthesis voice playback/physical microphone permissions have not been
-verified. These tests do not establish recognition or pronunciation quality.
+At this stage faster-whisper was not running locally. The later actual
+Whisper smoke below verifies one synthetic English WAV. Installed voice
+playback in WebView2 and physical microphone permissions remain unverified;
+neither test establishes multilingual recognition or pronunciation quality.
 
 Reproduce the native fixture on Windows with the debug executable and
 WIT_TEST_VOICE_ONLY=1, then run node scripts/capture_desktop_docs.mjs.

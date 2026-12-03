@@ -46,6 +46,8 @@ The redesigned interface includes quick prompts (fill the composer without sendi
 
 ![Final answer after the reviewed result is released](docs/screenshots/agent-answer.png)
 
+![MCP Manager in the production WebView2 build (synthetic config; local path redacted)](docs/screenshots/mcp-manager-production.png)
+
 | Voice settings | Recording |
 |---|---|
 | ![Local voice settings with endpoint and language choice](docs/screenshots/voice-settings.png) | ![Recording state with the 60-second take limit](docs/screenshots/voice-recording.png) |

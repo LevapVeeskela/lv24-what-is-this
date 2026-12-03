@@ -46,6 +46,8 @@ What is this? 将选中的本地文件和文件夹转换为受限、可审查的
 
 ![复核结果释放后的最终回答](docs/screenshots/agent-answer.png)
 
+![生产版 WebView2 的 MCP 管理器（合成配置，已隐藏本地路径）](docs/screenshots/mcp-manager-production.png)
+
 | 语音设置 | 录音 |
 |---|---|
 | ![包含端点与语言选择的本地语音设置](docs/screenshots/voice-settings.png) | ![受 60 秒限制的录音状态](docs/screenshots/voice-recording.png) |

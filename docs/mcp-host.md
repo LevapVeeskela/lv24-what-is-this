@@ -1,7 +1,11 @@
-# MCP host (next release, stage 1)
+# Desktop MCP host (unreleased)
 
 The Desktop integrations page is an MCP client. It is independent of the
 existing wit-mcp server used by external assistants.
+
+Document status: the sections below are a staged historical record. Each test
+count and validation belongs to the stage named in its heading; later stages
+supersede earlier scope and "Remaining" statements where they say so. Live checks not listed as recorded remain unverified.
 
 The default cards are available without installing or launching anything:
 
@@ -58,8 +62,10 @@ No real memory, diagram, filesystem or web-search action was performed.
 
 ## Stage 2: model-native tool protocol
 
-Core now implements an opt-in OpenAI-compatible, non-streaming tool round
-and a one-turn MCP coordinator. Ordinary streaming chat is unchanged.
+Stage 2 scope: Core implemented an opt-in OpenAI-compatible, non-streaming
+tool round and a one-turn MCP coordinator. Ordinary streaming chat was
+unchanged. Stage 9 later added Anthropic Messages and Gemini declarations to
+the same coordinator; the OpenAI-compatible path described here is historical.
 The catalogue must be explicitly selected (up to 32 tools); generated
 function aliases bind to exact server/tool identities. One proposal at
 a time; at most four proposals, then a final answer without tools.
@@ -77,25 +83,29 @@ Bounds: 128 KiB catalogue, 64 KiB arguments and reviewed result, 1 MiB
 model response, 4 MiB request, 180-second model round deadline. This is a
 byte budget, not model-specific token accounting. Reasoning-model special
 message formats, parallel calls, and Anthropic/Gemini tool adapters are
-not supported by this stage. A real model compatibility check remains
-necessary.
+not supported by this stage. Stage 9 adds the Anthropic/Gemini declarations;
+real-model compatibility beyond the single pair in Stage 4 remains
+unverified.
 
-Validation: four protocol tests passed, and the opt-in Node.js fixture
+Stage 2 validation: four protocol tests passed, and the opt-in Node.js fixture
 passed a full model-wire mock + real stdio MCP process cycle: no execution
 before approval, stale configuration refused, exactly one tool execution,
 result held back until separate approval, final answer after release.
 Clippy passed.
 
-Remaining: bind this coordinator to the Desktop chat request lifecycle,
-tool selection, approval/review cards and cancellation; verify real
-tool-capable models; add Streamable HTTP, integrated file/web tools,
-voice input/output, and release integration.
+Stage 2 boundary at the time: bind the coordinator to the Desktop chat
+lifecycle (Stage 3), verify real tool-capable models (one pair in Stage 4),
+add Streamable HTTP (Stage 6), file/web tools (Stages 4, 7 and 8), voice
+(Stage 5) and release integration. Release integration is still outstanding:
+these features are on the development branch, not in published v0.1.2.
 
 ## Stage 3: Desktop agent chat
 
-For OpenAI-compatible providers, use the MCP tools toggle above the
-composer. Enable trusted servers in MCP integrations, explicitly probe
-each server, and select the desired tools (up to 32 from four servers).
+At Stage 3 the MCP tools toggle applied to OpenAI-compatible providers only;
+Stage 9 extends the same coordinator and Desktop flow to Anthropic Messages
+and Gemini. Use the MCP tools toggle above the composer. Enable trusted
+servers in MCP integrations, explicitly probe each server, and select the
+desired tools (up to 32 from four servers).
 The selected descriptions and schemas are disclosed to the model when
 the question is submitted. Agent mode also permits questions without
 selected files. Ordinary file chat is unchanged.
@@ -117,9 +127,11 @@ name; incompatible servers return a visible error. Model-side input
 budgets for tool schemas and results are byte-bounded rather than exact
 token counts. The MCP subprocess is not a sandbox.
 
-Windows validation: 130 frontend tests passed, including approval/review,
-request replacement and cancellation. Typecheck, lint, build and Rust
-Clippy passed. Native WebView2 used an isolated config, real Node stdio
+Stage 3 Windows measurement: 130 frontend tests passed, including
+approval/review, request replacement and cancellation. Typecheck, lint,
+build and Rust Clippy passed. This count is the Stage 3 run, not a current
+total; the Stage 5 voice UI measurement is separate. Native WebView2
+used an isolated config, real Node stdio
 fixture and deterministic OpenAI-style HTTP fixture: exactly one tool
 execution, zero execution before approval, no disclosure until review,
 two model requests, final answer. Layout passed at 640/760/900/1200 px.
@@ -131,11 +143,18 @@ Screenshots:
 
 Reproduce with the debug GUI binary: set WIT_TEST_AGENT_ONLY=1 and run
 node scripts/capture_desktop_docs.mjs on Windows. Uses synthetic data
-only. This does not prove real LLM tool-call capability.
+only. This does not prove real LLM tool-call capability; Stage 4 later
+verifies one model/tool pair, and Stage 9 verifies provider wire fixtures,
+not production endpoints.
 
-Remaining: real model compatibility, real filesystem/search checks,
-Streamable HTTP, additional provider adapters, voice STT/TTS and
-multilingual release README refresh.
+Stage 3 boundary at the time: real model compatibility, real
+filesystem/search checks, Streamable HTTP, additional provider adapters,
+voice STT/TTS and multilingual release README refresh. Later evidence:
+filesystem was verified in Stage 4, Streamable HTTP in Stage 6, keyless
+search in Stage 7 (synthetic upstream), providers in Stage 9 (fixtures),
+and voice in Stage 5 plus the actual Whisper smoke in voice.md. General
+model compatibility, live search and production Anthropic/Gemini endpoints
+remain unverified.
 
 ## Stage 4: real model + real filesystem server
 
@@ -159,16 +178,20 @@ absolute dist/index.js path, WIT_LIVE_LLM_URL to a loopback /v1 endpoint
 and WIT_LIVE_LLM_MODEL to the loaded model ID. Run:
     cargo test -p wit-core --lib live_filesystem_and_model_tool_call -- --ignored --nocapture
 
-The Brave web-search preset is still unverified against a live service:
-BRAVE_API_KEY was absent. No key was requested, copied or fabricated.
+The Brave web-search preset remains unverified against a live service:
+No BRAVE_API_KEY was available for the recorded live search checks. No
+key was requested, copied or fabricated.
 
 ## Stage 5: voice UI
 
 Opt-in loopback STT and local read-aloud are implemented in Desktop; see
-[voice setup and validation](voice.md). Actual Whisper and physical
-microphone/voice playback checks remain outstanding. The filesystem package
-was installed in a temporary test prefix, not shipped or globally installed.
-The search preset requires the user's service/key and remains unverified.
+[voice setup and validation](voice.md). At Stage 5 the UI used a deterministic
+local STT fixture; a later separate opt-in run transcribed a synthetic WAV
+with the actual Whisper service (see "Actual Whisper smoke" in voice.md).
+Physical microphone permission and installed-voice playback are still
+unverified. The filesystem package was installed in a temporary test prefix,
+not globally installed. Live search (Brave and SearXNG upstream)
+remains unverified.
 
 ## Stage 6: Streamable HTTP (handshake revisions)
 
@@ -244,10 +267,12 @@ HTTPS or loopback HTTP only, no credentials in URL, proxy or redirects,
 1 MiB upstream response, 12-second timeout, 1024-byte query, bounded
 UTF-8 text and deduplicated HTTP(S) result URLs. No automatic retries.
 
-Validation: two Core search tests plus real shipped binary stdio MCP
-integration test against a synthetic local SearXNG JSON response passed.
+Stage 7 validation: two Core search tests plus a real compiled-binary stdio
+MCP integration test against a synthetic local SearXNG JSON response passed.
 No live upstream search results were retrieved; Docker/SearXNG was not
-available as a running local service. Brave still requires its API key.
+available as a running local service. This remains the status: no later
+stage recorded a live SearXNG upstream query. Brave still requires its API
+key.
 
 ## Stage 8: managed package onboarding
 
@@ -279,11 +304,12 @@ Brain still requires its external executable; SearXNG requires a
 separately running JSON-enabled instance. Filesystem still requires
 specific non-root allowed paths, and Brave needs BRAVE_API_KEY.
 
-Windows opt-in tests used fresh temporary configuration roots:
-Filesystem install + discovery (16 tools), Diagram install + discovery
-(14 tools), and Brave install + entry-point validation all passed.
-Brave was not started or queried without a key. Tests do not establish
-a successful public search or a complete package security assessment.
+Stage 8 Windows opt-in measurement used fresh temporary configuration
+roots: Filesystem install + discovery (16 tools), Diagram install +
+discovery (14 tools), and Brave install + entry-point validation all
+passed. Brave was not started or queried without a key. No later stage
+recorded a Brave live search. These tests do not establish a successful
+public search or a complete package security assessment.
 
 ## Stage 9: native multi-provider tool calls
 
@@ -299,12 +325,13 @@ for an answer with further tool calls disabled. Ordinary streaming
 chat and provider authentication are unchanged. These agent rounds
 remain non-streaming; not every model supports tool calling.
 
-Seven protocol tests passed, covering the OpenAI loop, native wire
-fixtures, signature preservation, optional Gemini IDs, denial and
-call limits. Two live/stdio opt-in tests were not part of this run.
-Rust Clippy passed. Actual Anthropic and Gemini production endpoints
-have not been exercised; credentials and live model compatibility
-are not assumed from fixture success.
+Stage 9 measurement: seven protocol tests passed, covering the OpenAI loop,
+native wire fixtures, signature preservation, optional Gemini IDs, denial
+and call limits. Two opt-in live/stdio tests were not part of this stage's
+run; earlier separate results (Stage 4 and voice.md) are not Stage 9
+evidence. Rust Clippy passed. Actual Anthropic and Gemini production
+endpoints have not been exercised in any recorded stage; credentials and
+live model compatibility are not assumed from fixture success.
 
 ## Live Streamable HTTP interoperability (SDK 1.32.2)
 
@@ -327,3 +354,62 @@ wit-synthetic-http-fixture in the test process only. Run:
 Windows: LIVE_HTTP_SDK=PASS (0.44 s test execution). This checks a real
 handshake-era SDK implementation, not production OAuth, remote service
 availability or the 2026-07-28 stateless protocol.
+
+## Release validation checklist
+
+Run the required workspace gate from AGENTS.md on the actual candidate
+commit (Windows and the documented Linux headless subset), including
+dependency/license checks and frozen frontend installation. Verify the
+compiled desktop assets and native application, not just a development
+server. Preserve separate evidence for agent approval/result review,
+voice draft insertion, and production resource loading. Verify
+multilingual README links and screenshot provenance.
+
+Record opt-in integration evidence separately: real local model +
+filesystem, real SDK HTTP MCP, managed package installation, and the
+actual synthetic-WAV Whisper test. Previous measurements are historical,
+not a substitute for a current regression run.
+
+Unverified or unsupported scope must stay explicit: actual internet
+search through a configured Brave or SearXNG service; production
+Anthropic/Gemini tool calling; physical microphone and installed voice
+playback through WebView2; autonomous voice-engine installation; MCP
+2026 stateless lifecycle and OAuth. Do not represent fixture-only tests
+as live external service results. Manual hardware checks require user
+participation; publishing requires the agreed release gate and user
+authorization.
+
+## Production desktop verification
+
+The Windows optimized application was rebuilt from 01e1e3a using current
+release CLI/MCP/menu/updater binaries and pnpm tauri build --no-bundle.
+The native capture harness now accepts WIT_TEST_PRODUCTION=1 with an
+explicit executable and separate screenshot directory. It refuses
+physical Explorer drag mode, does not launch a Vite dev server, and
+requires the Tauri origin and actual hashed entry/Markdown assets.
+Ordinary chat, lazy MCP Manager and VoiceInput chunks, agent approval
+and result review, and synthetic voice input passed on the release
+executable (PRODUCTION_ALL=0). The manager had five disabled default
+presets, and its horizontal layout passed at 640, 760, 900 and 1200 px.
+Normal chat and RU/ZH-CN layouts passed at five widths, and agent and
+voice layouts at four widths. This is a release executable smoke, not
+an installed NSIS bundle, physical microphone test, live web search,
+or production cloud tool-calling verification.
+
+Reproduce after building release resources and the optimized executable:
+    cargo build --release -p wit-cli -p wit-mcp -p wit-menu -p wit-update
+    pnpm --filter what-is-this-desktop tauri build --no-bundle
+    $env:WIT_TEST_PRODUCTION='1'
+    node scripts/capture_desktop_docs.mjs target/release/WhatIsThis.exe <isolated-output-dir>
+
+Run the same command again with WIT_TEST_AGENT_ONLY=1, then separately
+with WIT_TEST_VOICE_ONLY=1, clearing the other mode variable between
+runs. Screenshots use synthetic fixture data. The published
+[MCP Manager capture](screenshots/mcp-manager-production.png) masks only
+the local configuration path in the fixture DOM; the actual config is
+not changed. The capture uses an emulated 1200 x 1400 CSS viewport.
+
+Search hardening: six additional SearXNG regression tests passed (eight
+total): 403 and generic error responses, exact/oversized 1 MiB body,
+UTF-8 boundaries, unsafe/credential-bearing result URLs and normalized
+URL deduplication. Core Clippy passed. These are loopback fixtures.

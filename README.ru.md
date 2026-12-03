@@ -46,6 +46,8 @@ What is this? превращает выбранные локальные фай�
 
 ![Финальный ответ после передачи проверенного результата](docs/screenshots/agent-answer.png)
 
+![MCP Manager в production-сборке WebView2 (тестовая конфигурация, локальный путь скрыт)](docs/screenshots/mcp-manager-production.png)
+
 | Настройки голоса | Запись |
 |---|---|
 | ![Локальные настройки голоса с адресом и выбором языка](docs/screenshots/voice-settings.png) | ![Состояние записи с ограничением 60 секунд](docs/screenshots/voice-recording.png) |

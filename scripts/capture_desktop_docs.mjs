@@ -7,6 +7,13 @@ import { join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const production = process.env.WIT_TEST_PRODUCTION === "1";
+if (production && (!process.argv[2] || !process.argv[3])) {
+  throw Error("Production smoke requires an explicit built executable and isolated screenshot output directory");
+}
+if (production && (process.env.WIT_TEST_EXPLORER_DRAG_ONLY === "1" || process.env.WIT_TEST_EXPLORER_DRAG === "1")) {
+  throw Error("Production smoke does not perform physical Explorer drag actions");
+}
 const exe = resolve(process.argv[2] ?? join(repo, "target/debug/what-is-this-desktop.exe"));
 const out = resolve(process.argv[3] ?? join(repo, "docs/screenshots"));
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -21,7 +28,7 @@ const wait = async (fn, label, timeout = 30000) => {
 const ps = spawnSync("powershell.exe", ["-NoProfile", "-Command",
   "if (Get-Process -Name WhatIsThis,what-is-this-desktop -ErrorAction SilentlyContinue) { exit 7 }"]);
 if (ps.status !== 0) throw Error("Close existing WhatIsThis instances before capture");
-for (const host of ["127.0.0.1", "::1"]) {
+for (const host of production ? [] : ["127.0.0.1", "::1"]) {
   const probe = createServer();
   try {
     await new Promise((r, j) => probe.once("error", j).listen(1420, host, r));
@@ -117,7 +124,7 @@ await new Promise((r,j) => server.once("error",j).listen(0,"127.0.0.1",r));
 const apiPort = server.address().port;
 if (voiceOnly) await writeFile(join(configDir,"voice.json"),JSON.stringify({enabled:true,endpoint:"http://127.0.0.1:"+apiPort+"/transcribe",language:"auto"}));
 
-const vite = spawn("node", [join(repo, "apps/desktop/node_modules/vite/bin/vite.js"), "--host", "localhost", "--port", "1420", "--strictPort"], {
+const vite = production ? null : spawn("node", [join(repo, "apps/desktop/node_modules/vite/bin/vite.js"), "--host", "localhost", "--port", "1420", "--strictPort"], {
   cwd: join(repo, "apps/desktop"), stdio: "ignore", windowsHide: true
 });
 let gui = null, ws = null, requestPath = null;
@@ -158,7 +165,13 @@ async function open(theme, locale = "en") {
   const target = await wait(async () => {
     if (gui.exitCode !== null) throw Error("GUI exited");
     const list = await (await fetch("http://127.0.0.1:" + debugPort + "/json/list", {signal: AbortSignal.timeout(1000)})).json();
-    return list.find(x => x.type === "page" && x.url.startsWith("http://localhost:1420"));
+    return list.find(x => {
+      if (x.type !== "page") return false;
+      if (!production) return x.url.startsWith("http://localhost:1420");
+      const url = new URL(x.url);
+      return (url.hostname === "tauri.localhost" && ["http:","https:"].includes(url.protocol)) ||
+        (url.protocol === "tauri:" && url.hostname === "localhost");
+    });
   }, "isolated WebView2 debug target", 30000);
   ws = new WebSocket(target.webSocketDebuggerUrl);
   await new Promise((r,j) => { ws.addEventListener("open",r,{once:true}); ws.addEventListener("error",j,{once:true}); });
@@ -180,6 +193,16 @@ async function open(theme, locale = "en") {
     return result.result.value;
   };
   await wait(() => ev("!!document.querySelector('.suggestion-card') && document.documentElement.dataset.theme === " + JSON.stringify(theme)), "context ready");
+  if (production) {
+    const evidence = await ev("(() => ({url:location.href, scripts:[...document.scripts].map(s=>s.src), resources:performance.getEntriesByType('resource').map(r=>r.name)}))()");
+    const loaded = [...evidence.scripts, ...evidence.resources];
+    if (loaded.some(u => u.includes("localhost:1420") || u.includes("/@vite/client"))) throw Error("Unexpected development assets");
+    if (!loaded.some(u => /\/assets\/index-[^/]+\.js$/.test(u)) ||
+        !loaded.some(u => /\/assets\/markdown-[^/]+\.js$/.test(u))) {
+      throw Error("Expected built entry and Markdown assets are not loaded");
+    }
+    console.log("PRODUCTION_ASSETS=PASS", new URL(evidence.url).origin);
+  }
   await cdp("Emulation.setDeviceMetricsOverride", {width: 1200, height: 800, deviceScaleFactor: 1, mobile: false});
   await sleep(300);
   const capture = async name => {
@@ -198,10 +221,12 @@ async function open(theme, locale = "en") {
   return {ev, capture, resize, nativeViewport};
 }
 try {
-  await wait(async () => {
-    if (vite.exitCode !== null) throw Error("Vite exited");
-    return (await fetch("http://localhost:1420",{signal:AbortSignal.timeout(1000)})).ok;
-  }, "Vite");
+  if (vite) {
+    await wait(async () => {
+      if (vite.exitCode !== null) throw Error("Vite exited");
+      return (await fetch("http://localhost:1420",{signal:AbortSignal.timeout(1000)})).ok;
+    }, "Vite");
+  }
   let page;
   const dragOnly = process.env.WIT_TEST_EXPLORER_DRAG_ONLY === "1";
   if(voiceOnly){
@@ -210,6 +235,9 @@ try {
     await page.ev("(() => { window.__witMicStops=0; Object.defineProperty(navigator,'mediaDevices',{configurable:true,value:{getUserMedia:async()=>({getTracks:()=>[{stop:()=>window.__witMicStops++}]})}}); window.MediaRecorder=class { static isTypeSupported(){return true;} state='inactive'; start(){this.state='recording';} stop(){this.state='inactive';this.ondataavailable?.({data:new Blob(['SYNTHETIC_AUDIO_FIXTURE'],{type:'audio/webm'})});this.onstop?.();} }; return true; })()");
     await page.ev("document.querySelector('.voice-mic').click()");
     await wait(()=>page.ev("Array.from(document.querySelectorAll('.voice-panel button')).some(b=>b.textContent==='Record'&&!b.disabled)"),"voice settings loaded");
+    if(production && !await page.ev("performance.getEntriesByType('resource').some(r=>r.name.includes('/assets/VoiceInput-') && r.name.endsWith('.js'))")) {
+      throw Error("Built lazy voice chunk was not loaded");
+    }
     await page.capture("voice-settings");
     await page.ev("Array.from(document.querySelectorAll('.voice-panel button')).find(b=>b.textContent==='Record').click()");
     await wait(()=>page.ev("document.querySelector('.voice-panel')?.textContent.includes('Recording')"),"recording state");
@@ -261,6 +289,27 @@ try {
   if (!dragOnly && !agentOnly && !voiceOnly) {
   page = await open("light");
   await page.capture("welcome-light");
+  if (production) {
+    await page.ev("Array.from(document.querySelectorAll('button')).find(b=>b.textContent.trim().endsWith('MCP integrations'))?.click()");
+    await wait(()=>page.ev("document.querySelectorAll('.mcp-card').length===5 && !!document.querySelector('.mcp-path code')"),"five default MCP presets");
+    const cards=await page.ev("Array.from(document.querySelectorAll('.mcp-card')).map(c=>({id:c.querySelector('strong').textContent,enabled:c.querySelector('input[type=checkbox]').checked}))");
+    if(cards.some(c=>c.enabled) || cards.map(c=>c.id).sort().join(',')!=="filesystem,lv24-brain,lv24-diagram,web-search,web-search-searxng") throw Error("Unexpected default MCP registry");
+    for(const width of [640,760,900,1200]){
+      await page.resize(width,800);
+      const bounds=await page.ev("(() => {const items=[...document.querySelectorAll('.mcp-manager,.mcp-grid,.mcp-card,.mcp-toolbar button,.mcp-card-actions button')];return document.documentElement.scrollWidth<=innerWidth+1 && items.every(e=>{const r=e.getBoundingClientRect();return r.left>=-1&&r.right<=innerWidth+1;});})()");
+      if(!bounds)throw Error("MCP manager layout overflow at "+width);
+      console.log("MCP_MANAGER_LAYOUT=PASS",width);
+    }
+    await page.resize(1200,1400);
+    // Redact only the local user-profile path in the documentation capture.
+    // This is a display-only edit to the isolated fixture, not a config change.
+    await page.ev("document.querySelector('.mcp-path code').textContent='<isolated config>/mcp.json'");
+    if(!await page.ev("performance.getEntriesByType('resource').some(r=>r.name.includes('/assets/McpManager-') && r.name.endsWith('.js'))")) throw Error("Built lazy MCP manager chunk was not loaded");
+    await page.capture("mcp-manager-production");
+    console.log("PRODUCTION_MCP_MANAGER=PASS");
+    // Restart only the owned fixture GUI, preserving the synthetic config.
+    page=await open("light");
+  }
   await page.ev("document.querySelector('.sidebar-settings').click()");
   await wait(() => page.ev("!!document.querySelector('.settings')"), "settings");
   await sleep(300);
@@ -320,9 +369,10 @@ try {
   }
   if (chatCalls !== (dragOnly || agentOnly || voiceOnly ? 0 : 1)) throw Error("Unexpected explicit chat request count");
   if (!dragOnly && !agentOnly && !voiceOnly) console.log("SCREENSHOTS=PASS");
+  if (production) console.log("PRODUCTION_WEBVIEW=PASS");
 } finally {
   await stopGui();
-  vite.kill();
+  vite?.kill();
   server.closeAllConnections();
   await new Promise(r=>server.close(r));
   try { await rm(root,{recursive:true,force:true,maxRetries:4,retryDelay:300}); } catch { console.warn("Temporary fixture directory is still held by WebView2."); }
