@@ -12,8 +12,11 @@
 
 use std::io::{Read, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(windows)]
+use std::time::Instant;
 
 use wit_core::{Result, WitError};
 
@@ -176,12 +179,15 @@ impl ExternalLocationCheck {
 }
 
 /// Registry key reporting the OS-native processor architecture.
+#[cfg(windows)]
 const OS_ENV_SUBKEY: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
 /// Value name inside [`OS_ENV_SUBKEY`].
+#[cfg(windows)]
 const OS_ARCH_VALUE: &str = "PROCESSOR_ARCHITECTURE";
 
 /// Map an OS architecture label to its PE machine type.
 #[must_use]
+#[cfg(any(windows, test))]
 fn machine_for_arch_label(label: &str) -> Option<u16> {
     match label.trim().to_ascii_uppercase().as_str() {
         "AMD64" => Some(0x8664),
@@ -375,6 +381,7 @@ $OutputEncoding=[Text.UTF8Encoding]::new()}catch{};";
 /// no-BOM payload) or the active ANSI codepage depending on host/redirection
 /// settings. Status and install must not fail because stderr is CP1251.
 #[must_use]
+#[cfg(any(windows, test))]
 fn decode_powershell_output(bytes: &[u8]) -> String {
     if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         return String::from_utf8_lossy(rest).into_owned();
@@ -394,6 +401,7 @@ fn decode_powershell_output(bytes: &[u8]) -> String {
 /// Even-length text with a zero high byte in most code units is ASCII-ish
 /// UTF-16LE without a BOM (PowerShell JSON leaves many such units).
 #[must_use]
+#[cfg(any(windows, test))]
 fn looks_like_utf16le(bytes: &[u8]) -> bool {
     if bytes.len() < 4 || !bytes.len().is_multiple_of(2) {
         return false;
@@ -404,6 +412,7 @@ fn looks_like_utf16le(bytes: &[u8]) -> bool {
 }
 
 #[must_use]
+#[cfg(any(windows, test))]
 fn decode_utf16le(bytes: &[u8]) -> String {
     let units: Vec<u16> = bytes
         .chunks_exact(2)
@@ -413,6 +422,7 @@ fn decode_utf16le(bytes: &[u8]) -> String {
 }
 
 #[must_use]
+#[cfg(any(windows, test))]
 fn decode_utf16be(bytes: &[u8]) -> String {
     let units: Vec<u16> = bytes
         .chunks_exact(2)
@@ -621,19 +631,6 @@ pub fn require_dev_mode() -> Result<()> {
 pub fn register_dev(_manifest: &Path, _external_dir: &Path) -> Result<()> {
     Err(WitError::Config(
         "sparse-MSIX registration is only supported on Windows".to_string(),
-    ))
-}
-
-#[cfg(not(windows))]
-#[must_use]
-pub fn query_package(_package_name: &str) -> Option<PackageInfo> {
-    None
-}
-
-#[cfg(not(windows))]
-pub fn query_package_result(_package_name: &str) -> Result<Option<PackageInfo>> {
-    Err(WitError::Config(
-        "sparse-MSIX queries are only supported on Windows".to_string(),
     ))
 }
 

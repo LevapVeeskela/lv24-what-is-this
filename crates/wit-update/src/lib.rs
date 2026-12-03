@@ -5,7 +5,7 @@
 //! Mirrors `lv24-brain`'s updater: a signed `release.json` published on GitHub
 //! Releases, SHA-256-pinned artifacts, a staging directory, atomic replacement
 //! with `.previous` backups, rollback and a notify-only daily check (spec
-//! §12). Shared by the CLI and (later) the desktop app.
+//! §12). Shared by the CLI and the desktop app.
 //!
 //! Security model:
 //!
@@ -21,11 +21,19 @@
 //! - Rollback copies are kept next to the binaries so a bad release can be
 //!   undone with `what-is-this update --rollback`.
 //!
-//! Known gaps (tracked for the release milestone): the Windows "detached retry
-//! helper" for binaries locked by long-lived processes is not implemented (a
-//! locked file makes apply fail; the install directory is restored to its
-//! pre-apply state, and any file that cannot be restored is named in the
-//! error), and MSIX re-registration after an update is not wired yet.
+//! Two apply entry points share the same per-install `apply.lock`, the same
+//! digest re-check and the same rollback: [`Updater::install`] (stage,
+//! unpack, apply, prune) and [`apply_archive`] (an already staged archive).
+//! The CLI applies in-process with [`Updater::install`]; the desktop app
+//! spawns the detached [`HELPER_BIN`] (`wit-update-helper`), which retries
+//! [`apply_archive`] while a long-lived process still holds a file and then
+//! restarts the GUI. [`GUI_ASSET_FILES`] lists what the Windows `gui` asset
+//! must contain.
+//!
+//! Known gaps (tracked for the release milestone): `min_config_version` is
+//! enforced by [`Updater::install`]/[`Updater::stage`] but cannot be checked by
+//! [`apply_archive`] (an archive carries no manifest), and MSIX
+//! re-registration after an update is not wired yet.
 
 pub mod channel;
 pub mod error;
@@ -50,9 +58,9 @@ pub use manifest::{
     sha256_hex, sign_manifest, signed_message, verify_signature,
 };
 pub use staging::{
-    ApplyReport, MAX_ARCHIVE_ENTRIES, MAX_UNPACKED_BYTES, RollbackReport, apply_payload,
-    default_update_dir, payload_file_names, prune_versions, rollback, sha256_file, unpack_zip,
-    verify_file, version_dir,
+    ApplyReport, GUI_ASSET_FILES, MAX_ARCHIVE_ENTRIES, MAX_UNPACKED_BYTES, RollbackReport,
+    apply_archive, apply_payload, default_update_dir, payload_file_names, prune_versions, rollback,
+    sha256_file, unpack_zip, verify_file, version_dir,
 };
 pub use state::{
     APPLY_LOCK_FILE, CheckLock, CheckState, DAILY_INTERVAL_SECS, ENV_NO_UPDATE, LAST_CHECK_FILE,
@@ -61,6 +69,18 @@ pub use state::{
     try_lock, try_lock_file, updates_disabled, updates_disabled_from_env, write_state,
 };
 pub use updater::{DEFAULT_REPO, ENV_API_BASE, ENV_REPO, ReleaseInfo, Updater, UpdaterOptions};
+
+/// File name of the detached apply helper shipped next to the binaries.
+///
+/// The helper takes `--archive`, `--sha256`, `--install-dir` and the optional
+/// `--relaunch`, `--menu-cli` and `--log`; it retries [`apply_archive`] for up
+/// to 120 s while a running GUI or MCP server holds the files, then starts the
+/// GUI again. See `src/bin/wit-update-helper.rs` for the full contract.
+pub const HELPER_BIN: &str = if cfg!(windows) {
+    "wit-update-helper.exe"
+} else {
+    "wit-update-helper"
+};
 
 /// Directory holding the running executable (the apply target).
 pub fn default_install_dir() -> Result<PathBuf> {

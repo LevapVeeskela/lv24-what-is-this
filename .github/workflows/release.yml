@@ -1,6 +1,7 @@
 name: release
 # Publishes a signed release for every `v*` tag:
 #   - CLI + MCP archives per OS/arch
+#   - the Windows GUI archive (WhatIsThis.exe + CLI/MCP/menu payload)
 #   - checksums.txt
 #   - release.json (signed by wit-release-tools) + release.json.sig
 #
@@ -19,8 +20,48 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # B4: a tag that disagrees with the shipped version would publish a manifest
+  # the updater refuses (tag must equal the manifest version) and an installer
+  # carrying the wrong version. Fail before any build runs.
+  guard:
+    name: tag matches version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Require the tag to match Cargo.toml and tauri.conf.json
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME#v}"
+          cargo_version="$(awk '
+            /^\[workspace\.package\]$/ { in_section = 1; next }
+            /^\[/ { in_section = 0 }
+            in_section && /^version[[:space:]]*=/ {
+              gsub(/^[^"]*"|".*$/, ""); print; exit
+            }
+          ' Cargo.toml)"
+          tauri_version="$(python3 -c 'import json; print(json.load(open("apps/desktop/src-tauri/tauri.conf.json"))["version"])')"
+          if [ -z "$cargo_version" ]; then
+            echo "::error::could not read the [workspace.package] version from Cargo.toml"
+            exit 1
+          fi
+          if [ -z "$tauri_version" ]; then
+            echo "::error::could not read the version from apps/desktop/src-tauri/tauri.conf.json"
+            exit 1
+          fi
+          if [ "$cargo_version" != "$tag" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match the workspace Cargo.toml version ${cargo_version}; expected tag v${cargo_version}"
+            exit 1
+          fi
+          if [ "$tauri_version" != "$tag" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match apps/desktop/src-tauri/tauri.conf.json version ${tauri_version}; expected tag v${tauri_version}"
+            exit 1
+          fi
+          echo "tag ${GITHUB_REF_NAME} matches Cargo.toml and tauri.conf.json version ${tag}"
+
   build:
     name: build ${{ matrix.slug }}
+    needs: guard
     strategy:
       fail-fast: false
       matrix:
@@ -32,7 +73,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@1.95.0
         with:
           toolchain: "1.95.0"
       - uses: Swatinem/rust-cache@v2
@@ -61,13 +102,72 @@ jobs:
           path: dist/*.zip
           if-no-files-found: error
 
+  # The GUI ships as one flat zip so the updater can stage it like any other
+  # archive. Free `windows-latest` only; no macOS or self-hosted runner.
+  build-gui:
+    name: build windows-x86_64-gui
+    needs: guard
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          toolchain: "1.95.0"
+      - uses: Swatinem/rust-cache@v2
+      # Same Node/pnpm setup as ci.yml.
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: pnpm install --frozen-lockfile
+      # `prepare-resources.mjs` stages these from target/release before
+      # `tauri build`; `tauri build` does not build them itself. The
+      # `wit-update` package produces the detached `wit-update-helper.exe`.
+      - name: Build the binaries the desktop bundle ships
+        run: cargo build --release --locked -p wit-cli -p wit-mcp -p wit-menu -p wit-update
+      - name: Build the desktop bundle
+        run: pnpm --filter what-is-this-desktop tauri build
+      - name: Package the GUI archive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stage = "dist/gui"
+          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          $payload = @(
+            @{ Source = "target/release/WhatIsThis.exe"; Name = "WhatIsThis.exe" },
+            @{ Source = "target/release/what-is-this.exe"; Name = "what-is-this.exe" },
+            @{ Source = "target/release/what-is-this-mcp.exe"; Name = "what-is-this-mcp.exe" },
+            @{ Source = "target/release/wit-menu-open.exe"; Name = "wit-menu-open.exe" },
+            @{ Source = "target/release/wit-update-helper.exe"; Name = "wit-update-helper.exe" },
+            @{ Source = "target/release/wit_menu.dll"; Name = "WhatIsThis.Menu.dll" }
+          )
+          # Every payload file is required: a release whose archive silently
+          # lacks the detached apply helper would break updates on locked files.
+          foreach ($item in $payload) {
+            if (-not (Test-Path $item.Source)) { throw "missing build output: $($item.Source)" }
+            Copy-Item $item.Source (Join-Path $stage $item.Name) -Force
+          }
+          $zip = "dist/what-is-this-windows-x86_64-gui.zip"
+          if (Test-Path $zip) { Remove-Item $zip -Force }
+          Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip -CompressionLevel Optimal
+          Get-ChildItem $stage | Select-Object -ExpandProperty Name | Sort-Object
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64-gui
+          path: dist/what-is-this-windows-x86_64-gui.zip
+          if-no-files-found: error
+
   publish:
     name: sign and publish
-    needs: build
+    needs: [guard, build, build-gui]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@1.95.0
         with:
           toolchain: "1.95.0"
       - uses: Swatinem/rust-cache@v2
@@ -97,6 +197,11 @@ jobs:
           assets=()
           for file in dist/*.zip; do
             name="$(basename "$file")"
+            # The GUI archive is a `gui` asset, not a CLI archive; it is added
+            # below so the loop labels only real CLI/MCP archives as `cli`.
+            case "$name" in
+              *-gui.zip) continue ;;
+            esac
             sha="$(sha256sum "$file" | cut -d' ' -f1)"
             case "$name" in
               *windows*) os=windows ;;
@@ -104,6 +209,14 @@ jobs:
             esac
             assets+=(--asset "cli,$os,x86_64,$name,https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/${name},${sha}")
           done
+          gui_name="what-is-this-windows-x86_64-gui.zip"
+          gui_path="dist/${gui_name}"
+          if [ ! -f "$gui_path" ]; then
+            echo "::error::the Windows GUI asset ${gui_name} was not produced by build-gui"
+            exit 1
+          fi
+          gui_sha="$(sha256sum "$gui_path" | cut -d' ' -f1)"
+          assets+=(--asset "gui,windows,x86_64,${gui_name},https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/${gui_name},${gui_sha}")
           cargo run --quiet --locked -p wit-release-tools -- \
             manifest --version "$VERSION" --channel "$CHANNEL" --min-config-version 1 \
             "${assets[@]}" --out dist/release.json

@@ -62,6 +62,7 @@ describe("chatReducer", () => {
 
     // Missing usage clears the previous totals.
     state = chatReducer(state, { type: "start", requestId: "r2", prompt: "q2" });
+    expect(state.lastUsage).toBeNull();
     state = chatReducer(state, { type: "done", requestId: "r2", usage: null });
     expect(state.lastUsage).toBeNull();
 

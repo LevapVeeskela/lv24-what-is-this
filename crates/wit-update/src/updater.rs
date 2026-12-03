@@ -4,7 +4,8 @@
 //! is only considered when it carries a signed manifest whose signature
 //! verifies against a key embedded in this build, whose tag matches the
 //! manifest version, whose channel matches the GitHub prerelease flag, and
-//! which carries an asset for the running platform with a valid SHA-256.
+//! which carries an asset for the requested kind (CLI archive or GUI bundle)
+//! on the running platform with a valid SHA-256.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -14,11 +15,11 @@ use crate::error::{Result, UpdateError};
 use crate::github::{GitHubRelease, Http, MAX_DOWNLOAD_BYTES, ReleaseSource};
 use crate::manifest::{
     AssetKind, MANIFEST_ASSET, MAX_MANIFEST_BYTES, MAX_SIGNATURE_BYTES, ReleaseAsset,
-    ReleaseManifest, SIGNATURE_ASSET, TrustedKeys, is_valid_sha256, normalize_sha256,
-    parse_version,
+    ReleaseManifest, SIGNATURE_ASSET, SUPPORTED_CONFIG_VERSION, TrustedKeys, is_valid_sha256,
+    normalize_sha256, parse_version,
 };
 use crate::staging::{
-    ApplyReport, RollbackReport, apply_payload, prune_versions, rollback, unpack_zip, verify_file,
+    ApplyReport, RollbackReport, apply_archive_payload, prune_versions, rollback, verify_file,
     version_dir,
 };
 use crate::state::{APPLY_LOCK_FILE, CheckLock, STALE_APPLY_LOCK_SECS, now_unix, try_lock_file};
@@ -67,7 +68,8 @@ pub struct ReleaseInfo {
     pub version: semver::Version,
     /// Channel implied by the GitHub prerelease flag.
     pub channel: Channel,
-    /// CLI archive for the running platform.
+    /// Archive selected for the updater's [`AssetKind`] and the running
+    /// platform (`cli` for a CLI-only build, `gui` for the desktop bundle).
     pub asset: ReleaseAsset,
 }
 
@@ -78,7 +80,7 @@ impl ReleaseInfo {
     }
 }
 
-/// The updater for one build, platform and channel.
+/// The updater for one build, platform, channel and asset kind.
 #[derive(Clone)]
 pub struct Updater {
     source: ReleaseSource,
@@ -86,6 +88,7 @@ pub struct Updater {
     current: semver::Version,
     os: String,
     arch: String,
+    asset_kind: AssetKind,
     http: Http,
     keys: TrustedKeys,
     token: Option<String>,
@@ -119,6 +122,7 @@ impl std::fmt::Debug for Updater {
             .field("current", &self.current)
             .field("os", &self.os)
             .field("arch", &self.arch)
+            .field("asset_kind", &self.asset_kind)
             .field("http", &self.http)
             .field("keys", &self.keys)
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
@@ -129,8 +133,23 @@ impl std::fmt::Debug for Updater {
 }
 
 impl Updater {
-    /// Build an updater, applying the documented defaults.
+    /// Build an updater for the CLI archive (`AssetKind::Cli`).
     pub fn new(options: UpdaterOptions) -> Result<Self> {
+        Self::with_asset_kind(options, AssetKind::Cli)
+    }
+
+    /// Build an updater that selects `asset_kind` from the signed manifest.
+    ///
+    /// [`Updater::new`] is `with_asset_kind(options, AssetKind::Cli)`. A GUI
+    /// build passes [`AssetKind::Gui`] so the desktop bundle (the GUI, the menu
+    /// DLL, the update helper and the CLI binaries) is selected instead of the
+    /// CLI-only archive; a manifest without that kind is rejected with
+    /// [`UpdateError::NoAsset`] naming the requested kind.
+    ///
+    /// [`AssetKind::Msix`] is accepted for manifest inspection only: MSIX
+    /// re-registration after an update is not wired yet, and
+    /// [`Updater::install`] applies archives, not sparse packages.
+    pub fn with_asset_kind(options: UpdaterOptions, asset_kind: AssetKind) -> Result<Self> {
         let repo = options
             .repo
             .or_else(|| std::env::var(ENV_REPO).ok())
@@ -161,6 +180,7 @@ impl Updater {
             current,
             os,
             arch,
+            asset_kind,
             http,
             keys,
             token: options.token,
@@ -172,6 +192,11 @@ impl Updater {
     /// Subscription channel.
     pub fn channel(&self) -> Channel {
         self.channel
+    }
+
+    /// Asset kind selected from the manifest.
+    pub fn asset_kind(&self) -> AssetKind {
+        self.asset_kind
     }
 
     /// Running version.
@@ -199,10 +224,11 @@ impl Updater {
     /// `Ok(None)` means "up to date". A repository with no releases at all, or
     /// whose releases are all at or below the running version, is "up to date".
     /// A release newer than the running build that cannot be verified (no
-    /// `release.json`, unsigned, unknown key, tampered body, wrong platform) is
-    /// an error even when an older valid release exists: a newer, unverifiable
-    /// release must never be presented as "up to date". A valid older release
-    /// that is still newer than the running build is offered as the update.
+    /// `release.json`, unsigned, unknown key, tampered body, wrong platform,
+    /// missing the requested asset kind) is an error even when an older valid
+    /// release exists: a newer, unverifiable release must never be presented
+    /// as "up to date". A valid older release that is still newer than the
+    /// running build is offered as the update.
     pub async fn check(&self) -> Result<Option<ReleaseInfo>> {
         if self.keys.is_empty() {
             return Err(UpdateError::NoTrustedKeys);
@@ -309,12 +335,12 @@ impl Updater {
                 release: release_channel.to_string(),
             });
         }
-        let asset = match manifest.asset_for(AssetKind::Cli, &self.os, &self.arch) {
+        let asset = match manifest.asset_for(self.asset_kind, &self.os, &self.arch) {
             Some(asset) => asset.clone(),
             None => {
                 return Err(UpdateError::NoAsset {
                     version: manifest.version.clone(),
-                    kind: AssetKind::Cli.to_string(),
+                    kind: self.asset_kind.to_string(),
                     os: self.os.clone(),
                     arch: self.arch.clone(),
                 });
@@ -322,8 +348,8 @@ impl Updater {
         };
         if !is_valid_sha256(&asset.sha256) {
             return Err(UpdateError::Manifest(format!(
-                "release {} has no valid sha256 for {}/{}",
-                manifest.version, self.os, self.arch
+                "release {} has no valid sha256 for {} {}/{}",
+                manifest.version, self.asset_kind, self.os, self.arch
             )));
         }
         Ok(ReleaseInfo {
@@ -334,10 +360,14 @@ impl Updater {
         })
     }
 
-    /// Download and stage the CLI archive, verifying the signed SHA-256.
+    /// Download and stage the selected archive, verifying the signed SHA-256.
     ///
-    /// A previously staged, still valid artifact is reused.
+    /// A previously staged, still valid artifact is reused. A release whose
+    /// `min_config_version` is newer than [`SUPPORTED_CONFIG_VERSION`] is
+    /// refused before anything is downloaded: this build could not read the
+    /// config schema such a release writes.
     pub async fn stage(&self, info: &ReleaseInfo) -> Result<PathBuf> {
+        ensure_config_compatible(info)?;
         let dir = version_dir(&self.update_dir, &info.version);
         std::fs::create_dir_all(&dir)?;
         let destination = dir.join(&info.asset.name);
@@ -363,7 +393,12 @@ impl Updater {
     /// versions are pruned. A single-flight `apply.lock` next to the installed
     /// binaries serialises appliers, so two runs — even with different staging
     /// directories — cannot replace or prune each other's files.
+    ///
+    /// A release that requires a newer config schema than this build supports
+    /// is refused with [`UpdateError::Config`] (CLI exit 3) before staging;
+    /// see [`Updater::stage`].
     pub async fn install(&self, info: &ReleaseInfo) -> Result<ApplyReport> {
+        ensure_config_compatible(info)?;
         let _lock = self.take_apply_lock()?;
         let archive = self.stage(info).await?;
         self.install_staged(info, &archive)
@@ -392,17 +427,7 @@ impl Updater {
     fn install_staged(&self, info: &ReleaseInfo, archive: &Path) -> Result<ApplyReport> {
         verify_file(archive, &info.asset.sha256)?;
         let payload = version_dir(&self.update_dir, &info.version).join("payload");
-        if payload.exists() {
-            std::fs::remove_dir_all(&payload)?;
-        }
-        let unpacked = unpack_zip(archive, &payload)?;
-        if unpacked.is_empty() {
-            return Err(UpdateError::Archive(
-                "release archive contains no files".to_string(),
-            ));
-        }
-        let report = apply_payload(&payload, &self.install_dir)?;
-        let _ = std::fs::remove_dir_all(&payload);
+        let report = apply_archive_payload(archive, &payload, &self.install_dir)?;
         prune_versions(&self.update_dir, &info.version);
         Ok(report)
     }
@@ -441,6 +466,21 @@ impl Updater {
         let state = crate::state::read_state(&self.update_dir);
         crate::state::record_failure(&self.update_dir, &state, crate::state::now_unix())
     }
+}
+
+/// Refuse a release that expects a newer config schema than this build writes.
+///
+/// `min_config_version` is a hard gate, not a note: a build that cannot read
+/// the schema a release writes must not install it. The error is a
+/// configuration error, so the CLI maps it to exit 3.
+fn ensure_config_compatible(info: &ReleaseInfo) -> Result<()> {
+    if info.requires_newer_config() {
+        return Err(UpdateError::Config(format!(
+            "release {} requires config version {} but this build supports {}; update the config schema before installing",
+            info.version, info.manifest.min_config_version, SUPPORTED_CONFIG_VERSION
+        )));
+    }
+    Ok(())
 }
 
 /// Normalise a digest from a manifest (public helper for the CLI).
@@ -1125,6 +1165,207 @@ mod tests {
             0,
             "nothing is applied from a changed archive"
         );
+    }
+
+    #[tokio::test]
+    async fn gui_asset_kind_selects_the_gui_bundle_and_cli_is_the_default() {
+        let cli_archive = zip_bytes(&[("what-is-this.exe", b"new-cli")]);
+        let gui_archive = zip_bytes(&[
+            ("WhatIsThis.exe", b"new-gui"),
+            ("what-is-this.exe", b"new-cli"),
+            ("what-is-this-mcp.exe", b"new-mcp"),
+            ("wit-menu-open.exe", b"new-menu-open"),
+            ("wit-update-helper.exe", b"new-helper"),
+            ("WhatIsThis.Menu.dll", b"new-dll"),
+        ]);
+        let fixture = Fixture::new(&cli_archive).await;
+        let cli_url = format!("{}/download/release.zip", fixture.server().uri());
+        let gui_url = format!("{}/download/gui.zip", fixture.server().uri());
+        let manifest = serde_json::to_vec_pretty(&json!({
+            "version": "0.2.0",
+            "channel": "stable",
+            "min_config_version": 1,
+            "published_at": "2026-12-01T10:00:00Z",
+            "assets": [
+                {
+                    "kind": "cli",
+                    "os": "windows",
+                    "arch": "x86_64",
+                    "name": "what-is-this-windows-x86_64.zip",
+                    "url": cli_url,
+                    "sha256": sha256_hex(&cli_archive),
+                },
+                {
+                    "kind": "gui",
+                    "os": "windows",
+                    "arch": "x86_64",
+                    "name": "what-is-this-gui-windows-x86_64.zip",
+                    "url": gui_url,
+                    "sha256": sha256_hex(&gui_archive),
+                },
+            ],
+        }))
+        .unwrap();
+        fixture
+            .serve("/releases/v0.2.0/release.json", &manifest)
+            .await;
+        fixture
+            .serve(
+                "/releases/v0.2.0/release.json.sig",
+                sign_manifest(&manifest, &fixture.key).as_bytes(),
+            )
+            .await;
+        fixture.serve("/download/gui.zip", &gui_archive).await;
+        fixture
+            .serve_releases(json!([fixture.release_json("v0.2.0", false)]))
+            .await;
+
+        let cli = updater(&fixture, Channel::Stable, CURRENT);
+        assert_eq!(cli.asset_kind(), AssetKind::Cli);
+        let cli_info = cli.check().await.unwrap().expect("update available");
+        assert_eq!(cli_info.asset.kind, AssetKind::Cli);
+        assert_eq!(cli_info.asset.name, "what-is-this-windows-x86_64.zip");
+
+        let install_dir = tempfile::tempdir().unwrap();
+        let gui = Updater::with_asset_kind(
+            UpdaterOptions {
+                install_dir: install_dir.path().to_path_buf(),
+                ..updater_options(&cli)
+            },
+            AssetKind::Gui,
+        )
+        .unwrap();
+        assert_eq!(gui.asset_kind(), AssetKind::Gui);
+        let gui_info = gui.check().await.unwrap().expect("update available");
+        assert_eq!(gui_info.asset.kind, AssetKind::Gui);
+        assert_eq!(gui_info.asset.name, "what-is-this-gui-windows-x86_64.zip");
+
+        // The selected bundle applies as one unit: GUI, menu DLL, helper, CLIs.
+        let report = gui.install(&gui_info).await.unwrap();
+        assert_eq!(
+            report.applied,
+            vec![
+                "WhatIsThis.Menu.dll",
+                "WhatIsThis.exe",
+                "what-is-this-mcp.exe",
+                "what-is-this.exe",
+                "wit-menu-open.exe",
+                "wit-update-helper.exe",
+            ]
+        );
+        assert_eq!(
+            std::fs::read(install_dir.path().join("WhatIsThis.exe")).unwrap(),
+            b"new-gui"
+        );
+        assert_eq!(
+            std::fs::read(install_dir.path().join("what-is-this-mcp.exe")).unwrap(),
+            b"new-mcp"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_manifest_without_the_requested_kind_names_the_kind() {
+        let archive = zip_bytes(&[("WhatIsThis.exe", b"new-gui")]);
+        let fixture = Fixture::new(&archive).await;
+        let url = format!("{}/download/release.zip", fixture.server().uri());
+        let manifest = serde_json::to_vec_pretty(&json!({
+            "version": "0.2.0",
+            "channel": "stable",
+            "min_config_version": 1,
+            "published_at": "2026-12-01T10:00:00Z",
+            "assets": [{
+                "kind": "gui",
+                "os": "windows",
+                "arch": "x86_64",
+                "name": "what-is-this-gui-windows-x86_64.zip",
+                "url": url,
+                "sha256": sha256_hex(&archive),
+            }],
+        }))
+        .unwrap();
+        fixture
+            .serve("/releases/v0.2.0/release.json", &manifest)
+            .await;
+        fixture
+            .serve(
+                "/releases/v0.2.0/release.json.sig",
+                sign_manifest(&manifest, &fixture.key).as_bytes(),
+            )
+            .await;
+        fixture
+            .serve_releases(json!([fixture.release_json("v0.2.0", false)]))
+            .await;
+
+        // A CLI updater wants `cli`; the error names the kind it looked for.
+        let err = updater(&fixture, Channel::Stable, CURRENT)
+            .check()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, UpdateError::NoAsset { kind, .. } if kind == "cli"),
+            "{err}"
+        );
+        assert!(err.to_string().contains("no cli asset"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_release_requiring_a_newer_config_is_refused_before_staging() {
+        let archive = zip_bytes(&[("what-is-this.exe", b"new-cli")]);
+        let fixture = Fixture::new(&archive).await;
+        let sha = archive_sha(&archive);
+        let url = format!("{}/download/release.zip", fixture.server().uri());
+        let manifest = serde_json::to_vec_pretty(&json!({
+            "version": "0.2.0",
+            "channel": "stable",
+            "min_config_version": SUPPORTED_CONFIG_VERSION + 1,
+            "published_at": "2026-12-01T10:00:00Z",
+            "assets": [{
+                "kind": "cli",
+                "os": "windows",
+                "arch": "x86_64",
+                "name": "release.zip",
+                "url": url,
+                "sha256": sha,
+            }],
+        }))
+        .unwrap();
+        fixture
+            .serve("/releases/v0.2.0/release.json", &manifest)
+            .await;
+        fixture
+            .serve(
+                "/releases/v0.2.0/release.json.sig",
+                sign_manifest(&manifest, &fixture.key).as_bytes(),
+            )
+            .await;
+        fixture
+            .serve_releases(json!([fixture.release_json("v0.2.0", false)]))
+            .await;
+
+        let updater = updater(&fixture, Channel::Stable, CURRENT);
+        // The check still reports the release, so the user sees why it cannot
+        // be installed instead of a silent "up to date".
+        let info = updater.check().await.unwrap().expect("update available");
+        assert!(info.requires_newer_config());
+
+        let err = updater.install(&info).await.unwrap_err();
+        assert!(matches!(err, UpdateError::Config(_)), "{err}");
+        assert!(err.to_string().contains("requires config version"), "{err}");
+        // Refused before any download, staging or apply.
+        let requests = fixture.server().received_requests().await.unwrap();
+        assert!(
+            requests
+                .iter()
+                .all(|request| !request.url.path().starts_with("/download/")),
+            "nothing was downloaded"
+        );
+        assert!(!version_dir(updater.update_dir(), &info.version).exists());
+        assert!(!updater.install_dir().join("what-is-this.exe").exists());
+        // `stage` enforces the same gate for callers that download directly.
+        assert!(matches!(
+            updater.stage(&info).await.unwrap_err(),
+            UpdateError::Config(_)
+        ));
     }
 
     #[test]

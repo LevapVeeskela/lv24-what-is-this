@@ -124,6 +124,7 @@ struct Session {
     stdin: ChildStdin,
     stdout: tokio::io::Lines<BufReader<ChildStdout>>,
     next_id: u64,
+    notifications: Vec<Value>,
 }
 
 /// Spawn `what-is-this-mcp --config <FILE>` with piped stdio.
@@ -149,6 +150,7 @@ async fn spawn(config: &Path, cwd: &Path) -> Session {
         stdin,
         stdout: BufReader::new(stdout).lines(),
         next_id: 0,
+        notifications: Vec::new(),
     }
 }
 
@@ -228,6 +230,7 @@ impl Session {
                 return value;
             }
             // Unsolicited notification: validated above, keep waiting.
+            self.notifications.push(value);
         }
     }
 
@@ -435,6 +438,7 @@ async fn mcp_lists_tools_and_previews_context() {
         "preview must never include file contents, got: {text}"
     );
     let summary: Value = serde_json::from_str(&text).expect("preview text must be a JSON summary");
+    assert_eq!(response["result"]["structuredContent"], summary);
     for key in [
         "roots",
         "files",
@@ -1004,6 +1008,11 @@ async fn mcp_tool_schemas_document_optional_params() {
         .and_then(Value::as_array)
         .expect("tools/list must carry tools");
     let ask = find_tool(tools, "wit_ask");
+    assert_eq!(ask["outputSchema"]["type"], "object");
+    assert_eq!(
+        ask["outputSchema"]["properties"]["context"]["properties"]["files"]["type"],
+        "array"
+    );
     assert!(
         ask["description"]
             .as_str()
@@ -1048,6 +1057,11 @@ async fn mcp_tool_schemas_document_optional_params() {
     );
 
     let preview = find_tool(tools, "wit_context_preview");
+    assert_eq!(preview["outputSchema"]["type"], "object");
+    assert_eq!(
+        preview["outputSchema"]["properties"]["roots"]["type"],
+        "array"
+    );
     let schema = &preview["inputSchema"];
     let required: Vec<&str> = schema["required"]
         .as_array()
@@ -1273,4 +1287,51 @@ async fn mcp_startup_errors_keep_stdout_protocol_only() {
         stderr.contains("unexpected argument"),
         "the argument error must be on stderr, got: {stderr:?}"
     );
+}
+
+#[tokio::test]
+async fn progress_is_token_scoped_monotonic_and_contains_no_private_data() {
+    let fixture = Fixture::empty_config();
+    let mut session = spawn(&fixture.config, fixture.cwd()).await;
+    handshake(&mut session).await;
+    let args = json!({"paths":[fixture.target.to_string_lossy()]});
+    let response = call(&mut session, "wit_context_preview", args.clone()).await;
+    assert!(!is_tool_error(&response));
+    assert!(
+        session
+            .notifications
+            .iter()
+            .all(|n| n["method"] != "notifications/progress")
+    );
+    session.notifications.clear();
+    let response = session.request("tools/call",Some(json!({
+        "name":"wit_context_preview","arguments":args,"_meta":{"progressToken":"fixture-progress"}
+    }))).await;
+    assert!(!is_tool_error(&response), "{response}");
+    let updates: Vec<_> = session
+        .notifications
+        .iter()
+        .filter(|n| n["method"] == "notifications/progress")
+        .collect();
+    assert_eq!(updates.len(), 2, "{updates:?}");
+    assert_eq!(updates[0]["params"]["progressToken"], "fixture-progress");
+    assert_eq!(updates[0]["params"]["progress"].as_f64(), Some(0.0));
+    assert_eq!(updates[1]["params"]["progress"].as_f64(), Some(1.0));
+    assert_eq!(updates[1]["params"]["total"].as_f64(), Some(1.0));
+    let serialized = serde_json::to_string(&updates).unwrap();
+    assert!(!serialized.contains(Fixture::MARKER));
+    assert!(!serialized.contains("a.txt"));
+    session.notifications.clear();
+    let response=session.request("tools/call",Some(json!({
+        "name":"wit_context_preview","arguments":{"paths":[]},"_meta":{"progressToken":"failed"}
+    }))).await;
+    assert!(is_tool_error(&response), "{response}");
+    let updates: Vec<_> = session
+        .notifications
+        .iter()
+        .filter(|n| n["method"] == "notifications/progress")
+        .collect();
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0]["params"]["progress"].as_f64(), Some(0.0));
+    session.close().await;
 }

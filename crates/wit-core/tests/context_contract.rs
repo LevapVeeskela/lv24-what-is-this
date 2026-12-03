@@ -490,3 +490,70 @@ fn secret_filename_table_is_classified_secret() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn special_files_are_listed_without_opening_them() {
+    use std::os::unix::net::UnixListener;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let socket = tmp.path().join("socket");
+    let _listener = UnixListener::bind(&socket).unwrap();
+    let cfg = test_config(&[]);
+    let direct = walk(std::slice::from_ref(&socket), &cfg).unwrap();
+    assert_eq!(direct.files.len(), 1);
+    assert_eq!(direct.files[0].status, WalkStatus::Unreadable);
+    let directory = walk(&[tmp.path().to_path_buf()], &cfg).unwrap();
+    assert_eq!(
+        by_relative(&directory, "socket").status,
+        WalkStatus::Unreadable
+    );
+}
+
+#[test]
+fn secret_names_are_case_insensitive_on_every_platform() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join(".ENV.PRODUCTION"), "TEST_VALUE").unwrap();
+    fs::write(tmp.path().join("private.PEM"), "TEST_VALUE").unwrap();
+    fs::create_dir(tmp.path().join(".SSH")).unwrap();
+    fs::write(tmp.path().join(".SSH").join("config"), "TEST_VALUE").unwrap();
+    let cfg = test_config(&[]);
+    let result = walk(&[tmp.path().to_path_buf()], &cfg).unwrap();
+    assert_eq!(
+        by_relative(&result, ".ENV.PRODUCTION").status,
+        WalkStatus::Secret
+    );
+    assert_eq!(
+        by_relative(&result, "private.PEM").status,
+        WalkStatus::Secret
+    );
+    assert_absent(&result, ".SSH/");
+}
+
+#[test]
+fn repeated_identical_roots_keep_manifest_but_not_duplicate_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("a.txt"), "hello").unwrap();
+    let root = tmp.path().to_path_buf();
+    let result = walk(&[root.clone(), root.clone()], &test_config(&[])).unwrap();
+    assert_eq!(result.roots, vec![root.clone(), root]);
+    assert_eq!(result.files.len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn followed_directory_alias_to_secret_tree_is_pruned() {
+    let tmp = tempfile::tempdir().unwrap();
+    let secret = tmp.path().join(".ssh");
+    fs::create_dir(&secret).unwrap();
+    fs::write(secret.join("private-config"), "TEST_VALUE").unwrap();
+    std::os::unix::fs::symlink(&secret, tmp.path().join("alias")).unwrap();
+    fs::write(tmp.path().join("safe.txt"), "safe").unwrap();
+    let cfg = ContextConfig {
+        follow_symlinks: true,
+        ..test_config(&[])
+    };
+    let result = walk(&[tmp.path().to_path_buf()], &cfg).unwrap();
+    assert_eq!(result.files.len(), 1);
+    assert_eq!(by_relative(&result, "safe.txt").status, WalkStatus::Text);
+}

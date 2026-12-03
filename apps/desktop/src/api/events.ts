@@ -15,6 +15,8 @@ export const APP_EVENTS = {
   chatReasoning: "chat://reasoning",
   chatDone: "chat://done",
   chatError: "chat://error",
+  updateAvailable: "update://available",
+  updateApplying: "update://applying",
 } as const;
 
 /** Chat stream event names, grouped for streaming consumers. */

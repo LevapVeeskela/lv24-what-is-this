@@ -9,6 +9,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[[bin]]
+name = "wit-update-helper"
+path = "src/bin/wit-update-helper.rs"
+
 [dependencies]
 base64.workspace = true
 directories.workspace = true

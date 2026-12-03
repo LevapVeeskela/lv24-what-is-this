@@ -1,9 +1,10 @@
 # Non-destructive verification of a per-user WhatIsThis install.
 #
-# Checks the NSIS layout contract (GUI/CLI/MCP/menu DLL/MSIX manifest), the
-# HKCU registry fallback verbs (label, icon, MultiSelectModel, command) and
-# the GUI-path app values, then runs `menu status`. READ-ONLY: nothing is
-# installed, written or uninstalled — safe to run next to a working dev menu.
+# Checks the NSIS layout contract (GUI/CLI/MCP/update helper/menu DLL/MSIX
+# manifest), the HKCU registry fallback verbs (label, icon, MultiSelectModel,
+# command) and the GUI-path app values, then runs `menu status`. READ-ONLY:
+# nothing is installed, written or uninstalled — safe to run next to a working
+# dev menu.
 #
 # The fallback verb target is `wit-menu-open.exe` (GUI subsystem, no console
 # flash) when the bundle ships it, otherwise the legacy `what-is-this.exe`
@@ -55,6 +56,7 @@ $expectedFiles = @(
   'WhatIsThis.exe',
   'what-is-this.exe',
   'what-is-this-mcp.exe',
+  'wit-update-helper.exe',
   'WhatIsThis.Menu.dll',
   'msix\AppxManifest.xml',
   'msix\Assets\Square44x44Logo.png',
@@ -106,7 +108,7 @@ function Test-ExpectedPe {
     return $false
   }
 }
-foreach ($name in @('WhatIsThis.exe', 'what-is-this.exe', 'what-is-this-mcp.exe', 'WhatIsThis.Menu.dll', 'wit-menu-open.exe')) {
+foreach ($name in @('WhatIsThis.exe', 'what-is-this.exe', 'what-is-this-mcp.exe', 'wit-update-helper.exe', 'WhatIsThis.Menu.dll', 'wit-menu-open.exe')) {
   $full = Join-Path $InstallDir $name
   if ($name -eq 'wit-menu-open.exe' -and -not (Test-Path -LiteralPath $full -PathType Leaf)) {
     continue # optional for legacy layouts, warned about above
