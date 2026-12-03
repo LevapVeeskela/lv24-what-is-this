@@ -1,7 +1,7 @@
 # Staged bundle resources (`src-tauri/resources/`)
 
 `tauri build` bundles the CLI, MCP server, update helper, menu launcher and
-menu DLL with the desktop app (app version 0.1.1 — the workspace `Cargo.toml`,
+menu DLL with the desktop app (app version 0.1.2 — the workspace `Cargo.toml`,
 `apps/desktop/package.json` and `tauri.conf.json` move together; the MSIX
 identity version `1.0.0.0` is separate). `tauri.conf.json`
 (`bundle.resources`) points at this directory so a clean clone configures and
