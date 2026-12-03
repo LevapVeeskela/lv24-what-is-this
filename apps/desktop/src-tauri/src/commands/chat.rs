@@ -83,6 +83,15 @@ pub struct SessionEpochDto {
     pub session: SessionInfo,
 }
 
+#[tauri::command]
+pub fn get_context_files(
+    state: State<'_, AppState>,
+    context_revision: String,
+    offset: usize,
+) -> Result<crate::state::ContextFilesPage, String> {
+    crate::state::context_files_page(&state, &context_revision, offset)
+}
+
 /// Start streaming an answer for `prompt` over the current session context.
 /// Replaces any in-flight stream.
 ///
@@ -457,6 +466,7 @@ mod tests {
                 total_bytes: 12,
                 estimated_tokens: 4,
                 truncated: false,
+                context_revision: Some("7".to_string()),
             },
         };
         let value = serde_json::to_value(&dto).expect("serializes");

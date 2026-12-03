@@ -7,6 +7,7 @@ import type { ProviderDto } from "../api/state";
 import { formatBytes, formatTokens, LARGE_CONTEXT_TOKENS } from "./ContextBar";
 import type { ContextSummary } from "./ContextBar";
 import type { Translate } from "./Header";
+import { ContextFiles } from "./ContextFiles";
 
 interface SidebarProps {
   t: Translate;
@@ -98,11 +99,17 @@ export function Sidebar({
               </button>
             </div>
             {expanded && (
-              <ul className="context-files">
-                {paths.map((p) => (
-                  <li key={p}>{p}</li>
-                ))}
-              </ul>
+              <div className="context-details">
+                <p className="context-line">{t("context.selectedRoots")}</p>
+                <ul className="context-files">
+                  {[...new Set(paths)].map((p) => (
+                    <li key={p} title={p}>{p}</li>
+                  ))}
+                </ul>
+                {summary.contextRevision != null && (
+                  <ContextFiles key={summary.contextRevision} t={t} revision={summary.contextRevision} />
+                )}
+              </div>
             )}
           </div>
         )}

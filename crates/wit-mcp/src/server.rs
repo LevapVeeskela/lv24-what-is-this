@@ -54,9 +54,7 @@ impl WitMcp {
         Parameters(_params): Parameters<ListProvidersParams>,
     ) -> Result<String, String> {
         let app = Arc::clone(&self.app);
-        tokio::task::spawn_blocking(move || tools::list_providers_tool(&app))
-            .await
-            .map_err(|err| format!("provider listing task failed: {err}"))?
+        tools::blocking_job(move || tools::list_providers_tool(&app)).await
     }
 
     /// List model ids for one provider (cache first, live fetch on miss).
@@ -81,9 +79,7 @@ impl WitMcp {
         Parameters(params): Parameters<PreviewParams>,
     ) -> Result<String, String> {
         let app = Arc::clone(&self.app);
-        tokio::task::spawn_blocking(move || tools::context_preview_tool(&app, params))
-            .await
-            .map_err(|err| format!("context preview task failed: {err}"))?
+        tools::blocking_job(move || tools::context_preview_tool(&app, params)).await
     }
 }
 

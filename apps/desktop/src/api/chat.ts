@@ -15,6 +15,28 @@ export interface SessionInfo {
   totalBytes: number;
   estimatedTokens: number;
   truncated: boolean;
+  contextRevision?: string | null;
+}
+
+export type ContextSkipReason = "binary" | "too_large" | "secret" | "ignored" |
+  "symlink" | "unreadable" | "budget" | "too_many_files";
+
+/** Matches the core's stable snake_case file-accounting contract. */
+export interface ContextFileDto {
+  path: string;
+  bytes: number;
+  included_bytes: number;
+  status: "included" | "truncated" | { skipped: ContextSkipReason };
+}
+
+export interface ContextFilesPage {
+  offset: number;
+  total: number;
+  files: ContextFileDto[];
+}
+
+export function getContextFiles(contextRevision: string, offset: number): Promise<ContextFilesPage> {
+  return invoke<ContextFilesPage>("get_context_files", { contextRevision, offset });
 }
 
 /** `prepare_session` response: the summary plus the backend session epoch

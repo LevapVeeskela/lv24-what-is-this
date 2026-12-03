@@ -9,6 +9,7 @@ export interface ContextSummary {
   totalBytes: number;
   estimatedTokens: number;
   truncated: boolean;
+  contextRevision?: string | null;
 }
 
 /** Estimated-context warning threshold (tokens). */

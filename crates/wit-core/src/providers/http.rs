@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use url::Url;
 
+use super::sse::{SseDecoder, SseEvent};
 use crate::VERSION;
 use crate::error::{Result, WitError};
 use crate::secrets::SecretString;
@@ -151,6 +152,50 @@ impl StreamBudget {
         }
         self.consumed += bytes;
         Ok(())
+    }
+}
+
+/// Read and decode SSE batches with identical body/event limits for every
+/// provider. The terminal batch may contain a final unterminated event.
+pub(crate) struct SseStream {
+    response: reqwest::Response,
+    decoder: SseDecoder,
+    budget: StreamBudget,
+    finished: bool,
+}
+
+impl SseStream {
+    pub(crate) fn new(response: reqwest::Response) -> Self {
+        Self {
+            response,
+            decoder: SseDecoder::default(),
+            budget: StreamBudget::new(MAX_STREAM_BODY_BYTES),
+            finished: false,
+        }
+    }
+
+    pub(crate) async fn next_batch(
+        &mut self,
+        key: Option<&SecretString>,
+    ) -> Result<Option<Vec<SseEvent>>> {
+        if self.finished {
+            return Ok(None);
+        }
+        match self
+            .response
+            .chunk()
+            .await
+            .map_err(|error| transport_error(error, key))?
+        {
+            Some(bytes) => {
+                self.budget.record(bytes.len())?;
+                Ok(Some(self.decoder.push(&bytes)?))
+            }
+            None => {
+                self.finished = true;
+                Ok(Some(self.decoder.finish()?))
+            }
+        }
     }
 }
 

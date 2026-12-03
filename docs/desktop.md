@@ -14,6 +14,10 @@ context, providers, Settings) and a centered conversation column.
   (levels reported by the selected model; Auto omits the hint), compact context chips
   (files, formatted bytes, ~tokens), locale.
 - Sidebar: brand, New chat, context summary + file list, provider switcher, Settings.
+  Expanding the context shows the selected roots and actual per-file accounting
+  (included, truncated or skipped with a localized reason and included/total bytes).
+  The metadata is loaded in pages of 100 by bundle revision; stale pages cannot
+  read or replace another selection, and file bodies never cross IPC.
   No chat history (no persistence). "Reduce context" halves the cap and restarts the session.
 - Composer: Enter sends, Shift+Enter newline; circular send/stop; IME-safe.
 - Markdown answers (`react-markdown` + GFM); raw HTML is not rendered; each code block has Copy.

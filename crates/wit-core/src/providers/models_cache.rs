@@ -6,7 +6,7 @@
 //! command.
 
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,10 @@ pub const MODELS_CACHE_VERSION: u32 = 1;
 
 /// Time-to-live of a cached model list, in seconds (24 hours).
 pub const MODELS_TTL_SECS: u64 = 86_400;
+
+/// Bound local cache reads and writes independently of the provider response
+/// cap; the cache can contain model lists from multiple providers.
+const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum tolerated clock skew for cache timestamps, in seconds.
 ///
@@ -89,7 +93,10 @@ pub async fn list_models_cached(
     now_unix: u64,
     force: bool,
 ) -> Result<(Vec<ModelInfo>, bool)> {
-    let cached = load_cache(cache_path);
+    let path = cache_path.to_path_buf();
+    let cached = tokio::task::spawn_blocking(move || load_cache(&path))
+        .await
+        .unwrap_or_default();
     let stale = cached.providers.get(provider_id).cloned();
     if !force
         && let Some(entry) = &stale
@@ -114,22 +121,25 @@ pub async fn list_models_cached(
                 .filter(|(_, efforts)| !efforts.is_empty())
                 .map(|(id, efforts)| (id.clone(), efforts.clone()))
                 .collect();
-            let mut file = cached;
-            file.version = MODELS_CACHE_VERSION;
-            file.providers.insert(
-                provider_id.to_string(),
-                CachedModels {
-                    fetched_at_unix: now_unix,
-                    models: ids,
-                    reasoning_efforts,
-                },
-            );
-            if let Err(error) = store_cache(cache_path, &file) {
-                tracing::warn!(
+            let entry = CachedModels {
+                fetched_at_unix: now_unix,
+                models: ids,
+                reasoning_efforts,
+            };
+            let path = cache_path.to_path_buf();
+            let id = provider_id.to_string();
+            let result = tokio::task::spawn_blocking(move || update_cache(&path, id, entry)).await;
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::warn!(
                     path = %cache_path.display(),
                     %error,
                     "model-list cache write failed; returning fresh models anyway"
-                );
+                ),
+                Err(error) => tracing::warn!(
+                    %error,
+                    "model-list cache task failed; returning fresh models anyway"
+                ),
             }
             Ok((
                 by_id
@@ -195,7 +205,27 @@ fn to_model_infos(entry: &CachedModels) -> Vec<ModelInfo> {
 /// tolerantly and always rewritten as [`MODELS_CACHE_VERSION`] on the next
 /// successful fetch. Only structurally unreadable JSON falls back to empty.
 fn load_cache(path: &Path) -> ModelsCacheFile {
-    let raw = match std::fs::read(path) {
+    let read = || -> std::io::Result<Vec<u8>> {
+        let metadata = std::fs::metadata(path)?;
+        if !metadata.is_file() || metadata.len() > MAX_CACHE_BYTES as u64 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid model-list cache size or type",
+            ));
+        }
+        let mut raw = Vec::new();
+        std::fs::File::open(path)?
+            .take(MAX_CACHE_BYTES as u64 + 1)
+            .read_to_end(&mut raw)?;
+        if raw.len() > MAX_CACHE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "model-list cache exceeded size cap",
+            ));
+        }
+        Ok(raw)
+    };
+    let raw = match read() {
         Ok(raw) => raw,
         // A missing file is the normal cold-start case: stay silent.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -223,10 +253,46 @@ fn load_cache(path: &Path) -> ModelsCacheFile {
     }
 }
 
+/// Serialize the read-modify-write transaction across processes and threads.
+/// Do not hold the lock across HTTP calls. Re-read after acquiring it so
+/// a concurrent refresh of another provider cannot be overwritten.
+fn update_cache(path: &Path, id: String, entry: CachedModels) -> Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut lock_path = path.as_os_str().to_os_string();
+    lock_path.push(".lock");
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)?;
+    lock.lock()?;
+    let mut file = load_cache(path);
+    file.version = MODELS_CACHE_VERSION;
+    // An older in-flight refresh must not replace a newer snapshot.
+    if file.providers.get(&id).is_none_or(|current| {
+        current.fetched_at_unix <= entry.fetched_at_unix
+            || current.fetched_at_unix > entry.fetched_at_unix.saturating_add(MAX_FUTURE_SKEW_SECS)
+    }) {
+        file.providers.insert(id, entry);
+        store_cache(path, &file)?;
+    }
+    Ok(())
+}
+
 /// Write the cache file atomically: a temp file in the target directory is
 /// renamed over the destination. Creates the parent directory as needed.
 fn store_cache(path: &Path, file: &ModelsCacheFile) -> Result<()> {
     let raw = serde_json::to_string_pretty(file)?;
+    if raw.len() > MAX_CACHE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "model-list cache exceeded size cap",
+        )
+        .into());
+    }
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
     if let Some(dir) = parent {
         std::fs::create_dir_all(dir)?;

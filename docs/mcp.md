@@ -50,6 +50,11 @@ writes nothing to stdout and exits `1` for argument, config, startup, serve and
 transport failures. Exit `4` is the CLI class for a failed server/provider
 transport, not a claim that a provider call was made.
 
+Blocking filesystem traversal, context assembly and keychain work share four
+worker permits per MCP process. A cancelled call retains its permit until any
+already-started blocking operation finishes; provider HTTP streams do not hold
+these permits and are cancelled when their consumer is dropped.
+
 Config validation happens once at startup; there is no config or key mutation through
 MCP in v1. Keys are resolved in memory only to call the provider; tools expose key
 *presence* (`has_key`), never values.

@@ -13,7 +13,7 @@ use std::collections::HashSet;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
-use globset::{Glob, GlobSet, GlobSetBuilder};
+use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 
 use crate::{ContextConfig, Result, WitError};
 
@@ -158,7 +158,13 @@ pub fn walk(paths: &[PathBuf], cfg: &ContextConfig) -> Result<WalkResult> {
     let secrets = build_secret_matcher()?;
 
     let mut files: Vec<WalkedFile> = Vec::new();
+    let mut seen_roots = HashSet::with_capacity(paths.len());
     for root in paths {
+        // Preserve the selection manifest, but never traverse the exact
+        // same spelling twice. Nested/aliased roots retain their semantics.
+        if !seen_roots.insert(root) {
+            continue;
+        }
         if is_symlink(root) && !cfg.follow_symlinks {
             let absolute = absolutize(root);
             let relative = file_name(root);
@@ -280,7 +286,10 @@ fn walk_dir(
             if matches(&filter_extra, &name, &relative) {
                 return false;
             }
-            if skip_secrets && matches(&filter_secrets, &name, &relative) {
+            if skip_secrets
+                && (matches(&filter_secrets, &name, &relative)
+                    || (follow && secret_root(path, &filter_secrets)))
+            {
                 return false;
             }
             true
@@ -431,8 +440,19 @@ fn build_matcher(patterns: &[String]) -> Result<GlobSet> {
 
 /// Build the fixed secret-name matcher.
 pub(super) fn build_secret_matcher() -> Result<GlobSet> {
-    let patterns: Vec<String> = SECRET_GLOBS.iter().map(ToString::to_string).collect();
-    build_matcher(&patterns)
+    // Secret-name protection should not depend on the case sensitivity of
+    // the current filesystem (e.g. .ENV on Windows).
+    let mut builder = GlobSetBuilder::new();
+    for pattern in SECRET_GLOBS {
+        let glob = GlobBuilder::new(pattern)
+            .case_insensitive(true)
+            .build()
+            .map_err(|err| WitError::Context(format!("invalid secret pattern: {err}")))?;
+        builder.add(glob);
+    }
+    builder
+        .build()
+        .map_err(|err| WitError::Context(format!("failed to build secret matcher: {err}")))
 }
 
 /// True when `name` or `relative` matches the set.
@@ -475,9 +495,17 @@ fn absolutize(path: &Path) -> PathBuf {
 
 /// Read at most the first 8192 bytes; true when a NUL byte is present.
 fn head_contains_nul(file: std::fs::File) -> std::io::Result<bool> {
-    let mut head = Vec::new();
-    file.take(SNIFF_LEN as u64).read_to_end(&mut head)?;
-    Ok(head.contains(&0))
+    let mut reader = file.take(SNIFF_LEN as u64);
+    let mut buffer = [0_u8; SNIFF_LEN];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => return Ok(false),
+            Ok(n) if buffer[..n].contains(&0) => return Ok(true),
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 /// Canonical target used to deduplicate regular and followed entries.

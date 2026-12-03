@@ -274,6 +274,37 @@ select {
   color: var(--text-secondary);
 }
 
+.context-details {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.context-accounting {
+  list-style: none;
+  padding-left: 0;
+}
+
+.context-accounting li {
+  padding: 4px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.context-file-path,
+.context-file-status {
+  display: block;
+  overflow-wrap: anywhere;
+  word-break: normal;
+}
+
+.context-file-path {
+  color: var(--text);
+}
+
+.context-file-status {
+  font-size: 0.72rem;
+}
+
 .context-actions {
   display: flex;
   flex-wrap: wrap;

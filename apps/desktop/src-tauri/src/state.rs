@@ -59,6 +59,9 @@ pub struct SessionInfo {
     pub total_bytes: usize,
     pub estimated_tokens: usize,
     pub truncated: bool,
+    /// Identifies the assembled bundle, independent of chat-turn epochs.
+    #[serde(default)]
+    pub context_revision: Option<String>,
 }
 
 /// Secret-free provider summary for the webview.
@@ -92,6 +95,51 @@ pub struct ContextSummaryDto {
     pub file_count: usize,
     pub total_bytes: usize,
     pub estimated_tokens: usize,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub context_revision: Option<String>,
+}
+
+/// One bounded page of secret-free per-file accounting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextFilesPage {
+    pub offset: usize,
+    pub total: usize,
+    pub files: Vec<wit_core::ContextFile>,
+}
+
+const CONTEXT_PAGE_SIZE: usize = 100;
+
+/// Read the immutable accounting of the exact prepared bundle. A stale
+/// WebView request must not read the newly selected bundle's metadata.
+pub fn context_files_page(
+    state: &AppState,
+    revision: &str,
+    offset: usize,
+) -> Result<ContextFilesPage, String> {
+    let inner = state.lock()?;
+    if inner
+        .session_summary
+        .as_ref()
+        .and_then(|info| info.context_revision.as_deref())
+        != Some(revision)
+    {
+        return Err("context selection changed; reload file details".to_string());
+    }
+    let (_, bundle) = inner
+        .session_bundle
+        .as_ref()
+        .ok_or_else(|| "no prepared context".to_string())?;
+    let total = bundle.files.len();
+    let offset = offset.min(total);
+    let end = offset.saturating_add(CONTEXT_PAGE_SIZE).min(total);
+    Ok(ContextFilesPage {
+        offset,
+        total,
+        files: bundle.files[offset..end].to_vec(),
+    })
 }
 
 /// Secret-free menu status for the webview.
@@ -743,11 +791,15 @@ pub fn snapshot(state: &AppState) -> Result<AppStateDto, String> {
             file_count: data.session_paths.len(),
             total_bytes: 0,
             estimated_tokens: 0,
+            truncated: false,
+            context_revision: None,
         },
         |summary| ContextSummaryDto {
             file_count: summary.files,
             total_bytes: summary.total_bytes,
             estimated_tokens: summary.estimated_tokens,
+            truncated: summary.truncated,
+            context_revision: summary.context_revision,
         },
     );
     let user_config = UserConfigDto {
@@ -1151,6 +1203,7 @@ fn assemble_for(
         total_bytes: bundle.total_bytes,
         estimated_tokens: bundle.estimated_tokens,
         truncated: bundle.truncated,
+        context_revision: None,
     };
     Ok((bundle, info))
 }
@@ -1291,7 +1344,8 @@ pub fn prepare_session(
     let stored_ref = stored.as_ref().map(|(p, m)| (p.as_str(), m.as_str()));
     let (provider_id, model_id) =
         resolve_session_selection(&config, provider.as_deref(), model.as_deref(), stored_ref)?;
-    let (bundle, info) = assemble_for(&config, &paths, &provider_id, &model_id)?;
+    let (bundle, mut info) = assemble_for(&config, &paths, &provider_id, &model_id)?;
+    info.context_revision = Some(epoch.to_string());
     if !store_prepared_session(
         state,
         epoch,
@@ -1346,6 +1400,7 @@ pub fn set_session_provider(
             total_bytes: 0,
             estimated_tokens: 0,
             truncated: false,
+            context_revision: None,
         };
         let Some(mut inner) = lock_current_session(state, epoch, &session_paths)? else {
             return Err(STALE_SELECTION_MESSAGE.to_string());
@@ -1359,7 +1414,8 @@ pub fn set_session_provider(
             info,
         });
     }
-    let (bundle, info) = assemble_for(&config, &session_paths, &provider_id, &model_id)?;
+    let (bundle, mut info) = assemble_for(&config, &session_paths, &provider_id, &model_id)?;
+    info.context_revision = Some(epoch.to_string());
     let Some(mut inner) = lock_current_session(state, epoch, &session_paths)? else {
         return Err(STALE_SELECTION_MESSAGE.to_string());
     };
@@ -1422,7 +1478,8 @@ pub fn ensure_session_bundle(
     if let Some(bundle) = reuse {
         return Ok((config, bundle, provider_id, model_id));
     }
-    let (bundle, info) = assemble_for(&config, &session_paths, &provider_id, &model_id)?;
+    let (bundle, mut info) = assemble_for(&config, &session_paths, &provider_id, &model_id)?;
+    info.context_revision = Some(epoch.to_string());
     let Some(mut inner) = lock_current_session(state, epoch, &session_paths)? else {
         return Err(STALE_SELECTION_MESSAGE.to_string());
     };
@@ -1783,6 +1840,37 @@ mod tests {
         assert_eq!(dto.session_provider.as_deref(), Some("a"));
         assert_eq!(dto.session_model.as_deref(), Some("model-a"));
         assert_eq!(dto.session_paths.len(), 1);
+    }
+
+    #[test]
+    fn context_details_are_bounded_secret_free_and_revision_scoped() {
+        let (state, _dir) = test_state(two_provider_config());
+        let work = tempfile::tempdir().unwrap();
+        for index in 0..105 {
+            std::fs::write(work.path().join(format!("f{index:03}.txt")), "FIXTURE_BODY").unwrap();
+        }
+        std::fs::write(work.path().join(".env"), "PRIVATE_FIXTURE_BODY").unwrap();
+        let prepared = prepare_paths(&state, vec![work.path().to_path_buf()], None, None).unwrap();
+        let revision = prepared.info.context_revision.unwrap();
+        let first = context_files_page(&state, &revision, 0).unwrap();
+        let second = context_files_page(&state, &revision, 100).unwrap();
+        assert_eq!(first.total, 106);
+        assert_eq!(first.files.len(), 100);
+        assert_eq!(second.files.len(), 6);
+        assert_eq!(
+            first.files[0].status,
+            wit_core::ContextFileStatus::Skipped(wit_core::SkipReason::Secret)
+        );
+        let serialized = serde_json::to_string(&first).unwrap();
+        assert!(!serialized.contains("FIXTURE_BODY"));
+        assert!(!serialized.contains(&work.path().to_string_lossy().replace('\\', "\\\\")));
+        // Starting a turn over the same bundle does not invalidate the page.
+        let epoch = reserve_session_epoch(&state).unwrap();
+        ensure_session_bundle(&state, epoch, None, None).unwrap();
+        assert_eq!(context_files_page(&state, &revision, 0).unwrap(), first);
+        // Replacing the selection invalidates the previous page immediately.
+        replace_session(&state, vec![]).unwrap();
+        assert!(context_files_page(&state, &revision, 0).is_err());
     }
 
     #[test]

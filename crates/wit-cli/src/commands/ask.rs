@@ -48,8 +48,7 @@ pub async fn run(
         return Err(common::missing_key_error(&provider_id));
     }
 
-    let selections: Vec<PathBuf> = paths.to_vec();
-    let walked = walk(&selections, &loaded.config.context)?;
+    let walked = walk(paths, &loaded.config.context)?;
     let bundle = assemble(
         &walked,
         &loaded.config.context,

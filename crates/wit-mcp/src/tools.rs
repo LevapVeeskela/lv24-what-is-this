@@ -56,7 +56,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use schemars::JsonSchema;
 use serde::Deserialize;
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use wit_core::{
     ApiKeySource, ChatEvent, ChatRequest, Config, ContextBundle, KEYRING_SERVICE, KeyringStore,
     ProviderClient, ProviderConfig, ProviderKind, SecretStore, SecretString, Usage, WalkResult,
@@ -86,6 +86,28 @@ const MAX_SELECTED_PATH_LEN: usize = wit_contract::request::MAX_PATH_LEN;
 /// already fails a silent stream; this outer limit also bounds a provider
 /// that keeps trickling bytes without ever finishing.
 const STREAM_TOTAL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// Limit CPU/filesystem/keychain work independently of network streams.
+const MAX_BLOCKING_JOBS: usize = 4;
+static BLOCKING_JOBS: Semaphore = Semaphore::const_new(MAX_BLOCKING_JOBS);
+
+/// A cancelled call may not interrupt a blocking filesystem syscall.
+/// Transfer the permit to the blocking closure so cancellation cannot
+/// release capacity before the actual work has finished.
+pub(crate) async fn blocking_job<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let permit = BLOCKING_JOBS
+        .acquire()
+        .await
+        .map_err(|_| "blocking job scheduler closed".to_string())?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await
+    .map_err(|err| format!("blocking job failed: {err}"))?
+}
 
 /// Env var disabling OS-keychain access: a test/CI seam shared with `wit-cli`.
 ///
@@ -159,45 +181,45 @@ pub struct PreviewParams {
 /// and concatenate the answer. Returns `{answer, provider, model, usage,
 /// context}` where `context` is a summary, never file contents.
 pub async fn ask_tool(app: &AppContext, params: AskParams) -> Result<String, String> {
-    // Validate the selection before provider resolution: a bad path is an
-    // input error regardless of how the provider is configured.
-    let selections = validate_selected_paths(&params.paths)?;
-    let config = &app.config;
-    let (provider_id, pcfg) = match params.provider.as_deref() {
-        Some(id) => lookup_provider(config, id),
-        None => resolve_provider(config),
-    }
-    .map_err(|err| err.to_string())?;
-    let model = params.model.unwrap_or_else(|| pcfg.model.clone());
-
-    let key = match resolve_key(&pcfg, &provider_id) {
-        Ok(key) => key,
-        Err(_) if is_local_provider(&pcfg) => None,
-        Err(err) => {
+    let config = app.config.clone();
+    let question = params.question;
+    // Validate and resolve inputs in the same bounded blocking job as the
+    // filesystem walk, so OS keychain and metadata calls cannot block an
+    // async worker. Selection errors still precede provider resolution.
+    let (provider_id, pcfg, model, key, bundle) = blocking_job(move || {
+        let selections = validate_selected_paths(&params.paths)?;
+        let (provider_id, pcfg) = match params.provider.as_deref() {
+            Some(id) => lookup_provider(&config, id),
+            None => resolve_provider(&config),
+        }
+        .map_err(|err| err.to_string())?;
+        let model = params.model.unwrap_or_else(|| pcfg.model.clone());
+        let key = match resolve_key(&pcfg, &provider_id) {
+            Ok(key) => key,
+            Err(_) if is_local_provider(&pcfg) => None,
+            Err(err) => {
+                return Err(format!(
+                    "{err}; store the key with `what-is-this setup` or use an `env:NAME` key source"
+                ));
+            }
+        };
+        if key.is_none() && !is_local_provider(&pcfg) {
             return Err(format!(
-                "{err}; store the key with `what-is-this setup` or use an `env:NAME` key source"
+                "no API key for provider {provider_id:?}; store one with `what-is-this setup`"
             ));
         }
-    };
-    if key.is_none() && !is_local_provider(&pcfg) {
-        return Err(format!(
-            "no API key for provider {provider_id:?}; store one with `what-is-this setup`"
-        ));
-    }
-
-    // Filesystem traversal and prompt assembly are blocking work; do not
-    // occupy an async runtime worker while another MCP call needs it.
-    let context = config.context.clone();
-    let context_window = pcfg.context_window;
-    let max_output_tokens = pcfg.max_output_tokens;
-    let bundle = tokio::task::spawn_blocking(move || {
-        let walked = walk(&selections, &context).map_err(|err| err.to_string())?;
-        assemble(&walked, &context, context_window, max_output_tokens)
-            .map_err(|err| err.to_string())
+        let walked = walk(&selections, &config.context).map_err(|err| err.to_string())?;
+        let bundle = assemble(
+            &walked,
+            &config.context,
+            pcfg.context_window,
+            pcfg.max_output_tokens,
+        )
+        .map_err(|err| err.to_string())?;
+        Ok((provider_id, pcfg, model, key, bundle))
     })
-    .await
-    .map_err(|err| format!("context assembly task failed: {err}"))??;
-    let messages = build_messages(&bundle, &params.question);
+    .await?;
+    let messages = build_messages(&bundle, &question);
     let client = ProviderClient::build(&pcfg, key).map_err(|err| err.to_string())?;
     let req = ChatRequest {
         model: model.clone(),
@@ -257,7 +279,11 @@ pub async fn list_models_tool(
         lookup_provider(&app.config, &params.provider).map_err(|err| err.to_string())?;
     // Lenient: a broken keychain must not hard-fail the listing; the fetch
     // then proceeds without a key and any failure is a tool error.
-    let key = resolve_key(&cfg, &id).unwrap_or(None);
+    let key = {
+        let cfg = cfg.clone();
+        let id = id.clone();
+        blocking_job(move || Ok(resolve_key(&cfg, &id).unwrap_or(None))).await?
+    };
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
@@ -366,21 +392,9 @@ fn has_key(cfg: &ProviderConfig, provider_id: &str) -> bool {
     }
 }
 
-/// True for self-hosted providers: a loopback base-url host needs no API key.
-/// Mirrors the `wit-cli` check.
+/// Use the same locality policy as CLI, desktop and the menu cache.
 fn is_local_provider(cfg: &ProviderConfig) -> bool {
-    let url = cfg.base_url.trim().to_ascii_lowercase();
-    let Some((_, rest)) = url.split_once("://") else {
-        return false;
-    };
-    let authority = rest.split('/').next().unwrap_or("");
-    let authority = authority.split('@').next_back().unwrap_or("");
-    let host = if let Some(after_bracket) = authority.strip_prefix('[') {
-        after_bracket.split(']').next().unwrap_or("")
-    } else {
-        authority.split(':').next().unwrap_or("")
-    };
-    matches!(host, "localhost" | "127.0.0.1" | "::1")
+    wit_core::is_local_provider(cfg)
 }
 
 /// Adapter kind as configured (`openai_compat`, `anthropic`, `gemini`).
@@ -750,6 +764,43 @@ fn describe_duration(limit: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn blocking_jobs_are_bounded_under_concurrent_load() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..12 {
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            tasks.spawn(async move {
+                blocking_job(move || {
+                    let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(current, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(20));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    Ok(())
+                })
+                .await
+            });
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut completed = 0;
+            while let Some(result) = tasks.join_next().await {
+                result.unwrap().unwrap();
+                completed += 1;
+            }
+            assert_eq!(completed, 12);
+        })
+        .await
+        .unwrap();
+        assert!(peak.load(Ordering::SeqCst) <= MAX_BLOCKING_JOBS);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+    }
 
     #[test]
     fn absorb_drops_reasoning_and_keeps_answer_and_usage() {

@@ -109,6 +109,7 @@ function summaryFromSession(info: SessionInfo): ContextSummary {
     totalBytes: info.totalBytes,
     estimatedTokens: info.estimatedTokens,
     truncated: info.truncated,
+    contextRevision: info.contextRevision,
   };
 }
 
@@ -378,7 +379,8 @@ export function App() {
             files: dto.contextSummary.fileCount,
             totalBytes: dto.contextSummary.totalBytes,
             estimatedTokens: dto.contextSummary.estimatedTokens,
-            truncated: false,
+            truncated: dto.contextSummary.truncated ?? false,
+            contextRevision: dto.contextSummary.contextRevision,
           });
         }
       })

@@ -577,3 +577,51 @@ async fn old_cache_without_reasoning_efforts_map_still_loads() {
         "missing levels fall back to known_reasoning_efforts"
     );
 }
+
+#[tokio::test]
+async fn simultaneous_refreshes_preserve_all_provider_entries() {
+    use std::time::Duration;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(100))
+                .set_body_json(models_body(&["fresh"])),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = seed_cache(&dir, "existing", 100, &["existing-model"]);
+    let cfg = mock_cfg(&server);
+    let (first, second) = tokio::join!(
+        list_models_cached(&cfg, "first", None, &path, NOW, true),
+        list_models_cached(&cfg, "second", None, &path, NOW, true),
+    );
+    assert!(!first.unwrap().1);
+    assert!(!second.unwrap().1);
+    let file = read_cache(&path);
+    assert_eq!(file.providers.len(), 3);
+    for id in ["existing", "first", "second"] {
+        assert!(file.providers.contains_key(id), "missing {id}");
+    }
+}
+
+#[tokio::test]
+async fn oversized_cache_is_ignored_and_replaced_on_success() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("models.json");
+    let file = std::fs::File::create(&path).unwrap();
+    file.set_len(17 * 1024 * 1024).unwrap();
+    drop(file);
+    let server = MockServer::start().await;
+    mock_models_ok(&server, &["fresh"]).await;
+    let (models, from_cache) =
+        list_models_cached(&mock_cfg(&server), PROVIDER_ID, None, &path, NOW, false)
+            .await
+            .unwrap();
+    assert!(!from_cache);
+    assert_eq!(ids_of(&models), vec!["fresh"]);
+    assert!(std::fs::metadata(&path).unwrap().len() < 4096);
+}

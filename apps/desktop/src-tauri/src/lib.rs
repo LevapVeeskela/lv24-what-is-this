@@ -213,6 +213,7 @@ pub fn run() {
             commands::chat::chat_cancel,
             commands::chat::new_chat,
             commands::chat::prepare_session,
+            commands::chat::get_context_files,
             commands::chat::set_session_provider,
             commands::turn::chat_pop_turn,
             commands::providers::preview_models,

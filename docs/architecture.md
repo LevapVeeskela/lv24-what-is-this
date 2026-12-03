@@ -32,10 +32,10 @@ CLI + GUI ──► wit-update (signed release.json, staging, apply/rollback, sh
 ```
 
 `wit-core` owns the logic; `wit-cli` and `wit-mcp` are clients over it. Both currently
-carry small policy wrappers (provider selection, key-state mapping, loopback detection,
-stream collection) that are duplicated between `wit-cli::commands::common` and
+carry small policy wrappers (provider selection, key-state mapping, stream collection)
+that are duplicated between `wit-cli::commands::common` and
 `wit-mcp::tools`; they must be hoisted into `wit-core` before the desktop client
-becomes a third copy. `#![forbid(unsafe_code)]` holds workspace-wide.
+becomes a third copy. Loopback detection and SSE transport are already shared. `#![forbid(unsafe_code)]` holds workspace-wide.
 
 ## Config and secrets
 

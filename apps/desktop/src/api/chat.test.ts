@@ -7,6 +7,7 @@ import { mockIPC } from "@tauri-apps/api/mocks";
 import {
   cancelChat,
   effortOptionsFor,
+  getContextFiles,
   keepEffort,
   popTurn,
   prepareSession,
@@ -27,6 +28,11 @@ beforeEach(() => {
 });
 
 describe("chat invoke keys", () => {
+  it("requests a bounded context page with the exact bundle revision", async () => {
+    await getContextFiles("17", 100);
+    expect(lastCall).toEqual({ cmd: "get_context_files", args: { contextRevision: "17", offset: 100 } });
+  });
+
   it("sends camelCase requestId for chat_start", async () => {
     await startChat("r1", "hello", "openai", "gpt-4o");
     expect(lastCall?.cmd).toBe("chat_start");

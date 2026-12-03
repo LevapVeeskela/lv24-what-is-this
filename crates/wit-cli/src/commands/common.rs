@@ -79,9 +79,28 @@ pub fn load_config(cli: &Cli) -> wit_core::Result<(AppPaths, LoadedConfig)> {
 /// inaccessible one get distinct messages: `NotFound` is "does not exist",
 /// every other I/O failure is "cannot access path …: <os error>".
 pub fn validate_selections(paths: &[PathBuf]) -> wit_core::Result<()> {
+    use wit_contract::request::{MAX_PATH_LEN, MAX_REQUEST_PATHS};
+
+    if paths.is_empty() || paths.len() > MAX_REQUEST_PATHS {
+        return Err(WitError::Config(format!(
+            "select between 1 and {MAX_REQUEST_PATHS} paths"
+        )));
+    }
     for path in paths {
-        if let Err(err) = std::fs::symlink_metadata(path) {
-            return Err(selection_error(path, &err));
+        let bytes = path.as_os_str().as_encoded_bytes();
+        if bytes.is_empty() || bytes.len() > MAX_PATH_LEN || bytes.contains(&0) {
+            return Err(WitError::Config(format!(
+                "path must be nonempty, NUL-free and at most {MAX_PATH_LEN} bytes"
+            )));
+        }
+        let metadata =
+            std::fs::symlink_metadata(path).map_err(|err| selection_error(path, &err))?;
+        let kind = metadata.file_type();
+        if !(kind.is_file() || kind.is_dir() || kind.is_symlink()) {
+            return Err(WitError::Config(format!(
+                "path is not a file or directory: {}",
+                path_on_one_line(path)
+            )));
         }
     }
     Ok(())
@@ -90,9 +109,12 @@ pub fn validate_selections(paths: &[PathBuf]) -> wit_core::Result<()> {
 /// Map a failed selection stat to a config error with a precise message.
 fn selection_error(path: &Path, err: &std::io::Error) -> WitError {
     if err.kind() == std::io::ErrorKind::NotFound {
-        WitError::Config(format!("path does not exist: {}", path.display()))
+        WitError::Config(format!("path does not exist: {}", path_on_one_line(path)))
     } else {
-        WitError::Config(format!("cannot access path {}: {err}", path.display()))
+        WitError::Config(format!(
+            "cannot access path {}: {err}",
+            path_on_one_line(path)
+        ))
     }
 }
 
@@ -487,6 +509,23 @@ mod tests {
             path_on_one_line(Path::new("plain/path.toml")),
             "plain/path.toml"
         );
+    }
+
+    #[test]
+    fn selection_limits_and_diagnostics_match_launch_contract() {
+        use wit_contract::request::{MAX_PATH_LEN, MAX_REQUEST_PATHS};
+        assert!(validate_selections(&[]).is_err());
+        assert!(validate_selections(&vec![PathBuf::from("x"); MAX_REQUEST_PATHS + 1]).is_err());
+        assert!(validate_selections(&[PathBuf::from("x".repeat(MAX_PATH_LEN + 1))]).is_err());
+        assert!(validate_selections(&[PathBuf::from("bad\0path")]).is_err());
+        let error = selection_error(
+            Path::new("bad\npath\x1b[31m"),
+            &std::io::Error::from(std::io::ErrorKind::NotFound),
+        )
+        .to_string();
+        assert!(!error.contains('\n'));
+        assert!(!error.contains('\x1b'));
+        assert!(error.contains(r"\n"));
     }
 
     #[test]
