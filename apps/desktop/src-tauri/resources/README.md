@@ -1,24 +1,19 @@
-# Staged bundle resources (`src-tauri/resources/`)
+# Staged NSIS resources
 
-`tauri build` bundles the CLI, MCP server, update helper, menu launcher and
-menu DLL with the desktop app (app version 0.1.2 — the workspace `Cargo.toml`,
-`apps/desktop/package.json` and `tauri.conf.json` move together; the MSIX
-identity version `1.0.0.0` is separate). `tauri.conf.json`
-(`bundle.resources`) points at this directory so a clean clone configures and
-tests without prebuilt artifacts:
+Cargo never creates or copies executable placeholders. The base Tauri config
+has no executable payload mapping and bundling is disabled. Tauri's build
+script otherwise copies resources into the Cargo target directory, which
+can replace actual CLI/MCP binaries on a clean build.
 
-- `cargo test` / `cargo build` / `cargo clippy`: `build.rs` copies real
-  release binaries here when they exist, otherwise leaves empty placeholder
-  files (tauri-build only checks existence at compile time). Placeholders
-  print a build-script warning and are never bundled — see below.
-- `tauri build` (NSIS bundle/installer): `beforeBuildCommand` runs
-  `pnpm bundle:resources` (`apps/desktop/scripts/prepare-resources.mjs`),
-  which **fails loudly** when a release binary is missing. Build them first:
+Build the real x64 binaries first:
 
-  ```powershell
-  cargo build --release -p wit-cli -p wit-mcp -p wit-menu -p wit-update
-  pnpm --filter what-is-this-desktop tauri build
-  ```
+    cargo build --release -p wit-cli -p wit-mcp -p wit-menu -p wit-update
+    pnpm --filter what-is-this-desktop bundle:windows
+
+The script builds the production GUI without bundling, then applies
+tauri.bundle.conf.json only to the NSIS bundler. Its beforeBundleCommand
+validates every source PE and stages it here. Missing or empty resources
+fail before the bundle is produced.
 
 Staged files and their sources (`target/release/`):
 

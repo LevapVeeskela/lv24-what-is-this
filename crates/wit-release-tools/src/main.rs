@@ -16,9 +16,7 @@ use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use clap::{Parser, Subcommand};
 use ed25519_dalek::SigningKey;
-use wit_update::manifest::{
-    ReleaseAsset, ReleaseManifest, is_valid_sha256, sign_manifest, verify_signature,
-};
+use wit_update::manifest::{ReleaseAsset, ReleaseManifest, is_valid_sha256, sign_manifest};
 use wit_update::{AssetKind, Channel, TrustedKeys};
 
 /// Maintainer commands for signed releases.
@@ -75,8 +73,16 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         signature: PathBuf,
         /// Trusted public key (base64, repeatable).
-        #[arg(long, value_name = "KEY", required = true)]
+        #[arg(
+            long,
+            value_name = "KEY",
+            required_unless_present = "embedded",
+            conflicts_with = "embedded"
+        )]
         key: Vec<String>,
+        /// Verify against the trust root actually compiled into the updater.
+        #[arg(long)]
+        embedded: bool,
     },
     /// Build a release.json from already uploaded asset URLs.
     Manifest {
@@ -116,7 +122,8 @@ fn main() -> Result<()> {
             manifest,
             signature,
             key,
-        } => verify(&manifest, &signature, &key),
+            embedded,
+        } => verify(&manifest, &signature, &key, embedded),
         Command::Manifest {
             version,
             channel,
@@ -246,13 +253,18 @@ fn sign(
     Ok(())
 }
 
-fn verify(manifest: &Path, signature: &Path, keys: &[String]) -> Result<()> {
+fn verify(manifest: &Path, signature: &Path, keys: &[String], embedded: bool) -> Result<()> {
     let manifest_bytes =
         fs::read(manifest).with_context(|| format!("read {}", manifest.display()))?;
     let signature =
         fs::read_to_string(signature).with_context(|| format!("read {}", signature.display()))?;
-    let trusted = TrustedKeys::from_base64(keys).map_err(|err| anyhow::anyhow!("{err}"))?;
-    verify_signature(&manifest_bytes, &signature, &trusted)
+    let trusted = if embedded {
+        TrustedKeys::embedded()
+    } else {
+        TrustedKeys::from_base64(keys)
+    }
+    .map_err(|err| anyhow::anyhow!("{err}"))?;
+    ReleaseManifest::verify_and_parse(&manifest_bytes, &signature, &trusted)
         .map_err(|err| anyhow::anyhow!("{err}"))?;
     println!("ok: signature verifies for {}", manifest.display());
     Ok(())
@@ -426,5 +438,54 @@ mod tests {
         assert!(!inside_git_work_tree(&nested).unwrap());
         fs::create_dir_all(dir.path().join(".git")).unwrap();
         assert!(inside_git_work_tree(&nested).unwrap());
+    }
+
+    #[test]
+    fn verify_cli_requires_exactly_one_trust_source() {
+        let base = [
+            "wit-release-tools",
+            "verify",
+            "--manifest",
+            "m.json",
+            "--signature",
+            "m.sig",
+        ];
+        assert!(Cli::try_parse_from(base).is_err());
+        assert!(Cli::try_parse_from(base.into_iter().chain(["--embedded"])).is_ok());
+        assert!(Cli::try_parse_from(base.into_iter().chain(["--key", "fixture"])).is_ok());
+        assert!(
+            Cli::try_parse_from(base.into_iter().chain(["--embedded", "--key", "fixture"]))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn embedded_verification_refuses_signature_from_untrusted_release_key() {
+        let root = tempfile::tempdir().unwrap();
+        let manifest = root.path().join("release.json");
+        let signature = root.path().join("release.json.sig");
+        build_manifest(
+            "0.1.3",
+            "stable",
+            1,
+            Some("2026-12-03T00:00:00Z"),
+            &[format!(
+                "gui,windows,x86_64,fixture.zip,https://example.test/fixture.zip,{}",
+                "a".repeat(64)
+            )],
+            Some(&manifest),
+        )
+        .unwrap();
+        let bytes = fs::read(&manifest).unwrap();
+        let signing = SigningKey::from_bytes(&[42; 32]);
+        let public =
+            base64::engine::general_purpose::STANDARD.encode(signing.verifying_key().to_bytes());
+        fs::write(&signature, sign_manifest(&bytes, &signing)).unwrap();
+        verify(&manifest, &signature, std::slice::from_ref(&public), false).unwrap();
+        assert!(verify(&manifest, &signature, &[], true).is_err());
+        let mut changed = bytes;
+        changed.push(b' ');
+        fs::write(&manifest, changed).unwrap();
+        assert!(verify(&manifest, &signature, &[public], false).is_err());
     }
 }

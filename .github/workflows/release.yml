@@ -124,12 +124,18 @@ jobs:
           node-version: 24
       - run: pnpm install --frozen-lockfile
       # `prepare-resources.mjs` stages these from target/release before
-      # `tauri build`; `tauri build` does not build them itself. The
+      # the explicit NSIS bundle; Cargo builds never stage them. The
       # `wit-update` package produces the detached `wit-update-helper.exe`.
       - name: Build the binaries the desktop bundle ships
         run: cargo build --release --locked -p wit-cli -p wit-mcp -p wit-menu -p wit-update
       - name: Build the desktop bundle
-        run: pnpm --filter what-is-this-desktop tauri build
+        run: pnpm --filter what-is-this-desktop bundle:windows
+      - name: Clean-runner install and uninstall smoke
+        shell: pwsh
+        run: |
+          $installer = @(Get-ChildItem target/release/bundle/nsis -Filter '*.exe')
+          if ($installer.Count -ne 1) { throw "expected exactly one NSIS installer" }
+          ./packaging/windows/nsis/smoke-install.ps1 -Installer $installer[0].FullName -ReleaseDir target/release
       - name: Package the GUI archive
         shell: pwsh
         run: |
@@ -223,6 +229,8 @@ jobs:
           cargo run --quiet --locked -p wit-release-tools -- \
             sign --key-env WIT_RELEASE_SIGNING_KEY \
             --manifest dist/release.json --out dist/release.json.sig
+          cargo run --quiet --locked -p wit-release-tools -- \
+            verify --embedded --manifest dist/release.json --signature dist/release.json.sig
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}

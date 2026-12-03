@@ -4,7 +4,7 @@
   "packageManager": "pnpm@9.15.0",
   "scripts": {
     "dev": "pnpm --filter what-is-this-desktop tauri dev",
-    "build": "pnpm --filter what-is-this-desktop tauri build",
+    "build": "pnpm --filter what-is-this-desktop bundle:windows",
     "test": "pnpm --filter what-is-this-desktop test",
     "typecheck": "pnpm --filter what-is-this-desktop typecheck"
   }

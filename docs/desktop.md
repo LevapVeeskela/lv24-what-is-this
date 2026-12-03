@@ -88,18 +88,9 @@ launched (see `docs/windows-menu.md`).
 
 ## Build
 
-- `cargo test -p what-is-this-desktop` and friends work on a clean clone
-  with no prebuilt binaries: `build.rs` copies real release artifacts into
-  `src-tauri/resources/` when they exist, otherwise leaves empty placeholders
-  (with a build-script warning).
-- `pnpm --filter what-is-this-desktop tauri build` bundles the CLI, MCP, update
-  helper and menu binaries via `bundle.resources` → `src-tauri/resources/`.
-  `beforeBuildCommand` runs `pnpm bundle:resources`
-  (`scripts/prepare-resources.mjs`), which fails loudly when a release binary
-  is missing — build them first:
-  `cargo build --release -p wit-cli -p wit-mcp -p wit-menu -p wit-update`
-  (the last crate produces `wit-update-helper.exe`).
-  Never commit real binaries into `resources/` (git-ignored).
+- Cargo builds/tests use the base Tauri config without executable resource copies; no placeholders or prebuilt release binaries are needed.
+- Build the release binaries with `cargo build --release -p wit-cli -p wit-mcp -p wit-menu -p wit-update`.
+- Run `pnpm --filter what-is-this-desktop bundle:windows`: it builds the production GUI and then runs the NSIS-only overlay with strict x64 PE staging. The ordinary `tauri build --no-bundle` produces just the GUI. Never commit the staged binary copies.
 
 ## Updates
 

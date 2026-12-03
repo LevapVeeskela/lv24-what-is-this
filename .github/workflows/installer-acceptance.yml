@@ -1,0 +1,43 @@
+name: installer acceptance
+# No tags, no release secrets and no publishing. The smoke mutates only the
+# fresh, disposable GitHub-hosted runner's current-user installation.
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/installer-acceptance.yml'
+      - '.github/workflows/release.yml'
+      - 'packaging/windows/nsis/**'
+      - 'apps/desktop/src-tauri/tauri*.conf.json'
+      - 'apps/desktop/scripts/prepare-resources.mjs'
+permissions:
+  contents: read
+concurrency:
+  group: installer-acceptance-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  smoke:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: "1.95.0"
+      - uses: Swatinem/rust-cache@v2
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 9.15.0
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - run: pnpm install --frozen-lockfile
+      - run: cargo build --release --locked -p wit-cli -p wit-mcp -p wit-menu -p wit-update
+      - run: pnpm --filter what-is-this-desktop bundle:windows
+      - name: Install, verify, uninstall
+        shell: pwsh
+        run: |
+          $installer = @(Get-ChildItem target/release/bundle/nsis -Filter '*.exe')
+          if ($installer.Count -ne 1) { throw "expected exactly one NSIS installer" }
+          ./packaging/windows/nsis/smoke-install.ps1 -Installer $installer[0].FullName -ReleaseDir target/release

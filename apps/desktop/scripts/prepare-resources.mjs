@@ -1,30 +1,13 @@
-// Stages release binaries for `tauri build` (NSIS bundle resources).
-//
-// Copies `target/release/{what-is-this.exe,what-is-this-mcp.exe,
-// wit-update-helper.exe,wit-menu-open.exe,wit_menu.dll}` into
-// `src-tauri/resources/` (renaming the DLL to `WhatIsThis.Menu.dll`). The
-// detached `wit-update-helper.exe` is the Windows locked-file retry helper the
-// updater spawns from the install dir. The windowed `wit-menu-open.exe`
-// launcher is the registry-fallback command target, so the shipped layout
-// never flashes a console. Fails loudly when a binary is missing so a bundle
-// can never silently ship the empty placeholders that `build.rs` leaves for
-// clean-clone `cargo test`/`cargo build` runs.
-//
-// `--check-config` (for CI, no binaries needed): verifies every
-// `resources/*` entry in `tauri.conf.json` maps to a file this script
-// stages, and every staged file is referenced by the bundle, so
-// config/script drift fails fast.
-
-import { copyFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+// Staging belongs exclusively to the NSIS bundler, never a Cargo build.
+// The ordinary Tauri config must not copy resources into target/debug:
+// Tauri would overwrite Cargo's identically named executable targets.
+import { copyFileSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const here = dirname(fileURLToPath(import.meta.url));
-const desktopDir = join(here, "..");
+const desktopDir = join(dirname(fileURLToPath(import.meta.url)), "..");
 const releaseDir = join(desktopDir, "..", "..", "target", "release");
 const destDir = join(desktopDir, "src-tauri", "resources");
-
-/** [release file, staged file] */
 const FILES = [
   ["what-is-this.exe", "what-is-this.exe"],
   ["what-is-this-mcp.exe", "what-is-this-mcp.exe"],
@@ -33,69 +16,48 @@ const FILES = [
   ["wit_menu.dll", "WhatIsThis.Menu.dll"],
 ];
 
-function stagedNames() {
-  return new Map(FILES.map(([src, dest]) => [`resources/${dest}`, src]));
+function readConfig(name) {
+  return JSON.parse(readFileSync(join(desktopDir, "src-tauri", name), "utf8"));
 }
 
 function checkConfig() {
-  const conf = JSON.parse(
-    readFileSync(join(desktopDir, "src-tauri", "tauri.conf.json"), "utf8"),
-  );
-  const resources = conf?.bundle?.resources ?? {};
-  const known = stagedNames();
-  let bad = 0;
-  for (const from of Object.keys(resources)) {
-    if (!from.startsWith("resources/")) {
-      continue;
-    }
-    if (!known.has(from)) {
-      console.error(`resource not staged by prepare-resources.mjs: ${from}`);
-      bad += 1;
-    } else if (!existsSync(join(releaseDir, known.get(from)))) {
-      console.log(`ok (config): ${from} — release binary absent, placeholder applies`);
-    } else {
-      console.log(`ok (config): ${from}`);
-    }
+  const base = readConfig("tauri.conf.json");
+  const overlay = readConfig("tauri.bundle.conf.json");
+  const payload = Object.fromEntries(FILES.map(([, dest]) => ["resources/" + dest, dest]));
+  const resources = overlay.bundle?.resources ?? {};
+  if (base.bundle?.active !== false || overlay.bundle?.active !== true ||
+      overlay.build?.beforeBundleCommand !== "pnpm bundle:resources") {
+    throw Error("Bundle must be explicit and run strict staging");
   }
-  // Reverse drift: a staged payload that is not bundled would build fine but
-  // silently stay out of the installer (e.g. the windowed menu launcher).
-  for (const [src, dest] of FILES) {
-    const key = `resources/${dest}`;
-    if (!Object.hasOwn(resources, key)) {
-      console.error(`staged file is not in tauri.conf.json bundle.resources: ${key} (${src})`);
-      bad += 1;
-    }
+  if (Object.entries(base.bundle?.resources ?? {}).some(([from, to]) =>
+      from.startsWith("resources/") || /\.(exe|dll)$/i.test(to))) {
+    throw Error("Cargo resource map must not include executable payloads");
   }
-  if (bad > 0) {
-    process.exit(1);
+  if (Object.keys(resources).length !== FILES.length ||
+      Object.entries(payload).some(([from, to]) => resources[from] !== to)) {
+    throw Error("NSIS payload mapping differs from staged release files");
   }
-  console.log("resource config check passed");
+  console.log("resource config check passed (Cargo/NSIS payloads isolated)");
+}
+
+function readPe(path) {
+  const data = readFileSync(path);
+  if (data.length < 64 || data.readUInt16LE(0) !== 0x5a4d) throw Error("Not a PE: " + path);
+  const offset = data.readUInt32LE(0x3c);
+  if (offset < 64 || offset + 6 > data.length || data.readUInt32LE(offset) !== 0x00004550 ||
+      data.readUInt16LE(offset + 4) !== 0x8664) throw Error("Not a Windows x64 PE: " + path);
+  return data;
 }
 
 function stage() {
-  const missing = [];
-  for (const [src] of FILES) {
-    if (!existsSync(join(releaseDir, src))) {
-      missing.push(src);
-    }
-  }
-  if (missing.length > 0) {
-    console.error("missing release binaries for the bundle:");
-    for (const name of missing) {
-      console.error(`  target/release/${name}`);
-    }
-    console.error("build them first: cargo build --release -p wit-cli -p wit-mcp -p wit-menu -p wit-update");
-    process.exit(1);
-  }
+  // Validate the entire source set before touching staging.
+  for (const [src] of FILES) readPe(join(releaseDir, src));
   mkdirSync(destDir, { recursive: true });
   for (const [src, dest] of FILES) {
     copyFileSync(join(releaseDir, src), join(destDir, dest));
-    console.log(`staged ${dest}`);
+    console.log("staged " + dest);
   }
 }
 
-if (process.argv.includes("--check-config")) {
-  checkConfig();
-} else {
-  stage();
-}
+checkConfig();
+if (!process.argv.includes("--check-config")) stage();

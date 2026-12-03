@@ -183,3 +183,91 @@ fn helper_rejects_invalid_arguments() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("--sha256 is required"), "{stderr}");
 }
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires explicit paths to old installed and new staged release binaries; copies only"]
+fn live_release_payload_apply_and_rollback() {
+    use wit_update::GUI_ASSET_FILES;
+    let old = PathBuf::from(std::env::var_os("WIT_TEST_OLD_RELEASE").expect("old release source"));
+    let new = PathBuf::from(std::env::var_os("WIT_TEST_NEW_RELEASE").expect("new release source"));
+    assert!(old.is_absolute() && new.is_absolute());
+    assert_ne!(old.canonicalize().unwrap(), new.canonicalize().unwrap());
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("install");
+    fs::create_dir(&target).unwrap();
+    let archive = root.path().join("release.zip");
+    let log = root.path().join("helper.log");
+    let mut entries = Vec::new();
+    let mut originals = Vec::new();
+    for &name in GUI_ASSET_FILES {
+        let previous = fs::read(old.join(name)).unwrap();
+        let next = fs::read(new.join(name)).unwrap();
+        assert!(
+            previous.starts_with(b"MZ") && next.starts_with(b"MZ"),
+            "{name}"
+        );
+        fs::write(target.join(name), &previous).unwrap();
+        originals.push((name, previous));
+        entries.push((name, next));
+    }
+    assert!(originals.iter().zip(&entries).any(|(a, b)| a.1 != b.1));
+    let borrowed: Vec<_> = entries.iter().map(|(n, b)| (*n, b.as_slice())).collect();
+    zip(&archive, &borrowed);
+    let sha = wit_update::sha256_hex(&fs::read(&archive).unwrap());
+    let marker = target.join("user-data.fixture");
+    fs::write(&marker, b"do not modify").unwrap();
+    // Run the real release helper from outside the scratch install.
+    // Explicit nonexistent menu CLI disables actual Explorer registration.
+    let no_menu = root.path().join("never-execute.exe");
+    let release_helper = new.join("wit-update-helper.exe");
+    let invoke = |digest: &str| {
+        Command::new(&release_helper)
+            .arg("--archive")
+            .arg(&archive)
+            .arg("--sha256")
+            .arg(digest)
+            .arg("--install-dir")
+            .arg(&target)
+            .arg("--log")
+            .arg(&log)
+            .arg("--menu-cli")
+            .arg(&no_menu)
+            .env("WIT_UPDATE_HELPER_TIMEOUT_SECS", "5")
+            .output()
+            .unwrap()
+    };
+    assert_eq!(invoke(&"0".repeat(64)).status.code(), Some(3));
+    for (name, bytes) in &originals {
+        assert_eq!(fs::read(target.join(name)).unwrap(), *bytes);
+    }
+    assert_eq!(invoke(&sha).status.code(), Some(0));
+    for ((name, next), (_, previous)) in entries.iter().zip(&originals) {
+        assert_eq!(fs::read(target.join(name)).unwrap(), *next);
+        assert_eq!(
+            fs::read(target.join(format!("{name}.previous"))).unwrap(),
+            *previous
+        );
+    }
+    let cli = target.join("what-is-this.exe");
+    let version = Command::new(&cli).arg("--version").output().unwrap();
+    assert!(version.status.success());
+    let expected = Command::new(new.join("what-is-this.exe"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert_eq!(version.stdout, expected.stdout);
+    let report = wit_update::rollback(&target).unwrap();
+    assert_eq!(report.restored.len(), GUI_ASSET_FILES.len());
+    for (name, bytes) in &originals {
+        assert_eq!(fs::read(target.join(name)).unwrap(), *bytes);
+        assert_eq!(fs::read(old.join(name)).unwrap(), *bytes);
+    }
+    assert_eq!(fs::read(marker).unwrap(), b"do not modify");
+    assert!(!target.join("apply.lock").exists());
+    assert!(log_text(&log).contains("menu install skipped"));
+    println!(
+        "REAL_RELEASE_APPLY_ROLLBACK=PASS files={}",
+        GUI_ASSET_FILES.len()
+    );
+}

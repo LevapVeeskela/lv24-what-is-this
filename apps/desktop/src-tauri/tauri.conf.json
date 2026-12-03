@@ -7,7 +7,7 @@
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "pnpm build && pnpm bundle:resources",
+    "beforeBuildCommand": "pnpm build",
     "frontendDist": "../dist"
   },
   "app": {
@@ -32,8 +32,10 @@
     }
   },
   "bundle": {
-    "active": true,
-    "targets": ["nsis"],
+    "active": false,
+    "targets": [
+      "nsis"
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -41,11 +43,6 @@
       "icons/icon.ico"
     ],
     "resources": {
-      "resources/what-is-this.exe": "what-is-this.exe",
-      "resources/what-is-this-mcp.exe": "what-is-this-mcp.exe",
-      "resources/wit-update-helper.exe": "wit-update-helper.exe",
-      "resources/wit-menu-open.exe": "wit-menu-open.exe",
-      "resources/WhatIsThis.Menu.dll": "WhatIsThis.Menu.dll",
       "../../../packaging/windows/msix/AppxManifest.xml": "msix/AppxManifest.xml",
       "../../../packaging/windows/msix/Install-Dev.ps1": "msix/Install-Dev.ps1",
       "../../../packaging/windows/msix/Uninstall.ps1": "msix/Uninstall.ps1",
@@ -60,7 +57,11 @@
     "windows": {
       "nsis": {
         "installMode": "currentUser",
-        "languages": ["English", "Russian", "SimpChinese"],
+        "languages": [
+          "English",
+          "Russian",
+          "SimpChinese"
+        ],
         "displayLanguageSelector": true,
         "installerHooks": "../../../packaging/windows/nsis/installer-hooks.nsh"
       }

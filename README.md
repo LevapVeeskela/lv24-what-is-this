@@ -297,7 +297,7 @@ Windows desktop bundle from source:
 
 ```powershell
 cargo build --release -p wit-cli -p wit-mcp -p wit-menu -p wit-update
-pnpm --filter what-is-this-desktop tauri build
+pnpm --filter what-is-this-desktop bundle:windows
 ```
 
 ```sh

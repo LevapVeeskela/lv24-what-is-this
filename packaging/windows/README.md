@@ -54,7 +54,7 @@ in `apps/desktop/src-tauri/tauri.conf.json`:
   see `nsis/README.md`). `nsis/verify-install.ps1` verifies an install
   non-destructively (layout, verbs, app values, `menu status`).
 
-`tauri.conf.json` bundles the payload as `bundle.resources` so the
+`tauri.bundle.conf.json` adds the executable payload at the NSIS-only bundling step so the
 installer dir satisfies the layout contract: both CLIs, the update helper, the
 DLL (renamed to `WhatIsThis.Menu.dll`), the `wit-menu-open.exe` launcher and
 the whole `msix/` directory; `prepare-resources.mjs` stages the launcher and
@@ -65,7 +65,7 @@ Build (Windows, from the repo root):
 
 ```powershell
 cargo build --release -p wit-cli -p wit-mcp -p wit-menu -p wit-update
-pnpm --filter what-is-this-desktop tauri build
+pnpm --filter what-is-this-desktop bundle:windows
 ```
 
 `cargo build` must run first: the resources are read from `target\release\`

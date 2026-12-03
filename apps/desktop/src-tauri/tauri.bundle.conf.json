@@ -1,0 +1,15 @@
+{
+  "build": {
+    "beforeBundleCommand": "pnpm bundle:resources"
+  },
+  "bundle": {
+    "active": true,
+    "resources": {
+      "resources/what-is-this.exe": "what-is-this.exe",
+      "resources/what-is-this-mcp.exe": "what-is-this-mcp.exe",
+      "resources/wit-update-helper.exe": "wit-update-helper.exe",
+      "resources/wit-menu-open.exe": "wit-menu-open.exe",
+      "resources/WhatIsThis.Menu.dll": "WhatIsThis.Menu.dll"
+    }
+  }
+}

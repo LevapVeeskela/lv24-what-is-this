@@ -96,7 +96,7 @@ cargo run -p wit-release-tools -- verify \
    "update" forever),
 2. builds `what-is-this` and `what-is-this-mcp` on `windows-latest` and
    `ubuntu-latest`, and the Windows desktop bundle on `windows-latest`
-   (`pnpm --filter what-is-this-desktop tauri build`; free runners only, macOS
+   (`pnpm --filter what-is-this-desktop bundle:windows`; free runners only, macOS
    is deferred to phase 2),
 3. packages the CLI archives and the flat
    `what-is-this-windows-x86_64-gui.zip`,
@@ -221,3 +221,42 @@ failure.
   the manifest carries no `msix` asset in this build and the updater never
   re-registers the package; the binaries and the registry fallback stay current.
   This is an owner/certificate step, not an updater bug.
+
+## Final acceptance gates
+
+The release workflow verifies the generated signature against
+`TrustedKeys::embedded()` before any publication:
+
+    cargo run --locked -p wit-release-tools -- verify --embedded --manifest dist/release.json --signature dist/release.json.sig
+
+This refuses a valid signature made by a different key as well as an
+invalid or changed manifest. The explicit `--key` mode is still available
+for offline inspection; it cannot be combined with `--embedded`.
+
+The installer acceptance workflow runs independently of release tags,
+without signing secrets, on a fresh GitHub-hosted Windows runner.
+`packaging/windows/nsis/smoke-install.ps1` refuses a real user's host
+and any pre-existing application or menu registration. It installs
+into a unique scratch directory, invokes the read-only verification
+script, compares all six PE payloads with the build, then uninstalls
+and checks for residual payloads and registrations. The release workflow
+runs the same gate before packaging its GUI archive.
+
+For an actual binary update/rollback smoke, specify read-only source
+directories for two different complete six-file GUI payloads:
+
+    $env:WIT_TEST_OLD_RELEASE = "<absolute old release directory>"
+    $env:WIT_TEST_NEW_RELEASE = "<absolute new release directory>"
+    cargo test -p wit-update --test helper live_release_payload_apply_and_rollback -- --ignored --nocapture
+
+The test copies binaries to a new temporary install, rejects an incorrect
+SHA-256, runs the new release's detached helper with the correct digest
+and with menu registration explicitly disabled, compares the six files
+and their backups, runs the copied CLI, restores all six originals, and
+checks preservation of an unrelated marker. It neither updates the
+installed product nor tests the GitHub download/signing service.
+
+On December 3, 2026, the local Windows run passed with the installed
+0.1.1 payload as read-only source and the freshly built 0.1.2 payload.
+Clean NSIS install/uninstall requires the separate hosted runner;
+local syntax checking is not evidence that the installer ran.

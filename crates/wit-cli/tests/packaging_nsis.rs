@@ -3,7 +3,7 @@
 //! The installer must wire the shell menu through the tested CLI path
 //! (`menu install` / `menu uninstall`), never raw registry reimplementation,
 //! and the Tauri bundle must ship the layout-contract payload next to the
-//! GUI. These tests parse the repo files (hooks + `tauri.conf.json`) and
+//! GUI. These tests parse the hooks and both Tauri configuration files and
 //! assert the contract; nothing is installed and no registry is touched.
 
 use std::fs;
@@ -41,6 +41,39 @@ fn tauri_conf() -> Value {
     let raw = fs::read_to_string(repo_root().join("apps/desktop/src-tauri/tauri.conf.json"))
         .expect("tauri.conf.json exists");
     serde_json::from_str(&raw).expect("tauri.conf.json parses")
+}
+
+fn bundle_conf() -> Value {
+    let raw = fs::read_to_string(repo_root().join("apps/desktop/src-tauri/tauri.bundle.conf.json"))
+        .expect("bundle overlay exists");
+    serde_json::from_str(&raw).expect("bundle overlay parses")
+}
+
+#[test]
+fn cargo_build_never_stages_executable_payloads() {
+    let base = tauri_conf();
+    let overlay = bundle_conf();
+    assert_eq!(base["bundle"]["active"], false);
+    assert_eq!(overlay["bundle"]["active"], true);
+    assert_eq!(
+        overlay["build"]["beforeBundleCommand"],
+        "pnpm bundle:resources"
+    );
+    for (source, target) in base["bundle"]["resources"].as_object().unwrap() {
+        assert!(!source.starts_with("resources/"));
+        let target = target.as_str().unwrap().to_ascii_lowercase();
+        assert!(!target.ends_with(".exe") && !target.ends_with(".dll"));
+    }
+    let script = fs::read_to_string(repo_root().join("apps/desktop/src-tauri/build.rs")).unwrap();
+    assert!(!script.contains("std::fs::copy") && !script.contains("std::fs::write"));
+    let package: Value = serde_json::from_str(
+        &fs::read_to_string(repo_root().join("apps/desktop/package.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        package["scripts"]["bundle:windows"],
+        "tauri build --no-bundle && tauri bundle --config src-tauri/tauri.bundle.conf.json --bundles nsis"
+    );
 }
 
 #[test]
@@ -148,7 +181,15 @@ fn tauri_bundle_ships_the_layout_contract_payload() {
     let resources = conf["bundle"]["resources"]
         .as_object()
         .expect("resources object");
-    let installed: Vec<&str> = resources.values().filter_map(Value::as_str).collect();
+    let overlay = bundle_conf();
+    let extra = overlay["bundle"]["resources"]
+        .as_object()
+        .expect("overlay resources");
+    let installed: Vec<&str> = resources
+        .values()
+        .chain(extra.values())
+        .filter_map(Value::as_str)
+        .collect();
     for target in [
         "what-is-this.exe",
         "what-is-this-mcp.exe",
@@ -164,8 +205,8 @@ fn tauri_bundle_ships_the_layout_contract_payload() {
     }
 }
 
-/// The bundle staging script and the clean-clone placeholder list must both
-/// know the windowed launcher; otherwise the installed layout registers the
+/// The bundle staging script and overlay must know the windowed launcher;
+/// otherwise the installed layout registers the
 /// console CLI target and the fallback verb flashes a console again.
 #[test]
 fn desktop_resources_stage_the_windowed_launcher() {
@@ -175,11 +216,10 @@ fn desktop_resources_stage_the_windowed_launcher() {
         script.contains(r#"["wit-menu-open.exe", "wit-menu-open.exe"]"#),
         "prepare-resources.mjs must stage wit-menu-open.exe next to the DLL"
     );
-    let build = fs::read_to_string(repo_root().join("apps/desktop/src-tauri/build.rs"))
-        .expect("desktop build.rs exists");
-    assert!(
-        build.contains(r#"("wit-menu-open.exe", "wit-menu-open.exe")"#),
-        "build.rs must leave a clean-clone placeholder for the launcher"
+    let overlay = bundle_conf();
+    assert_eq!(
+        overlay["bundle"]["resources"]["resources/wit-menu-open.exe"],
+        "wit-menu-open.exe"
     );
 }
 
@@ -194,13 +234,7 @@ fn desktop_resources_stage_the_update_helper() {
         script.contains(r#"["wit-update-helper.exe", "wit-update-helper.exe"]"#),
         "prepare-resources.mjs must stage wit-update-helper.exe"
     );
-    let build = fs::read_to_string(repo_root().join("apps/desktop/src-tauri/build.rs"))
-        .expect("desktop build.rs exists");
-    assert!(
-        build.contains(r#"("wit-update-helper.exe", "wit-update-helper.exe")"#),
-        "build.rs must leave a clean-clone placeholder for the update helper"
-    );
-    let conf = tauri_conf();
+    let conf = bundle_conf();
     let resources = conf["bundle"]["resources"]
         .as_object()
         .expect("resources object");
@@ -209,7 +243,7 @@ fn desktop_resources_stage_the_update_helper() {
             .get("resources/wit-update-helper.exe")
             .and_then(Value::as_str),
         Some("wit-update-helper.exe"),
-        "tauri.conf.json must bundle the update helper next to the GUI"
+        "the NSIS overlay must bundle the update helper next to the GUI"
     );
     let readme = fs::read_to_string(repo_root().join("apps/desktop/src-tauri/resources/README.md"))
         .expect("resources README exists");
