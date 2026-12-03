@@ -1017,9 +1017,38 @@ pub fn set_pending_view(state: &AppState, view: PendingView) -> Result<(), Strin
     Ok(())
 }
 
-/// Take and abort the in-flight chat handle, if any.
-pub fn take_chat(state: &AppState) -> Result<Option<tauri::async_runtime::JoinHandle<()>>, String> {
-    Ok(state.lock()?.chat.take())
+/// Cancel only the named active request, including agent preparation.
+pub fn cancel_chat_request(state: &AppState, request_id: &str) -> Result<(), String> {
+    let mut inner = state.lock()?;
+    if inner.active_request_id.as_deref() == Some(request_id) {
+        next_epoch(&mut inner);
+        abort_chat_locked(&mut inner);
+    }
+    Ok(())
+}
+
+/// Install a gated agent task before any discovery or provider request.
+pub fn install_agent_chat(
+    state: &AppState,
+    epoch: u64,
+    request_id: &str,
+    handle: tauri::async_runtime::JoinHandle<()>,
+) -> Result<(), String> {
+    let mut inner = state.lock()?;
+    if inner.prepare_epoch != epoch {
+        handle.abort();
+        return Err(STALE_SELECTION_MESSAGE.into());
+    }
+    abort_chat_locked(&mut inner);
+    inner.active_request_id = Some(request_id.into());
+    inner.chat = Some(handle);
+    Ok(())
+}
+
+pub fn is_active_request(state: &AppState, request_id: &str) -> bool {
+    state
+        .lock()
+        .is_ok_and(|inner| inner.active_request_id.as_deref() == Some(request_id))
 }
 
 /// Start a turn over `bundle` for the epoch reserved by `chat_start`.

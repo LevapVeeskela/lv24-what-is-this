@@ -269,5 +269,19 @@
   "mcp.arguments": "Tool arguments (JSON object)",
   "mcp.approve": "I approve this exact tool call and its arguments",
   "mcp.call": "Run tool",
-  "mcp.running": "Running tool…"
+  "mcp.running": "Running tool…",
+  "agent.toggle": "MCP tools",
+  "agent.select": "Select tools",
+  "agent.catalogNotice": "Selected tool descriptions and schemas will be sent to the current model. Connect only trusted servers. Up to 32 tools from four servers.",
+  "agent.noServers": "Enable a trusted server in MCP integrations first.",
+  "agent.approval": "Approve tool call",
+  "agent.review": "Review tool result",
+  "agent.approvalNotice": "Review the exact arguments. This executes the tool with your OS permissions.",
+  "agent.reviewNotice": "Review the result. Forwarding sends this exact data to the selected model.",
+  "agent.deny": "Deny",
+  "agent.execute": "Execute once",
+  "agent.withhold": "Withhold result",
+  "agent.forward": "Send result to model",
+  "agent.agentTurn": "Agent mode · tool calls require approval",
+  "agent.noRetry": "Agent turns are not automatically retried. Send a new request if needed."
 }

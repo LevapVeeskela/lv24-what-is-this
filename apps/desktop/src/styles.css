@@ -1282,3 +1282,18 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .mcp-tool span { color: var(--text-secondary); font-size: .72rem; }
 .mcp-call { margin-top: 18px; }
 .mcp-call pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 380px; overflow: auto; background: var(--bg); padding: 12px; border-radius: 9px; }
+
+/* Explicit agent mode controls. Independent scroll regions preserve composer. */
+.agent-toolbar { display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:6px 24px; color:var(--text-secondary); font-size:.78rem; }
+.agent-toolbar button[aria-pressed=true] { color:var(--accent); background:var(--accent-soft); border-color:var(--accent); }
+.agent-picker,.agent-approval { flex-shrink:0; margin:4px 24px 6px; padding:12px; max-height: min(34vh,270px); overflow:auto; border:1px solid var(--border); border-radius:12px; background:var(--bg-elevated); min-width:0; }
+.agent-picker-title,.agent-approval-actions { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; }
+.agent-picker p,.agent-approval p { color:var(--text-secondary); font-size:.82rem; margin:6px 0; }
+.agent-server { border-top:1px solid var(--border); padding:8px 0; }
+.agent-tool-choice { display:flex; align-items:flex-start; gap:8px; padding:5px 0; font-size:.85rem; overflow-wrap:anywhere; }
+.agent-tool-choice input { min-height:0; margin-top:3px; }
+.agent-tool-description { display:block; color:var(--text-secondary); font-size:.77rem; }
+.agent-approval { border-color:var(--accent); }
+.agent-approval pre { white-space:pre-wrap; overflow-wrap:anywhere; max-height:120px; overflow:auto; background:var(--bg); padding:10px; border-radius:8px; }
+.agent-approval-actions { justify-content:flex-end; }
+@media(max-width:760px) { .agent-toolbar {padding-inline:10px;} .agent-picker,.agent-approval {margin-inline:10px;} }

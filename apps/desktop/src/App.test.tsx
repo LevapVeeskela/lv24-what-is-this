@@ -107,6 +107,9 @@ interface Backend {
   rejectEdit: Array<(err: unknown) => void>;
   chatCalls: Array<{ requestId: string; prompt: string }>;
   resolveChat: Array<(value: unknown) => void>;
+  agentCalls: Record<string, unknown>[];
+  agentDecisions: Record<string, unknown>[];
+  cancels: Record<string, unknown>[];
 }
 
 interface BackendOptions {
@@ -143,6 +146,7 @@ function mockBackend(state: AppStateDto, options: BackendOptions = {}): Backend 
     rejectEdit: [],
     chatCalls: [],
     resolveChat: [],
+    agentCalls: [], agentDecisions: [], cancels: [],
   };
   mockIPC(
     (cmd, args) => {
@@ -162,6 +166,11 @@ function mockBackend(state: AppStateDto, options: BackendOptions = {}): Backend 
           backend.rejectEdit.push(reject);
         });
       }
+      if(cmd==="mcp_get") return {registry:{servers:{fixture:{enabled:true,command:"fixture",args:[],env:[],cwd:null}}},servers:[{id:"fixture",enabled:true,installed:true}]};
+      if(cmd==="mcp_probe") return [{name:"search",description:"Search fixture",inputSchema:{type:"object"},readOnly:true}];
+      if(cmd==="agent_start") {backend.agentCalls.push(args as Record<string,unknown>);return undefined;}
+      if(cmd==="agent_decide") {backend.agentDecisions.push(args as Record<string,unknown>);return undefined;}
+      if(cmd==="chat_cancel") {backend.cancels.push(args as Record<string,unknown>);return undefined;}
       if (cmd === "chat_start") {
         backend.chatCalls.push(args as Backend["chatCalls"][number]);
         return new Promise((resolve) => backend.resolveChat.push(resolve));
@@ -254,6 +263,55 @@ async function flushEffectQueue(): Promise<void> {
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+});
+
+describe("Agent chat integration",()=>{
+  async function start(){
+    const backend=mockBackend(dto());
+    const user=userEvent.setup();
+    render(<App/>);
+    await screen.findByText("Ask about the selected files.");
+    await flushEffectQueue();
+    await user.click(screen.getByRole("button",{name:"MCP tools"}));
+    await user.click(await screen.findByRole("button",{name:"Connect & list tools"}));
+    await user.click(await screen.findByRole("checkbox",{name:/search.*Search fixture/i}));
+    const composer=screen.getByRole("textbox",{name:/Ask about the selected files/});
+    await user.type(composer,"Find evidence{Enter}");
+    await waitFor(()=>expect(backend.agentCalls).toHaveLength(1));
+    const requestId=backend.agentCalls[0]!.requestId as string;
+    const proposal={callId:"call1",serverId:"fixture",tool:"search",arguments:{q:"evidence"}};
+    expect(backend.chatCalls).toHaveLength(0);
+    return {backend,user,requestId,proposal};
+  }
+  it("requires separate exact call and disclosure decisions, even without selected files",async()=>{
+    const {backend,user,requestId,proposal}=await start();
+    await act(async()=>{await emit("agent://decision",{requestId:"stale",phase:"approval",proposal});});
+    expect(screen.queryByRole("button",{name:"Execute once"})).toBeNull();
+    await act(async()=>{await emit("agent://decision",{requestId,phase:"approval",proposal});});
+    expect(backend.agentDecisions).toHaveLength(0);
+    await user.click(await screen.findByRole("button",{name:"Execute once"}));
+    expect(backend.agentDecisions).toEqual([{requestId,callId:"call1",phase:"approval",approve:true}]);
+    await act(async()=>{await emit("agent://decision",{requestId,phase:"review",proposal,result:{text:"private fixture result"}});});
+    await screen.findByText(/private fixture result/);
+    expect(backend.agentDecisions).toHaveLength(1);
+    await user.click(screen.getByRole("button",{name:"Withhold result"}));
+    expect(backend.agentDecisions[1]).toEqual({requestId,callId:"call1",phase:"review",approve:false});
+    await act(async()=>{
+      await emit(APP_EVENTS.chatDelta,{requestId,text:"Final answer"});
+      await emit(APP_EVENTS.chatDone,{requestId,usage:null,reason:"complete"});
+    });
+    await screen.findByText("Final answer");
+    expect(screen.queryByRole("button",{name:"Regenerate"})).toBeNull();
+  });
+  it("cancels a pending approval and discards subsequent events",async()=>{
+    const {backend,user,requestId,proposal}=await start();
+    await act(async()=>{await emit("agent://decision",{requestId,phase:"approval",proposal});});
+    await user.click(screen.getByRole("button",{name:"Stop"}));
+    expect(backend.cancels).toEqual([{requestId}]);
+    await act(async()=>{await emit("agent://decision",{requestId,phase:"review",proposal,result:{text:"stale result"}});});
+    expect(screen.queryByText(/stale result/)).toBeNull();
+    expect(backend.agentDecisions).toHaveLength(0);
+  });
 });
 
 describe("App history budget", () => {

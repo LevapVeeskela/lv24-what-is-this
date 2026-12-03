@@ -18,9 +18,10 @@ use tauri::{AppHandle, Emitter, State};
 
 use crate::commands::require_key_for_network;
 use crate::state::{
-    AppState, SessionInfo, begin_turn_projected, complete_turn, ensure_session_bundle, fail_turn,
-    prepare_session as prepare_session_state, reserve_session_epoch, sanitize_error,
-    set_session_provider as set_session_provider_state, store_chat, take_chat,
+    AppState, SessionInfo, begin_turn_projected, cancel_chat_request, complete_turn,
+    ensure_session_bundle, fail_turn, prepare_session as prepare_session_state,
+    reserve_session_epoch, sanitize_error, set_session_provider as set_session_provider_state,
+    store_chat,
 };
 
 /// Coalescing window for streamed text: at most one `chat://delta` and one
@@ -479,10 +480,7 @@ pub async fn chat_cancel(
     state: State<'_, AppState>,
     request_id: String,
 ) -> Result<(), String> {
-    if let Some(handle) = take_chat(&state)? {
-        handle.abort();
-    }
-    fail_turn(&state, &request_id);
+    cancel_chat_request(&state, &request_id)?;
     let _ = app.emit(
         "chat://done",
         DonePayload {

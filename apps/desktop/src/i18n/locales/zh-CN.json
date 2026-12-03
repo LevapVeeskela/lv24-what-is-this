@@ -269,5 +269,19 @@
   "mcp.arguments": "工具参数（JSON 对象）",
   "mcp.approve": "我批准此次工具调用及其指定参数",
   "mcp.call": "运行工具",
-  "mcp.running": "正在运行工具…"
+  "mcp.running": "正在运行工具…",
+  "agent.toggle": "MCP 工具",
+  "agent.select": "选择工具",
+  "agent.catalogNotice": "所选工具的描述和结构将发送给当前模型。仅连接可信服务。最多四个服务的 32 个工具。",
+  "agent.noServers": "请先在 MCP 集成中启用可信服务。",
+  "agent.approval": "批准工具调用",
+  "agent.review": "审查工具结果",
+  "agent.approvalNotice": "请检查确切参数。工具将以你的操作系统权限运行。",
+  "agent.reviewNotice": "请检查结果。确认后将把这些数据发送给所选模型。",
+  "agent.deny": "拒绝",
+  "agent.execute": "执行一次",
+  "agent.withhold": "不发送结果",
+  "agent.forward": "发送给模型",
+  "agent.agentTurn": "代理模式 · 工具调用需要批准",
+  "agent.noRetry": "代理请求不会自动重试。如有需要，请发送新请求。"
 }

@@ -46,6 +46,8 @@ import { saveSettings, settingsFromDto } from "./api/settings";
 import { applyUpdate, updateStatus } from "./api/update";
 import type { UpdateCheckDto } from "./api/update";
 import { Composer } from "./components/Composer";
+import { AgentApproval, AgentPicker } from "./components/AgentTools";
+import type { AgentDecision, AgentSelection } from "./components/AgentTools";
 import { AppSkeleton } from "./components/Skeleton";
 import { Welcome } from "./components/Welcome";
 
@@ -131,6 +133,12 @@ export function App() {
   const [contextEditing, setContextEditing] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [preparing, setPreparing] = useState(false);
+  const [agentMode, setAgentMode] = useState(false);
+  const [agentSelection, setAgentSelection] = useState<AgentSelection[]>([]);
+  const [agentDecision, setAgentDecision] = useState<AgentDecision | null>(null);
+  const [decisionBusy, setDecisionBusy] = useState(false);
+  const decisionInFlight = useRef(false);
+  const [lastAgentTurn, setLastAgentTurn] = useState(false);
   const [suggestion, setSuggestion] = useState<{ text: string; id: string } | null>(null);
   const editInFlight = useRef<string | null>(null);
   const [summary, setSummary] = useState<ContextSummary | null>(null);
@@ -308,6 +316,11 @@ export function App() {
   const providerId = sessionProvider ?? state?.defaultProvider ?? providers[0]?.id ?? null;
   const activeProvider = providers.find((p) => p.id === providerId) ?? null;
   const model = sessionModel !== "" ? sessionModel : (activeProvider?.model ?? "");
+  const agentAvailable = activeProvider?.kind === "openai_compat";
+  useEffect(() => {
+    setAgentMode(false);
+    setAgentSelection([]);
+  }, [view, providerId, model]);
 
   useEffect(() => {
     document.title = state?.windowTitle ?? t("app.title");
@@ -445,6 +458,9 @@ export function App() {
     }
     activeRequestId.current = null;
     turnStartedAtRef.current = null;
+    setAgentDecision(null);
+    setDecisionBusy(false);
+    decisionInFlight.current = false;
     dispatch({ type: "cancel", requestId: id });
     void cancelChat(id).catch(() => undefined);
   }, []);
@@ -472,6 +488,12 @@ export function App() {
         activeRequestId.current = null;
         void cancelChat(inFlight).catch(() => undefined);
       }
+      setAgentDecision(null);
+      setDecisionBusy(false);
+      decisionInFlight.current = false;
+      setAgentMode(false);
+      setAgentSelection([]);
+      setLastAgentTurn(false);
       dispatch({ type: "request_replacement" });
       setNotice(null);
       setStatusNote(null);
@@ -508,6 +530,17 @@ export function App() {
     let cancelled = false;
     async function attach() {
       const fns = await Promise.all([
+        listen<AgentDecision>("agent://decision", event => {
+          if (activeRequestId.current === event.payload.requestId) {
+            setAgentDecision(event.payload);
+            setDecisionBusy(false);
+            decisionInFlight.current = false;
+            setAtBottom(true);
+          }
+        }),
+        listen<{requestId:string;count:number}>("agent://history", event => {
+          if (activeRequestId.current === event.payload.requestId) setStatusNote(translateRef.current("chat.historyOmitted",{count:event.payload.count}));
+        }),
         listen<ChatDeltaPayload>(APP_EVENTS.chatDelta, (event) => {
           if (activeRequestId.current === event.payload.requestId) {
             dispatch({
@@ -529,6 +562,9 @@ export function App() {
         listen<ChatDonePayload>(APP_EVENTS.chatDone, (event) => {
           if (activeRequestId.current === event.payload.requestId) {
             activeRequestId.current = null;
+            setAgentDecision(null);
+            setDecisionBusy(false);
+            decisionInFlight.current = false;
             const startedAt = turnStartedAtRef.current;
             turnStartedAtRef.current = null;
             setTurnDuration(
@@ -553,6 +589,9 @@ export function App() {
             activeRequestId.current === event.payload.requestId
           ) {
             activeRequestId.current = null;
+            setAgentDecision(null);
+            setDecisionBusy(false);
+            decisionInFlight.current = false;
             turnStartedAtRef.current = null;
             setTurnDuration(null);
             dispatch({ type: "error", requestId: event.payload.requestId, message: event.payload.message });
@@ -561,8 +600,8 @@ export function App() {
         listen<RequestPayload>(APP_EVENTS.request, (event) => {
           handleIncomingRequest(event.payload);
         }),
-        listen(APP_EVENTS.openSettings, () => setView("settings")),
-        listen(APP_EVENTS.openSetup, () => setView("wizard")),
+        listen(APP_EVENTS.openSettings, () => {stopTurn();setView("settings");}),
+        listen(APP_EVENTS.openSetup, () => {stopTurn();setView("wizard");}),
         listen<AppErrorPayload>(APP_EVENTS.appError, (event) => {
           setNotice(event.payload.message);
         }),
@@ -594,7 +633,7 @@ export function App() {
       cancelled = true;
       unlistens.forEach((unlisten) => unlisten());
     };
-  }, [handleIncomingRequest]);
+  }, [handleIncomingRequest,stopTurn]);
 
   // Recover the last known update state once on mount: the backend may have
   // finished its launch check before this webview registered its listener.
@@ -668,22 +707,46 @@ export function App() {
     }
   }, [chat.messages, chat.activeRequestId, atBottom]);
 
+  const decideAgent = useCallback((approve:boolean) => {
+    const decision=agentDecision;
+    if (!decision || decisionInFlight.current || activeRequestId.current !== decision.requestId) return;
+    decisionInFlight.current=true;
+    setDecisionBusy(true);
+    setAgentDecision(null);
+    void invoke("agent_decide", {requestId:decision.requestId,callId:decision.proposal.callId,phase:decision.phase,approve})
+      .catch((err:unknown) => {
+        if (activeRequestId.current === decision.requestId) {
+          setNotice(err instanceof Error ? err.message : String(err));
+          stopTurn();
+        }
+      });
+  },[agentDecision,stopTurn]);
+
   const send = useCallback(
     (prompt: string) => {
-      if (editInFlight.current !== null || activeRequestId.current !== null || sessionPaths.length === 0) {
+      const useAgent=agentMode && agentAvailable;
+      if (editInFlight.current !== null || activeRequestId.current !== null ||
+        (useAgent ? agentSelection.length===0 : sessionPaths.length===0)) {
         return;
       }
       const id = makeRequestId();
       completedRequestId.current = null;
       activeRequestId.current = id;
       dispatch({ type: "start", requestId: id, prompt });
+      setLastAgentTurn(useAgent);
+      setAgentDecision(null);
+      setDecisionBusy(false);
+      decisionInFlight.current=false;
       setSuggestion(null);
       setNotice(null);
       setStatusNote(null);
       setReasoning({ requestId: id, text: "" });
       setTurnDuration(null);
       turnStartedAtRef.current = Date.now();
-      void startChat(id, prompt, providerId, model !== "" ? model : null, effort)
+      const started = useAgent
+        ? invoke<void>("agent_start",{requestId:id,prompt,provider:providerId,model:model||null,selection:agentSelection}).then(()=>undefined)
+        : startChat(id,prompt,providerId,model||null,effort);
+      void started
         .then((result) => {
           if ((activeRequestId.current === id || completedRequestId.current === id) &&
               result !== undefined && result.omittedMessages > 0) {
@@ -702,7 +765,7 @@ export function App() {
           }
         });
     },
-    [providerId, model, effort, sessionPaths.length],
+    [providerId, model, effort, sessionPaths.length, agentMode, agentAvailable, agentSelection],
   );
 
   /** Retry/Regenerate: drop the backend transcript tail and re-ask the same
@@ -711,6 +774,7 @@ export function App() {
    * completed exchange is never duplicated in the backend history. */
   const reaskLast = useCallback(
     (includeReply: boolean) => {
+      if (lastAgentTurn) return;
       if (editInFlight.current !== null || activeRequestId.current !== null || sessionPaths.length === 0) {
         return;
       }
@@ -754,7 +818,7 @@ export function App() {
           }
         });
     },
-    [chat.messages, providerId, model, effort, sessionPaths.length],
+    [chat.messages, providerId, model, effort, sessionPaths.length, lastAgentTurn],
   );
 
   /** "Reduce context": halve the per-request token cap (or seed it at half
@@ -913,6 +977,9 @@ export function App() {
     if (editInFlight.current !== null) return;
     stopTurn();
     dispatch({ type: "reset" });
+    setLastAgentTurn(false);
+    setAgentMode(false);
+    setAgentSelection([]);
     setSuggestion(null);
     setNotice(null);
     setStatusNote(null);
@@ -964,8 +1031,8 @@ export function App() {
     loadModels(providerId, true);
   }, [providerId, loadModels]);
 
-  const openSettings = useCallback(() => setView("settings"), []);
-  const openSetup = useCallback(() => setView("wizard"), []);
+  const openSettings = useCallback(() => {stopTurn();setView("settings");}, [stopTurn]);
+  const openSetup = useCallback(() => {stopTurn();setView("wizard");}, [stopTurn]);
   const dismissNotice = useCallback(() => setNotice(null), []);
   const dismissChatError = useCallback(() => dispatch({ type: "clearError" }), []);
 
@@ -1072,7 +1139,7 @@ export function App() {
     summary ?? { files: 0, totalBytes: 0, estimatedTokens: 0, truncated: false };
   const lastMessage = chat.messages[chat.messages.length - 1] ?? null;
   const canRegenerate =
-    !streaming && !contextEditing &&
+    !streaming && !contextEditing && !lastAgentTurn &&
     lastMessage !== null &&
     lastMessage.role === "assistant" &&
     !lastMessage.pending &&
@@ -1211,7 +1278,7 @@ export function App() {
             message={chat.error ?? notice ?? ""}
             onOpenSettings={openSettings}
             onOpenSetup={openSetup}
-            onRetry={chat.error !== null ? () => reaskLast(false) : null}
+            onRetry={chat.error !== null && !lastAgentTurn ? () => reaskLast(false) : null}
             onDismiss={chat.error !== null ? dismissChatError : dismissNotice}
           />
         )}
@@ -1237,7 +1304,7 @@ export function App() {
               /> : <MessageList
                 t={t}
                 messages={chat.messages}
-                thinking={streaming}
+                thinking={streaming && agentDecision === null}
                 elapsed={elapsedSeconds}
                 reasoning={reasoningView}
               />}
@@ -1274,11 +1341,19 @@ export function App() {
             </button>
           )}
         </div>
+        {agentAvailable && <div className="agent-toolbar">
+          <button type="button" aria-pressed={agentMode} disabled={streaming || preparing || contextEditing}
+            onClick={()=>{setAgentMode(!agentMode);setAgentSelection([]);}}>{t("agent.toggle")}{agentMode ? " ? "+agentSelection.length : ""}</button>
+          {agentMode && <span>{t("agent.agentTurn")}</span>}
+          {lastAgentTurn && !streaming && <span>{t("agent.noRetry")}</span>}
+        </div>}
+        {agentMode && <div hidden={streaming}><AgentPicker t={t} selected={agentSelection} onChange={setAgentSelection} disabled={streaming||preparing||contextEditing}/></div>}
+        {agentDecision && streaming && <AgentApproval t={t} decision={agentDecision} busy={decisionBusy} onDecision={decideAgent}/>}
         <Composer
           ref={composerRef}
           t={t}
           streaming={streaming}
-          disabled={sessionPaths.length === 0 || contextEditing || preparing || providerId === null}
+          disabled={(agentMode && agentAvailable ? agentSelection.length===0 : sessionPaths.length===0) || contextEditing || preparing || providerId === null}
           suggestion={suggestion}
           onSend={send}
           onStop={stopTurn}

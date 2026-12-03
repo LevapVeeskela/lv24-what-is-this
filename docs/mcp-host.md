@@ -89,3 +89,49 @@ Remaining: bind this coordinator to the Desktop chat request lifecycle,
 tool selection, approval/review cards and cancellation; verify real
 tool-capable models; add Streamable HTTP, integrated file/web tools,
 voice input/output, and release integration.
+
+## Stage 3: Desktop agent chat
+
+For OpenAI-compatible providers, use the MCP tools toggle above the
+composer. Enable trusted servers in MCP integrations, explicitly probe
+each server, and select the desired tools (up to 32 from four servers).
+The selected descriptions and schemas are disclosed to the model when
+the question is submitted. Agent mode also permits questions without
+selected files. Ordinary file chat is unchanged.
+
+The model proposes one call at a time. The approval card shows the exact
+server, tool and JSON arguments. Execute once or deny. Execution rechecks
+the registry and current advertised tool metadata. A separate review card
+shows the bounded result; explicitly forward it to the same model, or
+withhold it. No result is sent merely by approving execution. Decisions
+are single-use, scoped to the request, call ID and phase, expire after
+five minutes, and are cleared by cancellation. Stopping a turn cannot
+undo tool side effects that have already occurred. Do not blindly retry
+agent turns; retry/regenerate are disabled for them. The user may submit
+a new question. Only the final assistant answer enters regular history.
+
+Agent rounds are currently non-streaming and use the provider default
+reasoning effort. Tool capability is not inferred from an arbitrary model
+name; incompatible servers return a visible error. Model-side input
+budgets for tool schemas and results are byte-bounded rather than exact
+token counts. The MCP subprocess is not a sandbox.
+
+Windows validation: 130 frontend tests passed, including approval/review,
+request replacement and cancellation. Typecheck, lint, build and Rust
+Clippy passed. Native WebView2 used an isolated config, real Node stdio
+fixture and deterministic OpenAI-style HTTP fixture: exactly one tool
+execution, zero execution before approval, no disclosure until review,
+two model requests, final answer. Layout passed at 640/760/900/1200 px.
+Screenshots:
+
+- [Approval](screenshots/agent-approval.png)
+- [Result review](screenshots/agent-review.png)
+- [Final answer](screenshots/agent-answer.png)
+
+Reproduce with the debug GUI binary: set WIT_TEST_AGENT_ONLY=1 and run
+node scripts/capture_desktop_docs.mjs on Windows. Uses synthetic data
+only. This does not prove real LLM tool-call capability.
+
+Remaining: real model compatibility, real filesystem/search checks,
+Streamable HTTP, additional provider adapters, voice STT/TTS and
+multilingual release README refresh.

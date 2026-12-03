@@ -4,6 +4,7 @@
 //! No command ever returns secret values: DTOs carry `has_key` booleans
 //! and errors are sanitized messages.
 
+pub mod agent;
 pub mod chat;
 pub mod mcp;
 pub mod providers;

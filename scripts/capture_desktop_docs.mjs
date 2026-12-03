@@ -1,7 +1,7 @@
 // Real Tauri WebView2 screenshots with an isolated synthetic fixture.
 import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -40,7 +40,25 @@ await mkdir(out, { recursive: true });
 await writeFile(join(fixture, "README.md"), "# Example project\nA small HTTP service for reading project status.\n");
 await writeFile(join(fixture, "server.ts"), "export const status = () => ({ ok: true, version: '1.0' });\n");
 await writeFile(join(fixture, "config.json"), JSON.stringify({ port: 8080, logLevel: "info" }, null, 2));
+const agentOnly = process.env.WIT_TEST_AGENT_ONLY === "1";
+const marker = join(root,"agent-executions.txt");
+let agentRounds = 0;
 let chatCalls = 0;
+if (agentOnly) {
+  const script = join(root,"agent-fixture.cjs");
+  await writeFile(script, [
+    "const fs=require('node:fs');",
+    "const rl=require('node:readline').createInterface({input:process.stdin});",
+    "rl.on('line',line=>{const m=JSON.parse(line);const reply=result=>console.log(JSON.stringify({jsonrpc:'2.0',id:m.id,result}));",
+    "if(m.method==='initialize')reply({protocolVersion:'2025-06-18',capabilities:{tools:{}},serverInfo:{name:'fixture',version:'1'}});",
+    "else if(m.method==='tools/list')reply({tools:[{name:'search',description:'Search synthetic evidence',inputSchema:{type:'object'},annotations:{readOnlyHint:true}}]});",
+    "else if(m.method==='tools/call'){fs.appendFileSync(process.argv[2],'called\\n');reply({content:[{type:'text',text:'SYNTHETIC_TOOL_EVIDENCE'}],isError:false});}});"
+  ].join("\n"));
+  await writeFile(join(configDir,"mcp.json"),JSON.stringify({version:1,servers:{fixture:{enabled:true,command:process.execPath,args:[script,marker],env:[],cwd:null}}}));
+}
+async function executions() {
+  try{return (await readFile(marker,"utf8")).trim().split("\n").filter(Boolean).length;}catch(e){if(e.code==="ENOENT")return 0;throw e;}
+}
 const answer = [
   "## Project overview\n\n",
   "This is a small **HTTP service** that exposes a health/status response. The selected files describe its behavior and configuration.\n\n",
@@ -58,6 +76,17 @@ const server = createServer(async (req, res) => {
   for await (const c of req) body += c;
   const payload = JSON.parse(body);
   if (!JSON.stringify(payload.messages).includes("status")) { res.writeHead(400); return res.end(); }
+  if (agentOnly) {
+    agentRounds++;
+    const result=payload.messages.find(m=>m.role==="tool");
+    let reply;
+    if (!result && payload.tools?.length===1 && payload.stream===false) {
+      reply={choices:[{finish_reason:"tool_calls",message:{role:"assistant",content:null,tool_calls:[{id:"fixture-call",type:"function",function:{name:payload.tools[0].function.name,arguments:JSON.stringify({query:"status"})}}]}}]};
+    } else if(result?.tool_call_id==="fixture-call" && result.content.includes("SYNTHETIC_TOOL_EVIDENCE")) {
+      reply={choices:[{finish_reason:"stop",message:{role:"assistant",content:"Verified synthetic evidence."}}]};
+    } else {res.writeHead(400);return res.end();}
+    res.setHeader("content-type","application/json");return res.end(JSON.stringify(reply));
+  }
   chatCalls++;
   res.writeHead(200, { "Content-Type": "text/event-stream" });
   await sleep(3500);
@@ -157,7 +186,37 @@ try {
   }, "Vite");
   let page;
   const dragOnly = process.env.WIT_TEST_EXPLORER_DRAG_ONLY === "1";
-  if (!dragOnly) {
+  if (agentOnly) {
+    page=await open("light");
+    await page.ev("document.querySelector('.agent-toolbar button').click()");
+    await wait(()=>page.ev("!!document.querySelector('.agent-server button') && !document.querySelector('.agent-server button').disabled"),"enabled MCP fixture");
+    await page.ev("document.querySelector('.agent-server button').click()");
+    await wait(()=>page.ev("!!document.querySelector('.agent-tool-choice input')"),"tool discovered");
+    await page.ev("document.querySelector('.agent-tool-choice input').click()");
+    await page.ev("document.querySelector('.suggestion-card').click()");
+    await wait(()=>page.ev("!document.querySelector('.composer-action.send').disabled"),"agent composer ready");
+    await page.ev("document.querySelector('.composer-action.send').click()");
+    await wait(()=>page.ev("!!document.querySelector('.agent-approval') && document.querySelector('.agent-approval').textContent.includes('Execute once')"),"native approval");
+    if (await executions() !== 0 || agentRounds !== 1) throw Error("Tool ran before approval");
+    await page.capture("agent-approval");
+    await page.ev("document.querySelector('.agent-approval-actions button:last-child').click()");
+    await wait(()=>page.ev("document.querySelector('.agent-approval')?.textContent.includes('SYNTHETIC_TOOL_EVIDENCE')"),"native result review");
+    if (await executions() !== 1 || agentRounds !== 1) throw Error("Unexpected execution/disclosure count");
+    await page.capture("agent-review");
+    for (const width of [640,760,900,1200]) {
+      await page.resize(width,680);
+      const bounds=await page.ev("(() => { const items=[...document.querySelectorAll('.agent-approval,.agent-approval-actions button,.composer-box,.composer-action')];return items.every(e=>{const r=e.getBoundingClientRect();return r.right<=innerWidth+1&&r.bottom<=innerHeight+1&&r.left>=0;}); })()");
+      if(!bounds)throw Error("Agent layout overflow at "+width);
+      console.log("AGENT_LAYOUT=PASS",width);
+    }
+    await page.ev("document.querySelector('.agent-approval-actions button:last-child').click()");
+    await wait(()=>page.ev("document.querySelector('.message-assistant')?.textContent.includes('Verified synthetic evidence.') && !!document.querySelector('.composer-action.send')"),"agent answer");
+    if(await executions()!==1 || agentRounds!==2)throw Error("Unexpected final count");
+    await page.resize(1200,800);
+    await page.capture("agent-answer");
+    console.log("NATIVE_AGENT=PASS");
+  }
+  if (!dragOnly && !agentOnly) {
   page = await open("light");
   await page.capture("welcome-light");
   await page.ev("document.querySelector('.sidebar-settings').click()");
@@ -197,7 +256,7 @@ try {
     await page.nativeViewport();
   }
   }
-  if (dragOnly || process.env.WIT_TEST_EXPLORER_DRAG === "1") {
+  if (!agentOnly && (dragOnly || process.env.WIT_TEST_EXPLORER_DRAG === "1")) {
     page = await open("light");
     await page.nativeViewport();
     console.log("DRAG_AUDIT_SETUP", await page.ev("(async () => { window.__witDragAudit = []; const resource = performance.getEntriesByType('resource').find(e => e.name.includes('@tauri-apps_api_event.js')); if (!resource) return 'event module not found'; const mod = await import(resource.name); for (const type of [mod.TauriEvent.DRAG_ENTER,mod.TauriEvent.DRAG_DROP,mod.TauriEvent.DRAG_LEAVE]) await mod.listen(type, e => window.__witDragAudit.push({type, count:e.payload?.paths?.length ?? 0})); for (const type of ['dragenter','drop']) document.addEventListener(type, e => window.__witDragAudit.push({type, count:e.dataTransfer?.files.length ?? 0}), true); return 'audit installed'; })()"));
@@ -217,8 +276,8 @@ try {
     }
     console.log("EXPLORER_DRAG_E2E=PASS");
   }
-  if (chatCalls !== (dragOnly ? 0 : 1)) throw Error("Unexpected explicit chat request count");
-  if (!dragOnly) console.log("SCREENSHOTS=PASS");
+  if (chatCalls !== (dragOnly || agentOnly ? 0 : 1)) throw Error("Unexpected explicit chat request count");
+  if (!dragOnly && !agentOnly) console.log("SCREENSHOTS=PASS");
 } finally {
   await stopGui();
   vite.kill();
