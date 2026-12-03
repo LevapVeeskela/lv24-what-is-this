@@ -317,7 +317,7 @@ pub fn assemble_cancellable(
         // readable one).
         let limit = cfg.max_file_bytes.min(remaining);
         super::checkpoint(cancelled)?;
-        let raw = match read_bounded(&walked.absolute, limit) {
+        let raw = match read_bounded(&walked.absolute, limit, cfg.follow_symlinks) {
             Ok(raw) => raw,
             Err(_) => {
                 outcomes.push(Outcome::AssemblySkip {
@@ -1020,8 +1020,8 @@ fn fence_language(relative: &str) -> &str {
 ///
 /// The extra byte is what lets the caller detect an over-cap file or more
 /// content without ever holding more than one byte above the cap in memory.
-fn read_bounded(path: &Path, cap: usize) -> std::io::Result<Vec<u8>> {
-    let file = std::fs::File::open(path)?;
+fn read_bounded(path: &Path, cap: usize, follow: bool) -> std::io::Result<Vec<u8>> {
+    let file = super::safe_file::open_regular(path, follow)?;
     let mut bytes = Vec::new();
     file.take(cap.saturating_add(1) as u64)
         .read_to_end(&mut bytes)?;

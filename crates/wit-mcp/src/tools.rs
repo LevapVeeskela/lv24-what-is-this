@@ -170,6 +170,9 @@ pub struct AskParams {
     /// Prefer paths matching question terms (default: false).
     #[serde(default)]
     pub relevant: bool,
+    /// Rank by path and bounded local content-prefix matches (default: false).
+    #[serde(default)]
+    pub content_relevant: bool,
 }
 
 /// Parameters of the `wit_list_models` tool.
@@ -204,11 +207,18 @@ pub struct PreviewParams {
 /// exactly like `ask`, build context with `walk`+`assemble`, stream the chat
 /// and concatenate the answer. Returns `{answer, provider, model, usage,
 /// context}` where `context` is a summary, never file contents.
-pub async fn ask_tool(app: &AppContext, params: AskParams) -> Result<String, String> {
+pub(crate) async fn ask_tool(
+    app: &AppContext,
+    params: AskParams,
+    prepared: impl AsyncFnOnce(),
+) -> Result<String, String> {
     let config = app.config.clone();
     let question = params.question;
     wit_core::validate_question(&question).map_err(|e| e.to_string())?;
-    let ranking_question = params.relevant.then(|| question.clone());
+    if params.relevant && params.content_relevant {
+        return Err("relevant and content_relevant are mutually exclusive".into());
+    }
+    let ranking_question = (params.relevant || params.content_relevant).then(|| question.clone());
     // Validate and resolve inputs in the same bounded blocking job as the
     // filesystem walk, so OS keychain and metadata calls cannot block an
     // async worker. Selection errors still precede provider resolution.
@@ -237,7 +247,12 @@ pub async fn ask_tool(app: &AppContext, params: AskParams) -> Result<String, Str
         let mut walked = walk_cancellable(&selections, &config.context, cancelled)
             .map_err(|err| err.to_string())?;
         if let Some(question) = ranking_question {
-            prioritize_paths(&mut walked, &question);
+            if params.content_relevant {
+                wit_core::prioritize_content(&mut walked, &config.context, &question, cancelled)
+                    .map_err(|err| err.to_string())?;
+            } else {
+                prioritize_paths(&mut walked, &question);
+            }
         }
         let bundle = assemble_cancellable(
             &walked,
@@ -250,6 +265,7 @@ pub async fn ask_tool(app: &AppContext, params: AskParams) -> Result<String, Str
         Ok((provider_id, pcfg, model, key, bundle))
     })
     .await?;
+    prepared().await;
     let messages = wit_core::checked_opening_messages(
         &bundle,
         &question,

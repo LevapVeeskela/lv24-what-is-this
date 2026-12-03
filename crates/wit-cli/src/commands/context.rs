@@ -9,6 +9,7 @@ pub fn run(action: &ContextAction, cli: &Cli) -> wit_core::Result<()> {
         ContextAction::Preview {
             provider,
             question,
+            content_relevant,
             paths,
         } => {
             let (_, loaded) = common::load_config(cli)?;
@@ -22,7 +23,16 @@ pub fn run(action: &ContextAction, cli: &Cli) -> wit_core::Result<()> {
             };
             let mut walked = wit_core::walk(paths, &loaded.config.context)?;
             if let Some(question) = question {
-                wit_core::prioritize_paths(&mut walked, question);
+                if *content_relevant {
+                    wit_core::prioritize_content(
+                        &mut walked,
+                        &loaded.config.context,
+                        question,
+                        &|| false,
+                    )?;
+                } else {
+                    wit_core::prioritize_paths(&mut walked, question);
+                }
             }
             let bundle = wit_core::assemble(&walked, &loaded.config.context, window, output)?;
             println!(

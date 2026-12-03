@@ -792,3 +792,46 @@ provider reasoning never appears. Existing plain and JSON output unchanged.
 MCP ask and context preview expose the same successful JSON object as both
 structuredContent and the existing single text block. Existing list arrays
 remain text-only for compatibility. Tool errors remain tool-level errors.
+
+
+### Wave 5 verified prefix index and hybrid lexical relevance (5A/5B)
+Opt-in content relevance ranks path matches plus query-token overlap in the
+first 8192 current bytes of at most 256 eligible text files, ordered by
+path relevance before scanning. Directly selected text remains highest
+priority. No network embeddings, no semantic-similarity claim. Inspect no
+skipped file, recheck current name/secret/symlink/size policy before opening,
+and reject binary prefixes. Cache only SHA-256 prefix digests and at most
+512 process-keyed token hashes per entry in a bounded, single-snapshot
+in-memory index. Cache hits require freshly read identical prefix bytes;
+changed, deleted, renamed or excluded entries are not carried forward.
+No body persistence and no reuse of classification or final prompt bytes.
+Cancellation leaves the original walk and index unchanged. Default and
+existing path-only relevance stay unchanged. CLI --content-relevant and
+MCP content_relevant are explicit and mutually exclusive with path-only
+relevance. CLI preview --content-relevant requires a question.
+
+### Wave 5 safer regular-file opens (5I)
+Use nonblocking regular-file open on Unix, with O_NOFOLLOW for the final
+component when symlinks are disabled. On Windows, use OPEN_REPARSE_POINT
+when symlinks are disabled and reject reparse handles. Verify the opened
+handle is a regular file before sniff/read. This reduces final-component
+replacement risk and FIFO blocking, but does not make ancestor resolution
+or concurrent file writes race-free.
+
+
+### Wave 5 MCP schemas and progress (5F)
+The successful object-shaped ask and preview results publish outputSchema
+covering their actual properties and file status representation. Preserve
+legacy text and structuredContent equality. When a caller supplies
+_meta.progressToken, report monotonic progress for starting, context
+prepared (ask only), and successful completion. No progress notifications
+without a token, no private paths, file text, answer or key in notifications.
+Progress delivery failures do not fail the tool. A cancelled call drops its
+ongoing work; no success completion on error or cancellation.
+
+
+### Wave 5 CLI shell completion (5E)
+The offline completions subcommand writes a static completion script for
+the chosen shell (bash, elvish, fish, powershell, zsh) to stdout from the
+same clap command graph used by the parser. No configuration, keys, update
+check, shell-profile changes or network access at runtime.

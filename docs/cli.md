@@ -414,3 +414,23 @@ is no done record. --ndjson and --json are mutually exclusive. Offline
 context preview, local discovery and NDJSON skip the daily update notifier.
 Questions are nonblank and limited to 64 KiB UTF-8; a known provider
 window is checked against the complete estimated opening messages.
+
+
+## Local content relevance and shell completions
+
+    what-is-this ask --content-relevant -q "parser" ./src
+    what-is-this context preview --content-relevant -q "parser" ./src
+    what-is-this completions powershell
+    what-is-this completions bash
+
+Content relevance is opt-in, mutually exclusive with path-only ask
+--relevant. It combines path matches with local token overlap in bounded
+file prefixes, prioritizing directly selected files. Up to 256 candidates
+and 8192 bytes per candidate are inspected. The preview never emits file
+bodies; no embeddings or network service are used. Unscanned files retain
+path-only scores.
+
+The completion command emits a script for bash, elvish, fish, powershell,
+or zsh from the CLI grammar. It does not load config or contact a provider
+or update server. Review the generated script before adding it to your
+shell profile; the command does not install it automatically.

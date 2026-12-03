@@ -27,6 +27,16 @@ pub async fn dispatch(cli: &Cli) -> wit_core::Result<()> {
         Command::Doctor { network } => doctor::run(cli, *network).await,
         Command::Mcp => mcp::run(cli).await,
         Command::Menu { action } => menu::run(action, cli.config.as_deref()).await,
+        Command::Completions { shell } => {
+            use clap::CommandFactory as _;
+            clap_complete::generate(
+                *shell,
+                &mut Cli::command(),
+                "what-is-this",
+                &mut std::io::stdout().lock(),
+            );
+            Ok(())
+        }
         Command::Update(args) => update::run(args, cli).await,
         Command::Open {
             provider,
@@ -41,6 +51,7 @@ pub async fn dispatch(cli: &Cli) -> wit_core::Result<()> {
             json,
             ndjson,
             relevant,
+            content_relevant,
             paths,
         } => {
             ask::run(
@@ -54,7 +65,13 @@ pub async fn dispatch(cli: &Cli) -> wit_core::Result<()> {
                 } else {
                     ask::OutputMode::Plain
                 },
-                *relevant,
+                if *content_relevant {
+                    ask::Ranking::Content
+                } else if *relevant {
+                    ask::Ranking::Path
+                } else {
+                    ask::Ranking::Default
+                },
                 paths,
                 cli,
             )

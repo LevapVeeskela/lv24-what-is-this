@@ -27,6 +27,7 @@ wit-update = { path = "crates/wit-update", version = "0.1.1" }
 anyhow = "1"
 base64 = "0.23.1"
 clap = { version = "4.6.10", features = ["derive"] }
+clap_complete = "4.6.12"
 directories = "6.0.0"
 dialoguer = "0.12.0"
 ed25519-dalek = { version = "3.0.0", features = ["rand_core"] }

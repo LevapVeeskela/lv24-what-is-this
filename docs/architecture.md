@@ -149,3 +149,20 @@ estimate. NDJSON forwards answer deltas without accumulating a second copy
 of the answer; successful completion requires the adapter's Done event and
 successful task completion. MCP keeps its text compatibility representation
 alongside structured object results.
+
+
+## Verified prefix index and regular-file handles
+
+The optional relevance pass re-reads up to 256 eligible prefixes (8192
+bytes each) under current classification/policy checks. A SHA-256 match
+allows reuse of bounded keyed token hashes from the previous in-memory
+snapshot; deleted, renamed, excluded and changed prefixes are not reused.
+No raw content is cached, no index is written to disk, and final prompt
+assembly still reads current bytes. This is lexical ranking, not semantic
+embedding retrieval. ContentIndex can also be caller-owned.
+
+Sniffing, ranking and prompt assembly share a regular-file open helper.
+Unix uses O_NONBLOCK and, when following is disabled, O_NOFOLLOW. Windows
+uses OPEN_REPARSE_POINT and rejects reparse handles in non-follow mode.
+The opened handle must be regular. These checks do not establish a
+race-free chain of ancestor handles; the residual TOCTOU risk remains.

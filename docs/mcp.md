@@ -246,3 +246,18 @@ with the same object as the existing JSON text content block. The legacy
 text block remains available. Provider/model listing arrays retain their
 previous text-block format, and failures retain the tool-error contract.
 Question size and estimated opening-window limits match the CLI.
+
+
+## Content relevance, schemas and progress
+
+wit_ask accepts content_relevant (boolean, default false), mutually exclusive
+with relevant. It combines local path and bounded prefix token matches. No
+embedding request is issued. Object-shaped ask and preview results advertise
+outputSchema and retain both structuredContent and the original JSON text.
+
+A caller can supply _meta.progressToken on tools/call. Preview reports start
+and successful completion; ask also reports context prepared before
+generation. These are milestones, not token or file counts. Notifications
+contain only a token, progress/total and a generic phase description. A
+failed request does not emit a success completion. No notification is sent
+without a token.

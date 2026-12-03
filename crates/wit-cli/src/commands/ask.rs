@@ -24,6 +24,13 @@ use crate::cli::Cli;
 
 /// Explicit CLI output contract.
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Ranking {
+    Default,
+    Path,
+    Content,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum OutputMode {
     Plain,
     Json,
@@ -45,7 +52,7 @@ pub async fn run(
     provider: Option<&str>,
     model: Option<&str>,
     output: OutputMode,
-    relevant: bool,
+    ranking: Ranking,
     paths: &[PathBuf],
     cli: &Cli,
 ) -> wit_core::Result<()> {
@@ -68,8 +75,12 @@ pub async fn run(
     }
 
     let mut walked = walk(paths, &loaded.config.context)?;
-    if relevant {
-        prioritize_paths(&mut walked, question);
+    match ranking {
+        Ranking::Default => {}
+        Ranking::Path => prioritize_paths(&mut walked, question),
+        Ranking::Content => {
+            wit_core::prioritize_content(&mut walked, &loaded.config.context, question, &|| false)?;
+        }
     }
     let bundle = assemble(
         &walked,

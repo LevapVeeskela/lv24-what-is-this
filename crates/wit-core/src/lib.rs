@@ -23,9 +23,10 @@ pub use config::{
     UiConfig, UpdateConfig,
 };
 pub use context::{
-    ContextBundle, ContextFile, ContextFileStatus, SkipReason, WalkResult, WalkStatus, WalkedFile,
-    assemble, assemble_cancellable, effective_byte_budget, effective_token_budget, estimate_tokens,
-    prioritize_paths, walk, walk_cancellable,
+    ContentIndex, ContextBundle, ContextFile, ContextFileStatus, IndexStats, SkipReason,
+    WalkResult, WalkStatus, WalkedFile, assemble, assemble_cancellable, effective_byte_budget,
+    effective_token_budget, estimate_tokens, prioritize_content, prioritize_paths, walk,
+    walk_cancellable,
 };
 pub use error::{Result, WitError};
 pub use locale::{SUPPORTED_LOCALES, resolve_locale, system_locale};

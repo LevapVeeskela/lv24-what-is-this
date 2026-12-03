@@ -549,7 +549,7 @@ fn classify_file(
     if bytes > cfg.max_file_bytes as u64 {
         return sized(bytes, WalkStatus::TooLarge);
     }
-    match std::fs::File::open(absolute) {
+    match super::safe_file::open_regular(absolute, cfg.follow_symlinks) {
         Ok(file) => match head_contains_nul(file) {
             Ok(true) => sized(bytes, WalkStatus::Binary),
             Ok(false) => sized(bytes, WalkStatus::Text),
@@ -600,7 +600,7 @@ fn secret_components(path: &Path, secrets: &GlobSet) -> bool {
 type MatcherCache = Option<(Vec<String>, GlobSet)>;
 static EXTRA_MATCHER: OnceLock<Mutex<MatcherCache>> = OnceLock::new();
 
-fn cached_extra_matcher(patterns: &[String]) -> Result<GlobSet> {
+pub(super) fn cached_extra_matcher(patterns: &[String]) -> Result<GlobSet> {
     let cache = EXTRA_MATCHER.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = cache.lock()
         && let Some((key, matcher)) = guard.as_ref()
@@ -660,7 +660,7 @@ fn compile_secret_matcher() -> Result<GlobSet> {
 }
 
 /// True when `name` or `relative` matches the set.
-fn matches(set: &GlobSet, name: &str, relative: &str) -> bool {
+pub(super) fn matches(set: &GlobSet, name: &str, relative: &str) -> bool {
     set.is_match(name) || set.is_match(relative)
 }
 

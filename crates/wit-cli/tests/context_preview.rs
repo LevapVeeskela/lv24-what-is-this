@@ -57,3 +57,67 @@ fn preview_rejects_unknown_provider_before_walk() {
         .code(3)
         .stdout("");
 }
+
+#[test]
+fn content_relevance_preview_requires_question() {
+    let home = common::TestHome::new();
+    let file = home.work_file("a.txt", "parser");
+    home.cmd()
+        .args(["context", "preview", "--content-relevant"])
+        .arg(file)
+        .assert()
+        .code(2)
+        .stdout("");
+}
+
+#[test]
+fn hybrid_preview_selects_matching_body_without_serializing_it() {
+    let home = TestHome::new();
+    home.write_config("version = 1\n[context]\nmax_files = 1\nmax_file_bytes = 131072\nmax_total_bytes = 1048576\nuse_gitignore = true\nfollow_symlinks = false\nskip_secret_files = true\nextra_ignore = []\n");
+    let a = home.work_file("a.txt", "UNRELATED_FIXTURE");
+    home.work_file("z.txt", "parser PRIVATE_FIXTURE");
+    home.work_file(".env", "parser SECRET_FIXTURE");
+    let out = home
+        .cmd()
+        .args(["context", "preview", "--content-relevant", "-q", "parser"])
+        .arg(a.parent().unwrap())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(!text.contains("FIXTURE"));
+    let value: Value = serde_json::from_str(&text).unwrap();
+    let files = value["files"].as_array().unwrap();
+    assert!(
+        files
+            .iter()
+            .any(|f| f["path"] == "z.txt" && f["status"] == "included")
+    );
+    assert!(
+        files
+            .iter()
+            .any(|f| f["path"] == ".env" && f["status"] == json!({"skipped":"secret"}))
+    );
+}
+
+#[test]
+fn shell_completion_is_offline_even_with_invalid_config() {
+    let home = TestHome::new();
+    home.write_config("not valid TOML [");
+    for shell in ["bash", "elvish", "fish", "powershell", "zsh"] {
+        let out = home.cmd().args(["completions", shell]).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{shell}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains("what-is-this"), "{shell}");
+        assert!(text.contains("content-relevant"), "{shell}");
+        assert!(out.stderr.is_empty(), "{shell}");
+    }
+}

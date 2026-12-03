@@ -141,6 +141,7 @@ pub fn should_run_daily_check(command: &Command) -> bool {
             | Command::Menu { .. }
             | Command::Open { .. }
             | Command::Context { .. }
+            | Command::Completions { .. }
             | Command::Providers {
                 action: crate::cli::ProvidersAction::Discover
             }
@@ -280,6 +281,7 @@ mod tests {
             action: crate::cli::ContextAction::Preview {
                 provider: None,
                 question: None,
+                content_relevant: false,
                 paths: vec!["a.txt".into()],
             }
         }));
@@ -290,6 +292,7 @@ mod tests {
             json: false,
             ndjson: true,
             relevant: false,
+            content_relevant: false,
             paths: vec!["a.txt".into()],
         }));
         assert!(!should_run_daily_check(&Command::Menu {

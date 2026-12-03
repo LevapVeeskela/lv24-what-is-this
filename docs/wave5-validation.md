@@ -103,3 +103,25 @@ Residual security work: race-resistant handle-based filesystem opening,
 provider cache identity migration, IPC authorization audit and prompt-
 injection defense-in-depth. Name-based secret filtering is not a general
 DLP guarantee. Token counts are estimates, not exact tokenizers.
+
+
+## Stage 5: verified local relevance and machine interfaces
+
+A bounded, process-local or caller-owned ContentIndex re-reads current
+prefix bytes and checks SHA-256 before reusing token hashes. Regression
+tests cover same-length replacement with restored mtime, rename/deletion,
+ignore-rule changes, direct-root priority, bounded candidates and cancellation.
+Only the inspected prefix is indexed; content beyond the prefix is not
+represented. This saves tokenization work on hits, not filesystem I/O, and
+no performance speedup is asserted without a benchmark.
+
+Shared regular-file handle checks narrow final-component races; Unix FIFO
+and no-follow tests exercise the actual open helper. Ancestor races and
+concurrent file writes remain out of scope. Windows non-follow opens
+conservatively reject reparse-point handles.
+
+MCP output schemas and opt-in progress milestones preserve old JSON text.
+Stdio regression tests cover token presence/absence, monotonic milestones,
+no private fields and failure without completion. CLI uses clap_complete
+from the parser command graph to generate five supported shell scripts;
+generation is offline and does not mutate shell profiles.

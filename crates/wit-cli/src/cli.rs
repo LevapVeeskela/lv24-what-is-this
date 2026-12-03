@@ -100,8 +100,11 @@ pub enum Command {
         #[arg(long, conflicts_with = "json")]
         ndjson: bool,
         /// Prefer files whose paths match the question.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "content_relevant")]
         relevant: bool,
+        /// Rank by path and bounded local content-prefix matches.
+        #[arg(long, conflicts_with = "relevant")]
+        content_relevant: bool,
         /// Files or directories to ask about.
         #[arg(value_name = "PATH", num_args(1..), required = true)]
         paths: Vec<PathBuf>,
@@ -110,6 +113,11 @@ pub enum Command {
     Context {
         #[command(subcommand)]
         action: ContextAction,
+    },
+    /// Generate an offline shell completion script on stdout.
+    Completions {
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
     },
     /// Check for, apply or roll back a release update.
     Update(UpdateArgs),
@@ -187,6 +195,9 @@ pub enum ContextAction {
         /// Prefer paths that match these question terms.
         #[arg(short, long, value_name = "QUESTION")]
         question: Option<String>,
+        /// Include bounded local content-prefix matches in ranking.
+        #[arg(long, requires = "question")]
+        content_relevant: bool,
         /// Files or directories to preview.
         #[arg(value_name = "PATH", num_args(1..), required = true)]
         paths: Vec<PathBuf>,
