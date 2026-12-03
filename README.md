@@ -10,19 +10,21 @@
 
 What is this? turns a selection of local files and directories into a bounded, reviewable context for a language model. Use your own cloud API or local runtime; there is no required account, subscription, or proprietary model service.
 
-> This README describes the current source tree. The published release may be behind it; check the [release notes](https://github.com/LevapVeeskela/lv24-what-is-this/releases) before expecting new flags or UI features in an installed binary.
+> **Release status.** The published release is **v0.1.2**. This README also documents unreleased work committed through `ff1ebae` on the development branch. The desktop MCP assistant, provider-native tool calling, Streamable HTTP, managed npm package installation, and voice input/read-aloud are **not** part of v0.1.2. Check the [release notes](https://github.com/LevapVeeskela/lv24-what-is-this/releases) before expecting them in an installed binary.
 
 ![Light workspace with selected files and quick prompts](docs/screenshots/welcome-light.png)
 
 ## What you can do
 
-| Interface | Capabilities |
-|---|---|
-| Windows desktop | Explorer launch, drag-and-drop, context inspection and editing, provider/model selection, streaming Markdown chat, cancel/retry/regenerate, light/dark/system themes |
-| CLI | One-shot answers, interactive chat, JSON or versioned NDJSON, offline context preview, shell completions, provider setup and diagnostics |
-| MCP | Four tools over stdio, structured ask/preview results, progress notifications and cancellation |
-| Core | Parallel file classification, bounded context, verified lexical index, optional local embeddings, history projection and compaction, provider retries for model listing |
-| Local inference | Discover Ollama, LM Studio, vLLM and llama.cpp; explicitly opt into local semantic ranking or server tokenization |
+| Interface | Status | Capabilities |
+|---|---|---|
+| Windows desktop | v0.1.2 | Explorer launch, drag-and-drop, context inspection and editing, provider/model selection, streaming Markdown chat, cancel/retry/regenerate, light/dark/system themes |
+| CLI | v0.1.2 | One-shot answers, interactive chat, JSON or versioned NDJSON, offline context preview, shell completions, provider setup and diagnostics |
+| MCP server | v0.1.2 | Four tools over stdio, structured ask/preview results, progress notifications and cancellation |
+| Desktop MCP assistant | Unreleased | In-app MCP client with five presets, managed npm installation for three of them, Streamable HTTP, explicit tool approval and result review, model-native tool calls for OpenAI-compatible, Anthropic and Gemini providers |
+| Voice | Unreleased | Local loopback speech-to-text with editable transcript insertion, OS read-aloud with stop and no cloud fallback |
+| Core | v0.1.2 | Parallel file classification, bounded context, verified lexical index, optional local embeddings, history projection and compaction, provider retries for model listing |
+| Local inference | v0.1.2 | Discover Ollama, LM Studio, vLLM and llama.cpp; explicitly opt into local semantic ranking or server tokenization |
 
 ## Screenshots
 
@@ -35,6 +37,20 @@ Actual Tauri/WebView2 screenshots using synthetic local files and a deterministi
 ![Provider settings and local server discovery](docs/screenshots/settings-light.png)
 
 The redesigned interface includes quick prompts (fill the composer without sending), accessible loading indicators, stable context cards, readable Markdown tables and code, and reduced-motion support. English, Russian and Simplified Chinese share the same features.
+
+**Unreleased MCP assistant and voice screenshots** (native WebView2 with synthetic files and deterministic fixtures; no real model, physical microphone or voice playback):
+
+| Tool approval | Result review |
+|---|---|
+| ![Approval card showing the exact server, tool and arguments](docs/screenshots/agent-approval.png) | ![Bounded tool result held for review before disclosure](docs/screenshots/agent-review.png) |
+
+![Final answer after the reviewed result is released](docs/screenshots/agent-answer.png)
+
+| Voice settings | Recording |
+|---|---|
+| ![Local voice settings with endpoint and language choice](docs/screenshots/voice-settings.png) | ![Recording state with the 60-second take limit](docs/screenshots/voice-recording.png) |
+
+![Transcript appended to the editable draft](docs/screenshots/voice-draft.png)
 
 ## Install
 
@@ -169,16 +185,64 @@ Example arguments for `wit_ask`:
 {"paths":["src","Cargo.toml"],"question":"Explain the architecture","provider":"ollama","content_relevant":true}
 ```
 
-Stdio stdout is JSON-RPC only; diagnostics go to stderr. Relative paths resolve on the MCP server machine, not a remote client's filesystem.
+Stdio stdout is JSON-RPC only; diagnostics go to stderr. Relative paths resolve on the MCP server machine, not a remote client's filesystem. The published v0.1.2 server is independent of the in-app MCP assistant described next.
+
+## MCP assistant (unreleased)
+
+The Desktop integrations page is an MCP client, separate from the `what-is-this mcp` server. It is present on the development branch through `ff1ebae`, not in v0.1.2.
+
+Five presets are available in new default registries. Existing custom registries are preserved.
+
+| Preset | Launch | Requirements |
+|---|---|---|
+| lv24-brain | `brain mcp --read-only` from PATH | Brain installed |
+| lv24-diagram | installed `lv24-diagram` npm package via Node | managed installation or existing package |
+| filesystem | `@modelcontextprotocol/server-filesystem@2.4.1` | explicit absolute non-root directories |
+| web-search | `@brave/brave-search-mcp-server@2.2.0` | `BRAVE_API_KEY` environment reference |
+| web-search-searxng | bundled `what-is-this-mcp --searxng …` | separately running JSON-enabled SearXNG |
+
+Configuration is `mcp.json` next to `config.toml` (Windows: `%APPDATA%\LV24\WhatIsThis\mcp.json`; `WIT_CONFIG_DIR` is also supported). Enable trusted software, save, then **Connect & list tools**. A manual call needs the exact JSON object and an explicit approval; its result is displayed as text and is not forwarded to a model. Server annotations such as `readOnlyHint` are claims, not security boundaries. Child processes run with the user's OS rights: this is not a sandbox.
+
+**Managed package installation.** For a missing standard npm preset, choose **Install package**, review the exact package and version, and confirm. The app requires Node.js 24+ and npm and installs the fixed dependency tree from its bundled lock into `<config_dir>/integrations/<preset>-<version>` using `npm ci` with lifecycle scripts disabled, an isolated npm configuration and no global installation. Only `filesystem` 2.4.1, `lv24-diagram` 0.2.1 and `web-search` 2.2.0 are accepted. Installation does not activate, probe or execute the server, and the lock checks provide reproducibility, not a package security audit. Brain still needs its external executable, SearXNG a separately running service, filesystem explicit allowed roots, and Brave an API key.
+
+**Agent tool calls, approval and review.** For OpenAI-compatible, Anthropic and Gemini providers, enable the MCP tools toggle above the composer, enable trusted servers, probe each server and select up to 32 tools from four servers. The model proposes one call at a time, up to four proposals, then answers with further tool calls disabled. The approval card shows the exact server, tool and JSON arguments; execute once or deny. A separate review card holds the bounded result until you explicitly forward it to the same model or withhold it. Decisions are single-use, scoped to the request, call and phase, expire after five minutes and are cleared by cancellation. Agent rounds are non-streaming, retry/regenerate are disabled for them, and only the final assistant answer enters regular history. Tool capability is not inferred from a model name; an incompatible model or server returns a visible error. Stopping a turn cannot undo tool side effects that already occurred.
+
+**Streamable HTTP.** Remote servers use HTTPS or literal loopback HTTP, with an optional bearer token referenced by environment variable name; URL credentials, query strings and fragments are rejected. The client supports the handshake-era MCP revisions 2025-03-26, 2025-06-18 and 2025-11-25: JSON and SSE POST response bodies, negotiated session IDs, protocol headers and best-effort session DELETE. Limits are 1 MiB and 20 seconds per operation. There is no GET SSE subscription, resumability, OAuth flow, server-initiated sampling/elicitation, proxy, redirect or automatic retry, and the newer 2026-07-28 stateless lifecycle is not implemented. A cancelled or timed-out operation can leave the remote session to expire on the server.
+
+**Verification and limits.** A live local test used `@modelcontextprotocol/server-filesystem` 2.4.1 (16 tools) and Qwen3-1.7B Q4_K_M on llama.cpp: a file inside the allowed root was read, a sibling outside it was refused, and the model reproduced a nonce from the result. A live Streamable HTTP test used the real MCP SDK 1.32.2 on loopback. These prove those pairs, not every model, server or remote service. Brave search was not queried because no API key was available, and no live SearXNG instance was running; the SearXNG adapter was tested against a synthetic local API, and Brave package installation was verified without starting the server. Native Anthropic and Gemini tool-call adapters pass wire-fixture and protocol tests, but their production endpoints and live model compatibility were not exercised. See [MCP host notes](docs/mcp-host.md).
+
+## Voice input and read-aloud (unreleased)
+
+Voice is also on the development branch through `ff1ebae`, not in v0.1.2. See [voice setup and validation](docs/voice.md).
+
+**Speech to text.** Open the microphone panel beside the chat input, enable local transcription, enter the service endpoint and choose Auto, English, Russian or Chinese, then save before recording. The default endpoint is `http://127.0.0.1:3792/transcribe`. Run a compatible local LV24 voice-api service separately; the app does not install or start Whisper, download speech models or send audio to lv24.by. Only explicit loopback IP addresses and `/transcribe` or `/api/voice/transcribe` are accepted; remote hosts, userinfo, query strings, fragments, proxies and redirects are refused. A take is limited to 60 seconds, the multipart request to 5 MiB and transcription to 120 seconds. **Stop and transcribe** posts the audio; **Cancel** discards it and requests cancellation of an in-flight local request. The app stores no audio, and the local service has its own data policy. The transcript is appended to the editable draft and never sent automatically. Configuration lives in `voice.json` next to `config.toml` and is disabled by default:
+
+```json
+{"enabled": true, "endpoint": "http://127.0.0.1:3792/transcribe", "language": "auto"}
+```
+
+**Read aloud.** A completed assistant answer can be read with the Web Speech API, using an installed voice that advertises `localService` and matches the answer's dominant script (Latin, Cyrillic or Han). There is no cloud fallback and no autoplay. **Stop reading** cancels the queue; a missing or silent voice is reported. Long code fences and Markdown link URLs are omitted, speech is chunked, and one answer is bounded to 32,000 characters. Changing chat or starting another turn stops playback.
+
+**Verification and limits.** Frontend tests cover synthetic recording, cancellation, stale transcripts and local-voice fallback; three Rust voice contract tests and Clippy, lint, typecheck and build passed. Native WebView2 used synthetic `MediaRecorder` input and a local deterministic STT fixture through real Tauri IPC and Rust HTTP. The actual Whisper check used the original LV24 voice-api in an isolated Python 3.12 environment, Whisper Small, CPU INT8 and four threads; a Windows SAPI (Zira) synthetic WAV saying "This is a local test of the assistant." was transcribed through the real multipart endpoint and reproduced exactly in 2485 ms. That is one synthetic English sample, not a multilingual accuracy benchmark. **Not verified:** a physical microphone and its permission flow, speech playback through installed voices in WebView2, recognition or pronunciation quality, and the full UI flow against a running real Whisper service.
+
+**Local helper.** On Windows, an optional script prepares a trusted LV24 voice-api checkout in an isolated Python virtual environment:
+
+```powershell
+powershell -NoProfile -File scripts/setup_local_voice.ps1 -Source C:/path/to/lv24/voice-api -Prepare
+```
+
+`-Prepare` downloads the requirements and Whisper Small weights; later runs use the prepared environment offline. The server binds only `127.0.0.1:3792`. **Check local service** sends a bounded health request, never audio; a 503 means the model is not loaded, not that the service is ready. The app does not start the server or grant microphone permission.
 
 ## Configuration, privacy and safety
 
 - Config precedence: `--config <FILE>` → `WIT_CONFIG_DIR/config.toml` → platform config directory (Windows: `%APPDATA%\LV24\WhatIsThis\config.toml`).
 - `.what-is-this.toml` can tighten budgets and adjust permitted fields of existing providers; it cannot change endpoints/authentication or relax secret/symlink rules.
 - Store keys in the OS keychain or reference `env:NAME`; use `none` for keyless loopback. Key values do not belong in config or custom headers committed to Git.
-- File contents are sent to the configured provider. The default policy skips secret-looking paths, respects ignore rules and bounds context size. It cannot guarantee all secrets are detected. Review the preview and select only data you trust the provider to receive.
-- No telemetry, required account or persistent transcript. Explicit provider calls, discovery, setup verification, model refresh and signed update checks can use the network.
-- Cross-origin redirects are refused; local semantic/tokenizer modes refuse proxies and redirects. Non-loopback HTTP is rejected unless explicitly allowed. No-follow file access hardening differs by OS; complete race freedom is not guaranteed.
+- File contents are sent to the configured provider. The default policy skips secret-looking paths, respects ignore rules and bounds context size. It cannot guarantee all secrets are detected. Review the preview and select only data you trust the provider to receive. In agent mode, the selected tool schemas/descriptions, approved arguments and explicitly released results are also sent to the model.
+- Voice audio goes only to the configured literal-loopback speech service; the app stores no audio. Read-aloud uses installed local voices and makes no cloud request.
+- MCP child processes run with the user's OS rights. A configured remote MCP server receives the approved tool arguments and returns results that stay behind the review gate before disclosure to the model.
+- No telemetry, required account or persistent transcript. Explicit provider calls, MCP probing and calls, managed package installation, voice service requests, discovery, setup verification, model refresh and signed update checks can use the network.
+- Cross-origin redirects are refused; local semantic/tokenizer and voice modes refuse proxies and redirects. Non-loopback HTTP is rejected unless explicitly allowed. No-follow file access hardening differs by OS; complete race freedom is not guaranteed.
 
 ```sh
 what-is-this config path
@@ -248,6 +312,8 @@ On Linux headless, exclude the desktop crate from workspace Clippy/tests if the 
 
 - [CLI](docs/cli.md) — commands, flags, exit codes
 - [MCP](docs/mcp.md) — schemas and integrations
+- [MCP host](docs/mcp-host.md) — in-app MCP assistant, managed packages and agent tool calls
+- [Voice](docs/voice.md) — local speech-to-text, read-aloud, setup and validation
 - [Desktop](docs/desktop.md) — UI, setup, privacy and updates
 - [Windows menu](docs/windows-menu.md) — integration and troubleshooting
 - [Architecture](docs/architecture.md) — Rust crates and data flow
