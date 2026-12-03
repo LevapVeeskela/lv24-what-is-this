@@ -169,4 +169,136 @@ mod tests {
         mock.verify().await;
         assert!(target.received_requests().await.unwrap().is_empty());
     }
+    #[tokio::test]
+    async fn returns_json_disabled_error_on_403() {
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/search"))
+            .respond_with(ResponseTemplate::new(403))
+            .expect(1)
+            .mount(&mock)
+            .await;
+        let client = SearchClient::new(&format!("{}/search", mock.uri())).unwrap();
+        let err = client.search("fixture", 3).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "provider error: SearXNG: JSON format forbidden; enable json on your instance"
+        );
+        mock.verify().await;
+    }
+    #[tokio::test]
+    async fn returns_generic_error_on_other_statuses() {
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/search"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(1)
+            .mount(&mock)
+            .await;
+        let client = SearchClient::new(&format!("{}/search", mock.uri())).unwrap();
+        let err = client.search("fixture", 3).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "provider error: SearXNG: search service returned an error"
+        );
+        mock.verify().await;
+    }
+    #[tokio::test]
+    async fn rejects_oversized_response_and_accepts_exact_cap() {
+        let over = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b' '; 1024 * 1024 + 1]))
+            .expect(1)
+            .mount(&over)
+            .await;
+        let client = SearchClient::new(&format!("{}/search", over.uri())).unwrap();
+        let err = client.search("fixture", 3).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "provider error: SearXNG: search response exceeds 1 MiB"
+        );
+        over.verify().await;
+
+        let exact = MockServer::start().await;
+        let head = r#"{"results":[{"url":"https://a.example/x","content":""#;
+        let tail = r#""}]}"#;
+        let body = format!(
+            "{head}{}{tail}",
+            " ".repeat(1024 * 1024 - head.len() - tail.len())
+        );
+        Mock::given(method("GET"))
+            .and(path("/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body.into_bytes()))
+            .expect(1)
+            .mount(&exact)
+            .await;
+        let client = SearchClient::new(&format!("{}/search", exact.uri())).unwrap();
+        let results = client.search("fixture", 3).await.unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].snippet.len(), 1500);
+        exact.verify().await;
+    }
+    #[test]
+    fn clips_multibyte_text_on_char_boundaries() {
+        assert_eq!(clip("hello", 10), "hello");
+        assert_eq!(clip("hello", 3), "hel");
+        assert_eq!(clip("ααα", 5), "αα");
+        assert_eq!(clip("aαβγ", 4), "aα");
+        assert_eq!(clip("日本語", 7), "日本");
+        assert_eq!(clip("x🙂", 3), "x");
+        assert_eq!(clip("", 5), "");
+    }
+    #[tokio::test]
+    async fn drops_result_urls_with_unsafe_schemes_or_credentials() {
+        let mock = MockServer::start().await;
+        let long = format!("https://example.org/{}", "a".repeat(2100));
+        Mock::given(method("GET"))
+            .and(path("/search"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"results":[
+                    {},
+                    {"url":"not a url"},
+                    {"url": long},
+                    {"url":"ftp://example.org/file"},
+                    {"url":"mailto:someone@example.org"},
+                    {"url":"https://user@example.org/x"},
+                    {"url":"https://user:pw@example.org/x"},
+                    {"url":"https://:pw@example.org/x"},
+                    {"url":"https://example.org/ok"}
+                ]})),
+            )
+            .expect(1)
+            .mount(&mock)
+            .await;
+        let client = SearchClient::new(&format!("{}/search", mock.uri())).unwrap();
+        let results = client.search("fixture", 10).await.unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].url, "https://example.org/ok");
+        mock.verify().await;
+    }
+    #[tokio::test]
+    async fn deduplicates_normalized_urls_keeping_first() {
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/search"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"results":[
+                    {"url":"https://example.org/dup","title":"first"},
+                    {"url":"https://EXAMPLE.org:443/dup","title":"normalized-dup"},
+                    {"url":"https://example.org/dup","title":"exact-dup"},
+                    {"url":"https://example.org/other","title":"second"}
+                ]})),
+            )
+            .expect(1)
+            .mount(&mock)
+            .await;
+        let client = SearchClient::new(&format!("{}/search", mock.uri())).unwrap();
+        let results = client.search("fixture", 2).await.unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].title, "first");
+        assert_eq!(results[0].url, "https://example.org/dup");
+        assert_eq!(results[1].url, "https://example.org/other");
+        mock.verify().await;
+    }
 }
