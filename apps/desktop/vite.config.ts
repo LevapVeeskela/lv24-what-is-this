@@ -11,5 +11,20 @@ export default defineConfig({
   },
   build: {
     outDir: "dist",
+    rolldownOptions: {
+      output: {
+        // Keep the Markdown pipeline in its own cacheable static chunk.
+        // Use the installed Rolldown API, not Rollup's manualChunks object.
+        codeSplitting: {
+          groups: [
+            {
+              name: "markdown",
+              test: /[\\/]node_modules[\\/](react-markdown|remark-gfm)[\\/]/,
+              includeDependenciesRecursively: true,
+            },
+          ],
+        },
+      },
+    },
   },
 });
