@@ -368,3 +368,18 @@ reads:
 | `WIT_UPDATE_DIR` | Staging directory for updates (default: `%LOCALAPPDATA%\LV24\WhatIsThis\updates` on Windows, `~/Library/Caches/by.lv24.what-is-this/updates` on macOS, `$XDG_CACHE_HOME/what-is-this/updates` elsewhere). Holds `last-check.json`, the check lock and only the applied artifact; the `apply.lock` lives next to the installed binaries. |
 | `WIT_GITHUB_TOKEN` / `GITHUB_TOKEN` / `GH_TOKEN` | GitHub API token for update checks, in that order of precedence, then the `github/token` keychain entry. Never printed. |
 | `WIT_UPDATE_REPO` / `WIT_UPDATE_API_BASE` | Override the release repository / API root. **Test and maintainer seams**; plain HTTP is accepted only for loopback hosts. |
+
+## Offline context inspection (Wave 5)
+
+Inspect the actual per-file accounting before making a provider request:
+
+    what-is-this context preview ./src
+    what-is-this context preview --provider ollama -q "parser" ./src
+    what-is-this ask --relevant -q "Explain the parser" ./src
+
+Preview emits exactly one JSON object with files, tree, total_bytes,
+estimated_tokens and truncated. It does not resolve API keys or contact a
+provider, even when a provider is selected to apply its context window.
+The optional question ranks paths locally; the ask flag opts into the same
+ranking. Default ask behavior remains unchanged. Ranking is a filename/path
+heuristic, not semantic retrieval; all privacy filters and budgets still apply.

@@ -5,5 +5,20 @@ mod render;
 mod walk;
 
 pub use budget::{effective_byte_budget, effective_token_budget, estimate_tokens};
-pub use render::{ContextBundle, ContextFile, ContextFileStatus, SkipReason, assemble};
-pub use walk::{WalkResult, WalkStatus, WalkedFile, walk};
+pub use render::{
+    ContextBundle, ContextFile, ContextFileStatus, SkipReason, assemble, assemble_cancellable,
+};
+mod relevance;
+pub use relevance::prioritize_paths;
+pub use walk::{WalkResult, WalkStatus, WalkedFile, walk, walk_cancellable};
+
+/// Cooperative checkpoint. Cancellation is an error, never a partial bundle.
+pub(super) fn checkpoint(cancelled: &dyn Fn() -> bool) -> crate::Result<()> {
+    if cancelled() {
+        Err(crate::WitError::Context(
+            "context assembly cancelled".to_string(),
+        ))
+    } else {
+        Ok(())
+    }
+}

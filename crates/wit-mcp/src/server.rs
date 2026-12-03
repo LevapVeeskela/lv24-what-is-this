@@ -79,7 +79,10 @@ impl WitMcp {
         Parameters(params): Parameters<PreviewParams>,
     ) -> Result<String, String> {
         let app = Arc::clone(&self.app);
-        tools::blocking_job(move || tools::context_preview_tool(&app, params)).await
+        tools::blocking_job_cancellable(move |cancelled| {
+            tools::context_preview_cancellable(&app, params, cancelled)
+        })
+        .await
     }
 }
 

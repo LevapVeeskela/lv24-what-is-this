@@ -666,3 +666,41 @@ binary ships inside both archives).
 - CI workflow syntax and caching.
 - The Windows file-swap helper, MSIX re-registration ordering and release-asset naming.
 - The exact i18n key set and the zh-CN wording (native review is out of scope for v1).
+
+
+## Wave 5 incremental extensions
+
+### Context cancellation (5A)
+Context walking and assembly accept an optional cooperative cancellation check.
+Existing non-cancellable entry points preserve their behavior. Cancellation is
+checked before I/O, between directory entries and file reads, during accounting
+and before returning a bundle. A cancelled operation returns a context-class
+error, never a partial success. A currently blocked OS syscall may still finish.
+MCP jobs cancelled by dropping the tool future signal the worker; the blocking
+permit remains held until the worker exits. Desktop assembly observes the
+session epoch, so superseded selections stop consuming filesystem resources.
+
+### Opt-in path relevance (5B)
+CLI ask accepts --relevant; MCP wit_ask accepts optional relevant (default
+false). A deterministic local heuristic prioritizes directly selected files,
+then case-insensitive question-term matches in the filename and relative path.
+It uses only classified path metadata, not file contents or external embeddings.
+Terms are bounded; ties retain walk order. Unmatched files are not dropped.
+Existing skip rules, caps and per-file accounting remain authoritative. Default
+ordering and machine output schemas remain unchanged. Relevance is a heuristic,
+not a guarantee of semantic retrieval.
+
+### Offline CLI context preview (5E)
+The context preview command accepts selected paths and an optional question
+for relevance ordering. It uses the same walker and assembler as ask without
+resolving keys or making network calls; optional provider selects the model
+window, otherwise the configured context byte/token caps apply. Output is one
+JSON object with files, tree, total_bytes, estimated_tokens and truncated;
+never file bodies. Invalid inputs follow the existing CLI exit-code contract.
+
+### Safe model-list retry (5D)
+Only idempotent model-list GET requests may be retried automatically, at most
+once, on HTTP 429/502/503/504 or a connection failure. Backoff is bounded
+(250 ms default, Retry-After delta-seconds up to 2 s; longer or unsupported
+Retry-After is returned without retry). All chat POST requests remain single
+attempt: there is no automatic duplicate generation or cross-provider fallback.

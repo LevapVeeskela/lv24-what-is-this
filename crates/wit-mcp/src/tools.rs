@@ -8,7 +8,7 @@
 //! `failed to deserialize parameters: …` message. Unknown tools and other
 //! protocol violations remain JSON-RPC protocol errors.
 //!
-//! [`wit_ask`](ask_tool) and [`context_preview_tool`] return **summaries**
+//! [`wit_ask`](ask_tool) and [`context_preview_cancellable`] return **summaries**
 //! only: per-file accounting (`ContextFile`), byte/token totals and the
 //! truncation flag. The preview also returns the selection manifest as a
 //! `roots` array (display name, kind and file count per selected root), so
@@ -52,6 +52,10 @@
 use std::collections::HashSet;
 use std::env;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use schemars::JsonSchema;
@@ -60,8 +64,8 @@ use tokio::sync::{Semaphore, mpsc};
 use wit_core::{
     ApiKeySource, ChatEvent, ChatRequest, Config, ContextBundle, KEYRING_SERVICE, KeyringStore,
     ProviderClient, ProviderConfig, ProviderKind, SecretStore, SecretString, Usage, WalkResult,
-    WitError, assemble, build_messages, list_models_cached,
-    resolve_api_key as core_resolve_api_key, walk,
+    WitError, assemble_cancellable, build_messages, list_models_cached, prioritize_paths,
+    resolve_api_key as core_resolve_api_key, walk_cancellable,
 };
 
 use crate::server::AppContext;
@@ -97,13 +101,30 @@ static BLOCKING_JOBS: Semaphore = Semaphore::const_new(MAX_BLOCKING_JOBS);
 pub(crate) async fn blocking_job<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
+    blocking_job_cancellable(move |_| work()).await
+}
+
+/// Signal the blocking worker when the request future is dropped.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+pub(crate) async fn blocking_job_cancellable<T: Send + 'static>(
+    work: impl FnOnce(&dyn Fn() -> bool) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let cancellation = Arc::new(AtomicBool::new(false));
+    let _guard = CancelOnDrop(Arc::clone(&cancellation));
     let permit = BLOCKING_JOBS
         .acquire()
         .await
         .map_err(|_| "blocking job scheduler closed".to_string())?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        work()
+        work(&|| cancellation.load(Ordering::Relaxed))
     })
     .await
     .map_err(|err| format!("blocking job failed: {err}"))?
@@ -146,6 +167,9 @@ pub struct AskParams {
     /// Model id (defaults to the provider's model).
     #[serde(default)]
     pub model: Option<String>,
+    /// Prefer paths matching question terms (default: false).
+    #[serde(default)]
+    pub relevant: bool,
 }
 
 /// Parameters of the `wit_list_models` tool.
@@ -183,10 +207,11 @@ pub struct PreviewParams {
 pub async fn ask_tool(app: &AppContext, params: AskParams) -> Result<String, String> {
     let config = app.config.clone();
     let question = params.question;
+    let ranking_question = params.relevant.then(|| question.clone());
     // Validate and resolve inputs in the same bounded blocking job as the
     // filesystem walk, so OS keychain and metadata calls cannot block an
     // async worker. Selection errors still precede provider resolution.
-    let (provider_id, pcfg, model, key, bundle) = blocking_job(move || {
+    let (provider_id, pcfg, model, key, bundle) = blocking_job_cancellable(move |cancelled| {
         let selections = validate_selected_paths(&params.paths)?;
         let (provider_id, pcfg) = match params.provider.as_deref() {
             Some(id) => lookup_provider(&config, id),
@@ -208,12 +233,17 @@ pub async fn ask_tool(app: &AppContext, params: AskParams) -> Result<String, Str
                 "no API key for provider {provider_id:?}; store one with `what-is-this setup`"
             ));
         }
-        let walked = walk(&selections, &config.context).map_err(|err| err.to_string())?;
-        let bundle = assemble(
+        let mut walked = walk_cancellable(&selections, &config.context, cancelled)
+            .map_err(|err| err.to_string())?;
+        if let Some(question) = ranking_question {
+            prioritize_paths(&mut walked, &question);
+        }
+        let bundle = assemble_cancellable(
             &walked,
             &config.context,
             pcfg.context_window,
             pcfg.max_output_tokens,
+            cancelled,
         )
         .map_err(|err| err.to_string())?;
         Ok((provider_id, pcfg, model, key, bundle))
@@ -305,11 +335,17 @@ pub async fn list_models_tool(
 /// Preview the context for the selected paths: the selection manifest
 /// (`roots`), per-file include/skip reasons, the tree, byte/token totals and
 /// the truncation flag. Never file contents or absolute paths.
-pub fn context_preview_tool(app: &AppContext, params: PreviewParams) -> Result<String, String> {
+pub(crate) fn context_preview_cancellable(
+    app: &AppContext,
+    params: PreviewParams,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<String, String> {
     let selections = validate_selected_paths(&params.paths)?;
-    let walked = walk(&selections, &app.config.context).map_err(|err| err.to_string())?;
+    let walked = walk_cancellable(&selections, &app.config.context, cancelled)
+        .map_err(|err| err.to_string())?;
     // Provider-independent: no context-window budget, only the byte cap.
-    let bundle = assemble(&walked, &app.config.context, None, 0).map_err(|err| err.to_string())?;
+    let bundle = assemble_cancellable(&walked, &app.config.context, None, 0, cancelled)
+        .map_err(|err| err.to_string())?;
     let roots = root_summaries(&walked, &bundle)?;
     serde_json::to_string(&serde_json::json!({
         "roots": roots,
@@ -764,6 +800,34 @@ fn describe_duration(limit: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wit_core::{assemble, walk};
+
+    #[tokio::test]
+    async fn dropping_mcp_job_signals_running_worker() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (stopped_tx, stopped_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(blocking_job_cancellable(move |cancelled| {
+            let _ = started_tx.send(());
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !cancelled() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let _ = stopped_tx.send(cancelled());
+            Ok(())
+        }));
+        tokio::time::timeout(Duration::from_secs(5), started_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        task.abort();
+        let _ = task.await;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), stopped_rx)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+    }
 
     #[tokio::test]
     async fn blocking_jobs_are_bounded_under_concurrent_load() {

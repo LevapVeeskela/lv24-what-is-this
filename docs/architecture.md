@@ -117,3 +117,13 @@ by serde and redacted in `Debug`, so agents must not pay for the files twice. Ex
 (`NoUsableContext`) when no inlinable content remains (e.g. only directly selected
 secret or binary files); a selected directory stays usable through its tree and skip
 reasons even when every file inside it was skipped.
+
+## Wave 5 runtime extensions
+
+Core exposes walk_cancellable and assemble_cancellable with a cancellation
+predicate. The original entry points use a never-cancel predicate and preserve
+default behavior. MCP request lifetime and desktop session epochs drive the
+checks. Optional path ranking runs on classified metadata, without reading
+file bodies. Model-list GET requests may retry once on selected transient
+statuses or a connection failure; Retry-After is honored only up to two
+seconds. Chat POSTs are never automatically retried or rerouted.

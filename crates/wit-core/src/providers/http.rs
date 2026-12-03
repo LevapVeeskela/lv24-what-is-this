@@ -86,6 +86,36 @@ pub(crate) fn http_client_with_timeouts(
         .map_err(|error| WitError::Provider(format!("cannot build HTTP client: {error}")))
 }
 
+/// Retry only idempotent model-list GETs; never duplicate chat generation.
+pub(crate) async fn send_models(
+    request: reqwest::RequestBuilder,
+) -> std::result::Result<reqwest::Response, reqwest::Error> {
+    let retry = request.try_clone();
+    let first = request.send().await;
+    let delay = match &first {
+        Ok(response) if matches!(response.status().as_u16(), 429 | 502 | 503 | 504) => {
+            match response.headers().get(reqwest::header::RETRY_AFTER) {
+                None => Some(Duration::from_millis(250)),
+                Some(header) => header
+                    .to_str()
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .filter(|seconds| *seconds <= 2)
+                    .map(Duration::from_secs),
+            }
+        }
+        Err(error) if error.is_connect() => Some(Duration::from_millis(250)),
+        _ => None,
+    };
+    if let (Some(retry), Some(delay)) = (retry, delay) {
+        drop(first);
+        tokio::time::sleep(delay).await;
+        retry.send().await
+    } else {
+        first
+    }
+}
+
 /// Follow redirects only while scheme, host and effective port stay the
 /// same as the initial request.
 ///

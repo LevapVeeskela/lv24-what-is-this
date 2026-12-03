@@ -1178,24 +1178,44 @@ fn default_or_singleton(config: &Config) -> Result<String, String> {
 
 /// Walk and assemble `paths` for `provider_id`, returning the summary. The
 /// bundle text stays in memory; only [`SessionInfo`] crosses to the webview.
+#[cfg(test)]
 fn assemble_for(
     config: &Config,
     paths: &[PathBuf],
     provider_id: &str,
     model: &str,
 ) -> Result<(wit_core::ContextBundle, SessionInfo), String> {
+    assemble_for_cancellable(config, paths, provider_id, model, &|| false)
+}
+
+fn assemble_for_cancellable(
+    config: &Config,
+    paths: &[PathBuf],
+    provider_id: &str,
+    model: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(wit_core::ContextBundle, SessionInfo), String> {
     let provider_cfg = config
         .providers
         .get(provider_id)
         .ok_or_else(|| format!("unknown provider {provider_id:?}"))?;
-    let walked = wit_core::walk(paths, &config.context).map_err(|e| sanitize_error(&e))?;
-    let bundle = wit_core::assemble(
+    let map_error = |e: WitError| {
+        if cancelled() {
+            STALE_SELECTION_MESSAGE.to_string()
+        } else {
+            sanitize_error(&e)
+        }
+    };
+    let walked =
+        wit_core::walk_cancellable(paths, &config.context, cancelled).map_err(map_error)?;
+    let bundle = wit_core::assemble_cancellable(
         &walked,
         &config.context,
         provider_cfg.context_window,
         provider_cfg.max_output_tokens,
+        cancelled,
     )
-    .map_err(|e| sanitize_error(&e))?;
+    .map_err(map_error)?;
     let info = SessionInfo {
         provider: provider_id.to_string(),
         model: model.to_string(),
@@ -1344,7 +1364,12 @@ pub fn prepare_session(
     let stored_ref = stored.as_ref().map(|(p, m)| (p.as_str(), m.as_str()));
     let (provider_id, model_id) =
         resolve_session_selection(&config, provider.as_deref(), model.as_deref(), stored_ref)?;
-    let (bundle, mut info) = assemble_for(&config, &paths, &provider_id, &model_id)?;
+    let (bundle, mut info) =
+        assemble_for_cancellable(&config, &paths, &provider_id, &model_id, &|| {
+            state
+                .lock()
+                .map_or(true, |inner| inner.prepare_epoch != epoch)
+        })?;
     info.context_revision = Some(epoch.to_string());
     if !store_prepared_session(
         state,
@@ -1414,7 +1439,12 @@ pub fn set_session_provider(
             info,
         });
     }
-    let (bundle, mut info) = assemble_for(&config, &session_paths, &provider_id, &model_id)?;
+    let (bundle, mut info) =
+        assemble_for_cancellable(&config, &session_paths, &provider_id, &model_id, &|| {
+            state
+                .lock()
+                .map_or(true, |inner| inner.prepare_epoch != epoch)
+        })?;
     info.context_revision = Some(epoch.to_string());
     let Some(mut inner) = lock_current_session(state, epoch, &session_paths)? else {
         return Err(STALE_SELECTION_MESSAGE.to_string());
@@ -1446,6 +1476,9 @@ pub fn ensure_session_bundle(
 ) -> Result<(Config, wit_core::ContextBundle, String, String), String> {
     let (config, session_paths, stored, reuse) = {
         let inner = state.lock()?;
+        if inner.prepare_epoch != epoch {
+            return Err(STALE_SELECTION_MESSAGE.to_string());
+        }
         let stored = inner
             .session_selection
             .as_ref()
@@ -1478,7 +1511,12 @@ pub fn ensure_session_bundle(
     if let Some(bundle) = reuse {
         return Ok((config, bundle, provider_id, model_id));
     }
-    let (bundle, mut info) = assemble_for(&config, &session_paths, &provider_id, &model_id)?;
+    let (bundle, mut info) =
+        assemble_for_cancellable(&config, &session_paths, &provider_id, &model_id, &|| {
+            state
+                .lock()
+                .map_or(true, |inner| inner.prepare_epoch != epoch)
+        })?;
     info.context_revision = Some(epoch.to_string());
     let Some(mut inner) = lock_current_session(state, epoch, &session_paths)? else {
         return Err(STALE_SELECTION_MESSAGE.to_string());

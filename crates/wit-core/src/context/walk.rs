@@ -145,7 +145,19 @@ pub(super) const SNIFF_LEN: usize = 8192;
 /// target, while non-followed symlinks keep their own unresolved path so a
 /// link and its target both survive.
 pub fn walk(paths: &[PathBuf], cfg: &ContextConfig) -> Result<WalkResult> {
+    walk_cancellable(paths, cfg, &|| false)
+}
+
+/// Walk with a cooperative cancellation check between entries and before
+/// returning. A blocking OS syscall itself cannot be interrupted.
+pub fn walk_cancellable(
+    paths: &[PathBuf],
+    cfg: &ContextConfig,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<WalkResult> {
+    super::checkpoint(cancelled)?;
     for path in paths {
+        super::checkpoint(cancelled)?;
         if std::fs::symlink_metadata(path).is_err() {
             return Err(WitError::Context(format!(
                 "path does not exist: {}",
@@ -160,6 +172,7 @@ pub fn walk(paths: &[PathBuf], cfg: &ContextConfig) -> Result<WalkResult> {
     let mut files: Vec<WalkedFile> = Vec::new();
     let mut seen_roots = HashSet::with_capacity(paths.len());
     for root in paths {
+        super::checkpoint(cancelled)?;
         // Preserve the selection manifest, but never traverse the exact
         // same spelling twice. Nested/aliased roots retain their semantics.
         if !seen_roots.insert(root) {
@@ -189,15 +202,21 @@ pub fn walk(paths: &[PathBuf], cfg: &ContextConfig) -> Result<WalkResult> {
             // An explicitly selected secret directory yields no files.
             continue;
         }
-        files.extend(walk_dir(root, cfg, &extra, &secrets));
+        files.extend(walk_dir(root, cfg, &extra, &secrets, cancelled)?);
     }
 
+    super::checkpoint(cancelled)?;
     files.sort_by(|left, right| {
         (left.relative.as_str(), left.absolute.as_path())
             .cmp(&(right.relative.as_str(), right.absolute.as_path()))
     });
     let mut seen: HashSet<DedupeKey> = HashSet::new();
+    let mut was_cancelled = false;
     files.retain(|walked| {
+        if was_cancelled || cancelled() {
+            was_cancelled = true;
+            return false;
+        }
         let key = if walked.status == WalkStatus::Symlink {
             DedupeKey::Link(walked.absolute.clone())
         } else {
@@ -205,6 +224,10 @@ pub fn walk(paths: &[PathBuf], cfg: &ContextConfig) -> Result<WalkResult> {
         };
         seen.insert(key)
     });
+    if was_cancelled {
+        return Err(WitError::Context("context assembly cancelled".to_string()));
+    }
+    super::checkpoint(cancelled)?;
 
     Ok(WalkResult {
         roots: paths.to_vec(),
@@ -227,7 +250,8 @@ fn walk_dir(
     cfg: &ContextConfig,
     extra: &GlobSet,
     secrets: &GlobSet,
-) -> Vec<WalkedFile> {
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<WalkedFile>> {
     let extra = extra.clone();
     let secrets = secrets.clone();
     let filter_extra = extra.clone();
@@ -297,6 +321,7 @@ fn walk_dir(
 
     let mut out = Vec::new();
     for next in builder.build() {
+        super::checkpoint(cancelled)?;
         let entry = match next {
             Ok(entry) => entry,
             Err(_) => continue,
@@ -328,7 +353,7 @@ fn walk_dir(
         let relative = rel_string(path, root);
         out.push(classify_file(&absolute, &relative, cfg, &extra, &secrets));
     }
-    out
+    Ok(out)
 }
 
 /// Classify a single file at `absolute` with precomputed `relative`.

@@ -16,7 +16,7 @@ use std::path::PathBuf;
 
 use wit_core::{
     ChatRequest, ContextBundle, ContextFileStatus, ProviderClient, SkipReason, Usage, assemble,
-    build_messages, walk,
+    build_messages, prioritize_paths, walk,
 };
 
 use super::common;
@@ -28,6 +28,7 @@ pub async fn run(
     provider: Option<&str>,
     model: Option<&str>,
     json: bool,
+    relevant: bool,
     paths: &[PathBuf],
     cli: &Cli,
 ) -> wit_core::Result<()> {
@@ -48,7 +49,10 @@ pub async fn run(
         return Err(common::missing_key_error(&provider_id));
     }
 
-    let walked = walk(paths, &loaded.config.context)?;
+    let mut walked = walk(paths, &loaded.config.context)?;
+    if relevant {
+        prioritize_paths(&mut walked, question);
+    }
     let bundle = assemble(
         &walked,
         &loaded.config.context,

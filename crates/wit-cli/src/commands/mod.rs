@@ -5,6 +5,7 @@
 pub mod ask;
 pub mod common;
 pub mod config;
+pub mod context;
 pub mod doctor;
 pub mod mcp;
 pub mod menu;
@@ -21,6 +22,7 @@ pub async fn dispatch(cli: &Cli) -> wit_core::Result<()> {
     match &cli.command {
         Command::Setup(args) => setup::run(args, cli).await,
         Command::Config { action } => config::run(action, cli).await,
+        Command::Context { action } => context::run(action, cli),
         Command::Providers { action } => providers::run(action, cli).await,
         Command::Doctor { network } => doctor::run(cli, *network).await,
         Command::Mcp => mcp::run(cli).await,
@@ -37,6 +39,7 @@ pub async fn dispatch(cli: &Cli) -> wit_core::Result<()> {
             provider,
             model,
             json,
+            relevant,
             paths,
         } => {
             ask::run(
@@ -44,6 +47,7 @@ pub async fn dispatch(cli: &Cli) -> wit_core::Result<()> {
                 provider.as_deref(),
                 model.as_deref(),
                 *json,
+                *relevant,
                 paths,
                 cli,
             )

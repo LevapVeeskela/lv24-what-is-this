@@ -227,3 +227,13 @@ rewrite the models cache. The path caps bound the size of one request, not its s
 Do not connect an untrusted MCP client; run the server under an account scoped to the
 directories it should see. Symlinks are not followed by default, so a link inside a
 selected directory cannot widen the selection.
+
+## Wave 5: opt-in relevance and cooperative cancellation
+
+wit_ask accepts optional relevant (boolean, defaults to false). When true,
+directly selected text files and paths matching question terms are prioritized
+before applying existing caps. The response schema does not change.
+
+Dropping a running tool future signals its blocking worker to stop at
+the next cooperative checkpoint. OS calls already in progress may finish.
+A cancelled walk or assembly never returns a partial bundle as success.

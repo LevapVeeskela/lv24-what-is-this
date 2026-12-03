@@ -4,7 +4,7 @@
 //!
 //! The binary takes a global `--config <FILE>` override plus one subcommand:
 //! `setup`, `config`, `providers`, `doctor`, `ask`, `open`, `menu`, `mcp` or
-//! `update`.
+//! `context` or `update`.
 
 use std::path::PathBuf;
 
@@ -96,9 +96,17 @@ pub enum Command {
         /// Print exactly one JSON object instead of streaming text.
         #[arg(long)]
         json: bool,
+        /// Prefer files whose paths match the question.
+        #[arg(long)]
+        relevant: bool,
         /// Files or directories to ask about.
         #[arg(value_name = "PATH", num_args(1..), required = true)]
         paths: Vec<PathBuf>,
+    },
+    /// Inspect context without contacting an LLM or resolving keys.
+    Context {
+        #[command(subcommand)]
+        action: ContextAction,
     },
     /// Check for, apply or roll back a release update.
     Update(UpdateArgs),
@@ -163,6 +171,23 @@ pub struct SetupArgs {
     /// Skip writing the secret-free menu cache.
     #[arg(long)]
     pub no_menu: bool,
+}
+
+/// Context inspection subcommands.
+#[derive(Debug, Subcommand)]
+pub enum ContextAction {
+    /// Print a JSON context summary (never file bodies).
+    Preview {
+        /// Use this configured provider's context window and output reserve.
+        #[arg(long, value_name = "ID")]
+        provider: Option<String>,
+        /// Prefer paths that match these question terms.
+        #[arg(short, long, value_name = "QUESTION")]
+        question: Option<String>,
+        /// Files or directories to preview.
+        #[arg(value_name = "PATH", num_args(1..), required = true)]
+        paths: Vec<PathBuf>,
+    },
 }
 
 /// `config` subcommand actions.

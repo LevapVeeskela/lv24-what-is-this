@@ -21,7 +21,8 @@ pub use config::{
 };
 pub use context::{
     ContextBundle, ContextFile, ContextFileStatus, SkipReason, WalkResult, WalkStatus, WalkedFile,
-    assemble, effective_byte_budget, effective_token_budget, estimate_tokens, walk,
+    assemble, assemble_cancellable, effective_byte_budget, effective_token_budget, estimate_tokens,
+    prioritize_paths, walk, walk_cancellable,
 };
 pub use error::{Result, WitError};
 pub use locale::{SUPPORTED_LOCALES, resolve_locale, system_locale};

@@ -178,6 +178,19 @@ pub fn assemble(
     context_window: Option<u32>,
     max_output_tokens: u32,
 ) -> Result<ContextBundle> {
+    assemble_cancellable(walk, cfg, context_window, max_output_tokens, &|| false)
+}
+
+/// Assemble the exact same bundle as assemble, with cancellation checkpoints
+/// before reading files, between accounting decisions and before return.
+pub fn assemble_cancellable(
+    walk: &WalkResult,
+    cfg: &ContextConfig,
+    context_window: Option<u32>,
+    max_output_tokens: u32,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<ContextBundle> {
+    super::checkpoint(cancelled)?;
     let budget = effective_byte_budget(cfg, context_window, max_output_tokens);
     let root_names = root_display_names(&walk.roots);
     let attribution = walk.root_attribution();
@@ -189,6 +202,7 @@ pub fn assemble(
     let mut text_seen = 0usize;
     let mut over_cap = vec![false; walk.files.len()];
     for (index, file) in walk.files.iter().enumerate() {
+        super::checkpoint(cancelled)?;
         if file.status == WalkStatus::Text {
             if text_seen >= cfg.max_files {
                 over_cap[index] = true;
@@ -229,6 +243,7 @@ pub fn assemble(
         .transpose()?;
 
     for (index, walked) in walk.files.iter().enumerate() {
+        super::checkpoint(cancelled)?;
         if over_cap[index] {
             outcomes.push(Outcome::WalkSkip(SkipReason::TooManyFiles));
             cap_truncated = true;
@@ -301,6 +316,7 @@ pub fn assemble(
         // capped read from a complete one (and an over-cap file from a
         // readable one).
         let limit = cfg.max_file_bytes.min(remaining);
+        super::checkpoint(cancelled)?;
         let raw = match read_bounded(&walked.absolute, limit) {
             Ok(raw) => raw,
             Err(_) => {
@@ -311,6 +327,7 @@ pub fn assemble(
                 continue;
             }
         };
+        super::checkpoint(cancelled)?;
         if raw.len() > cfg.max_file_bytes {
             outcomes.push(Outcome::AssemblySkip {
                 reason: SkipReason::TooLarge,
@@ -366,6 +383,7 @@ pub fn assemble(
         let mut used = base;
         let mut decisions = Vec::with_capacity(outcomes.len());
         for outcome in &outcomes {
+            super::checkpoint(cancelled)?;
             let decision = match outcome {
                 Outcome::WalkSkip(reason) => Decision::WalkSkip(*reason),
                 Outcome::AssemblySkip { reason, .. } => Decision::AssemblySkip(*reason),
@@ -402,6 +420,7 @@ pub fn assemble(
 
     let mut files = Vec::with_capacity(walk.files.len());
     for (index, walked) in walk.files.iter().enumerate() {
+        super::checkpoint(cancelled)?;
         let display = paths[index].as_str();
         let (status, bytes, included_bytes) = match (&outcomes[index], decisions[index]) {
             (Outcome::Text(candidate), Decision::Included) => {
@@ -474,6 +493,7 @@ pub fn assemble(
             Decision::Included | Decision::WalkSkip(_) => false,
         });
     let total_bytes = text.len();
+    super::checkpoint(cancelled)?;
     Ok(ContextBundle {
         text,
         files,

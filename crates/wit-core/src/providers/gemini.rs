@@ -62,8 +62,7 @@ impl GeminiProvider {
             let mut request = self.client.get(url);
             request = self.apply_auth(request);
             request = http::apply_headers(request, &self.headers)?;
-            let response = request
-                .send()
+            let response = http::send_models(request)
                 .await
                 .map_err(|error| http::transport_error(error, self.key.as_ref()))?;
             let status = response.status();
