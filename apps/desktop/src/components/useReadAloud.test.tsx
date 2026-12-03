@@ -13,9 +13,10 @@ class Utterance {
   onerror:(()=>void)|null=null;
   constructor(public text:string){}
 }
-function engine(local=true){
+type Voice={localService:boolean;lang:string;default:boolean};
+function engine(voices?:Voice[]){
   const items:Utterance[]=[];
-  const synth={getVoices:()=>[{localService:local,lang:"en-US",default:true}],
+  const synth={getVoices:()=>voices??[{localService:true,lang:"en-US",default:true}],
     speak:vi.fn((u:Utterance)=>{items.push(u);}),cancel:vi.fn()};
   vi.stubGlobal("speechSynthesis",synth);
   vi.stubGlobal("SpeechSynthesisUtterance",Utterance);
@@ -37,7 +38,7 @@ describe("Local read-aloud",()=>{
     expect(synth.speak).toHaveBeenCalledTimes(1);
   });
   it("does not send text to a remote voice",()=>{
-    const {synth}=engine(false);
+    const {synth}=engine([{localService:false,lang:"en-US",default:true}]);
     render(<MessageList t={t} messages={messages} thinking={false}/>);
     fireEvent.click(screen.getByRole("button",{name:"voice.read"}));
     expect(synth.speak).not.toHaveBeenCalled();
@@ -60,6 +61,50 @@ describe("Local read-aloud",()=>{
     expect(synth.cancel).toHaveBeenCalledTimes(1);
     act(()=>items[0]?.onstart?.());
     expect(screen.queryByText("voice.speaking")).toBeNull();
+  });
+  it("picks the matching local voice and never a remote one",()=>{
+    const remoteRu={localService:false,lang:"ru-RU",default:true};
+    const localEn={localService:true,lang:"en-US",default:true};
+    const localRu={localService:true,lang:"ru-RU",default:false};
+    const {synth,items}=engine([remoteRu,localEn,localRu]);
+    render(<MessageList t={t} messages={[{id:"answer",role:"assistant" as const,text:"\u041f\u0440\u0438\u0432\u0435\u0442 \u043c\u0438\u0440",pending:false}]} thinking={false}/>);
+    fireEvent.click(screen.getByRole("button",{name:"voice.read"}));
+    expect(synth.speak).toHaveBeenCalledTimes(1);
+    expect(items[0]?.voice).toBe(localRu);
+    expect(items[0]?.lang).toBe("ru-RU");
+  });
+  it("speaks long text as ordered parts and returns to idle after the last part",()=>{
+    const long="word ".repeat(80);
+    const {synth,items}=engine();
+    render(<MessageList t={t} messages={[{id:"answer",role:"assistant" as const,text:long,pending:false}]} thinking={false}/>);
+    fireEvent.click(screen.getByRole("button",{name:"voice.read"}));
+    expect(items.length).toBe(1);
+    act(()=>items[0]?.onend?.());
+    expect(synth.speak).toHaveBeenCalledTimes(2);
+    expect(items[0]?.text+" "+items[1]?.text).toBe(long.trim());
+    act(()=>items[1]?.onend?.());
+    expect(screen.queryByText("voice.speaking")).toBeNull();
+    expect(screen.getByRole("button",{name:"voice.read"})).toBeTruthy();
+  });
+  it("cancelling during start defuses the pending start watchdog",()=>{
+    vi.useFakeTimers();
+    const {synth}=engine();
+    render(<MessageList t={t} messages={messages} thinking={false}/>);
+    fireEvent.click(screen.getByRole("button",{name:"voice.read"}));
+    expect(screen.getByText("voice.starting")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button",{name:"voice.stop"}));
+    expect(synth.cancel).toHaveBeenCalledTimes(1);
+    act(()=>vi.advanceTimersByTime(4001));
+    expect(synth.cancel).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText("voice.failed")).toBeNull();
+    expect(screen.getByRole("button",{name:"voice.read"})).toBeTruthy();
+  });
+  it("stays silent when no local voice matches the language",()=>{
+    const {synth}=engine([{localService:true,lang:"en-US",default:true},{localService:false,lang:"ru-RU",default:true}]);
+    render(<MessageList t={t} messages={[{id:"answer",role:"assistant" as const,text:"\u041f\u0440\u0438\u0432\u0435\u0442 \u043c\u0438\u0440",pending:false}]} thinking={false}/>);
+    fireEvent.click(screen.getByRole("button",{name:"voice.read"}));
+    expect(synth.speak).not.toHaveBeenCalled();
+    expect(screen.getByText("voice.unavailable")).toBeTruthy();
   });
   it("chooses speech language and omits Markdown markup",()=>{
     expect(speechLanguage("\u041f\u0440\u0438\u0432\u0435\u0442 \u043c\u0438\u0440")).toBe("ru");
