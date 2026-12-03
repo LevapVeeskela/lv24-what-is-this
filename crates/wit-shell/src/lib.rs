@@ -229,9 +229,9 @@ pub fn install_with_config(
     #[cfg(not(windows))]
     {
         let _ = (dev, external_dir, manifest_path, top_level, config_file);
-        return Err(WitError::Config(
+        Err(WitError::Config(
             "shell menu install is only supported on Windows".to_string(),
-        ));
+        ))
     }
     #[cfg(windows)]
     install_windows(dev, external_dir, manifest_path, top_level, config_file)
@@ -285,7 +285,7 @@ fn install_windows(
 /// Make a path absolute against the working directory, resolving `.`/`..`
 /// lexically so no `\\?\` verbatim prefix ever leaks into registry values
 /// or PowerShell commands.
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 fn absolutize(path: &Path) -> Result<PathBuf> {
     let joined = if path.is_absolute() {
         path.to_path_buf()
@@ -328,9 +328,9 @@ pub fn uninstall_with_config(config_file: Option<&Path>) -> Result<MenuStatus> {
     #[cfg(not(windows))]
     {
         let _ = config_file;
-        return Err(WitError::Config(
+        Err(WitError::Config(
             "shell menu uninstall is only supported on Windows".to_string(),
-        ));
+        ))
     }
     #[cfg(windows)]
     uninstall_windows(config_file)
@@ -424,9 +424,9 @@ pub fn refresh_fallback_title(paths: &AppPaths) -> Result<String> {
     #[cfg(not(windows))]
     {
         let _ = paths;
-        return Err(WitError::Config(
+        Err(WitError::Config(
             "shell menu refresh is only supported on Windows".to_string(),
-        ));
+        ))
     }
     #[cfg(windows)]
     {
