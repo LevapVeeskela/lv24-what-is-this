@@ -21,33 +21,38 @@ pub struct TokenBinding {
     resource: String,
     client: String,
     token_endpoint: String,
+    scopes: Vec<String>,
 }
 
 impl TokenBinding {
     pub fn new(
         server: &str,
-        issuer: &Url,
+        issuer_identifier: &str,
         resource: &Url,
         client: &str,
         token_endpoint: &Url,
+        scopes: &[String],
     ) -> Result<Self> {
+        let issuer = crate::mcp_oauth_metadata::issuer_url(issuer_identifier)?;
         if !crate::mcp_host::valid_id(server)
             || client.is_empty()
             || client.len() > 1024
             || client.chars().any(char::is_control)
+            || !valid_scopes(scopes)
             || token_endpoint.origin() != issuer.origin()
         {
             return Err(invalid());
         }
-        for u in [issuer, resource, token_endpoint] {
+        for u in [&issuer, resource, token_endpoint] {
             crate::mcp_oauth_discovery::approved_destination(u, &[u.origin()])?;
         }
         Ok(Self {
             server: server.into(),
-            issuer: issuer.as_str().into(),
+            issuer: issuer_identifier.into(),
             resource: resource.as_str().into(),
             client: client.into(),
             token_endpoint: token_endpoint.as_str().into(),
+            scopes: scopes.to_vec(),
         })
     }
     fn approve(&self, origins: &[Origin]) -> Result<()> {
@@ -56,10 +61,11 @@ impl TokenBinding {
         let token_endpoint = Url::parse(&self.token_endpoint).map_err(|_| invalid())?;
         let checked = Self::new(
             &self.server,
-            &issuer,
+            &self.issuer,
             &resource,
             &self.client,
             &token_endpoint,
+            &self.scopes,
         )?;
         if &checked != self {
             return Err(invalid());
@@ -183,6 +189,7 @@ fn validate_record(record: &StoredToken, binding: &TokenBinding) -> Result<()> {
             .as_deref()
             .is_some_and(|s| !refresh_value(s))
         || !valid_scopes(&record.scopes)
+        || record.scopes.iter().any(|s| !binding.scopes.contains(s))
         || !record
             .expires_at
             .checked_sub(record.issued_at)
@@ -238,9 +245,10 @@ fn forget_token(store: &dyn SecretStore, binding: &TokenBinding) -> Result<()> {
 fn code_form(binding: &TokenBinding, grant: &AuthorizationGrant) -> Result<String> {
     let request = grant.request_binding.as_ref().ok_or_else(invalid)?;
     if request.server_id != binding.server
-        || grant.issuer.as_str() != binding.issuer
+        || grant.issuer_identifier != binding.issuer
         || grant.resource.as_str() != binding.resource
         || request.client_id != binding.client
+        || request.scopes != binding.scopes
         || request.token_endpoint.as_str() != binding.token_endpoint
     {
         return Err(invalid());
@@ -257,6 +265,10 @@ fn code_form(binding: &TokenBinding, grant: &AuthorizationGrant) -> Result<Strin
 async fn post_token(binding: &TokenBinding, body: String, origins: &[Origin]) -> Result<Vec<u8>> {
     let endpoint = Url::parse(&binding.token_endpoint).map_err(|_| invalid())?;
     let client = pinned_client(&endpoint, origins).await?;
+    post_form(&client, endpoint, body).await
+}
+
+async fn post_form(client: &reqwest::Client, endpoint: Url, body: String) -> Result<Vec<u8>> {
     let response = client
         .post(endpoint)
         .header(reqwest::header::ACCEPT, "application/json")
@@ -335,18 +347,21 @@ impl TokenManager {
         ))))
     }
 
-    pub async fn authorize(
+    pub(crate) async fn authorize_checked(
         &self,
         binding: &TokenBinding,
         grant: AuthorizationGrant,
         origins: &[Origin],
+        check: impl Fn() -> Result<()>,
     ) -> Result<()> {
         let _guard = self.gate.lock().await;
         binding.approve(origins)?;
+        check()?;
         let token = exchange_code(binding, grant, origins).await?;
         if token.access_token()?.is_none() {
             return Err(invalid());
         }
+        check()?;
         save_token(self.store.as_ref(), binding, &token)
     }
 
@@ -392,6 +407,17 @@ impl TokenManager {
         Ok(Some(access))
     }
 
+    pub(crate) async fn has_usable_or_refreshable_token(
+        &self,
+        binding: &TokenBinding,
+    ) -> Result<bool> {
+        let _guard = self.gate.lock().await;
+        let Some(token) = load_token(self.store.as_ref(), binding)? else {
+            return Ok(false);
+        };
+        Ok(token.access_token()?.is_some() || token.has_refresh_token())
+    }
+
     pub async fn logout(&self, binding: &TokenBinding) -> Result<()> {
         let _guard = self.gate.lock().await;
         forget_token(self.store.as_ref(), binding)
@@ -410,10 +436,11 @@ mod tests {
     fn binding(server: &str) -> TokenBinding {
         TokenBinding::new(
             server,
-            &Url::parse("https://auth.example/").unwrap(),
+            "https://auth.example/",
             &Url::parse("https://mcp.example/mcp").unwrap(),
             "client",
             &Url::parse("https://auth.example/token").unwrap(),
+            &["read".into()],
         )
         .unwrap()
     }
@@ -476,6 +503,7 @@ mod tests {
         )
         .unwrap();
         let meta = AuthorizationMetadata {
+            issuer_identifier: issuer.as_str().to_owned(),
             issuer,
             authorization_endpoint: Url::parse("https://auth.example/authorize").unwrap(),
             token_endpoint: Url::parse(&b.token_endpoint).unwrap(),
@@ -565,5 +593,71 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+    #[tokio::test]
+    async fn token_http_posts_form_and_refuses_redirect() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{header, method, path},
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .and(header("Content-Type", "application/x-www-form-urlencoded"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(RESPONSE, "application/json"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/redirect"))
+            .respond_with(
+                ResponseTemplate::new(307)
+                    .insert_header("Location", format!("{}/other", server.uri()).as_str()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()
+            .unwrap();
+        let endpoint = Url::parse(&format!("{}/token", server.uri())).unwrap();
+        let form = "grant_type=authorization_code&code=fixture-code&resource=https%3A%2F%2Fmcp.example%2Fmcp";
+        let body = post_form(&client, endpoint, form.into()).await.unwrap();
+        let token = parse_token(&body, &binding("server-a"), &["read".into()], None, 100).unwrap();
+        assert!(token.has_refresh_token());
+        let endpoint = Url::parse(&format!("{}/redirect", server.uri())).unwrap();
+        let err = post_form(&client, endpoint, form.into()).await.unwrap_err();
+        assert!(!err.to_string().contains("fixture-code"));
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests.iter().all(|r| r.body == form.as_bytes()));
+    }
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "writes and removes a unique synthetic Windows keychain entry; explicit opt-in"]
+    fn oauth_windows_keychain_roundtrip() {
+        let unique = crate::mcp_oauth::PendingAuthorization::new(
+            Url::parse("https://auth.example/").unwrap(),
+            Url::parse("https://mcp.example/mcp").unwrap(),
+            Url::parse("http://127.0.0.1:49152/callback").unwrap(),
+        )
+        .unwrap();
+        let store = crate::KeyringStore::new(format!(
+            "{}.oauth-test.{}",
+            crate::KEYRING_SERVICE,
+            unique.state()
+        ));
+        let b = binding("fixture-server");
+        let token = parse_token(RESPONSE, &b, &["read".into()], None, 100).unwrap();
+        let saved = save_token(&store, &b, &token);
+        let loaded = load_token(&store, &b);
+        let cleanup = forget_token(&store, &b);
+        saved.unwrap();
+        cleanup.unwrap();
+        assert!(loaded.unwrap().unwrap().has_refresh_token());
+        assert!(load_token(&store, &b).unwrap().is_none());
     }
 }

@@ -121,7 +121,10 @@ impl Registry {
                 ));
             }
             if let Some(http) = &s.http {
-                http.endpoint()?;
+                let endpoint = http.endpoint()?;
+                if let Some(oauth) = &http.oauth {
+                    oauth.validated(id, &endpoint)?;
+                }
                 if !s.command.is_empty()
                     || !s.args.is_empty()
                     || !s.env.is_empty()
@@ -511,8 +514,17 @@ struct Peer {
     next: u64,
 }
 impl Peer {
-    async fn start(id: &str, server: &Server) -> Result<Self> {
+    async fn start(
+        id: &str,
+        server: &Server,
+        manager: Option<&crate::mcp_oauth_tokens::TokenManager>,
+    ) -> Result<Self> {
         let transport = match &server.http {
+            Some(cfg) if cfg.oauth.is_some() => {
+                let manager = manager
+                    .ok_or_else(|| err("MCP OAuth requires explicit authentication context"))?;
+                Transport::Http(Box::new(http::HttpPeer::new_oauth(cfg, id, manager).await?))
+            }
             Some(cfg) => Transport::Http(Box::new(http::HttpPeer::new(cfg)?)),
             None => Transport::Stdio(Box::new(StdioPeer::start(id, server).await?)),
         };
@@ -658,10 +670,17 @@ impl Peer {
 }
 /// A probe starts an enabled, trusted process and never invokes a tool.
 pub async fn list_tools(registry: &Registry, id: &str) -> Result<Vec<Tool>> {
+    list_tools_with_oauth(registry, id, None).await
+}
+pub async fn list_tools_with_oauth(
+    registry: &Registry,
+    id: &str,
+    manager: Option<&crate::mcp_oauth_tokens::TokenManager>,
+) -> Result<Vec<Tool>> {
     registry.validate()?;
     let server = registry.enabled(id)?;
     tokio::time::timeout(DEADLINE, async {
-        let mut peer = Peer::start(id, server).await?;
+        let mut peer = Peer::start(id, server, manager).await?;
         let result = peer.tools().await;
         peer.close().await;
         result
@@ -672,7 +691,7 @@ pub async fn list_tools(registry: &Registry, id: &str) -> Result<Vec<Tool>> {
 /// Explicitly selected call; no implicit model forwarding. Discovery is repeated
 /// in the same session to ensure the selected tool is still present.
 pub async fn call_tool(registry: &Registry, id: &str, name: &str, args: Value) -> Result<Value> {
-    call_tool_checked(registry, id, name, None, args).await
+    call_tool_checked(registry, id, name, None, None, args).await
 }
 
 /// An agent approval is bound to the discovered tool metadata as well as
@@ -683,13 +702,23 @@ pub async fn call_selected_tool(
     tool: &Tool,
     args: Value,
 ) -> Result<Value> {
-    call_tool_checked(registry, id, &tool.name, Some(tool), args).await
+    call_selected_tool_with_oauth(registry, id, tool, args, None).await
+}
+pub async fn call_selected_tool_with_oauth(
+    registry: &Registry,
+    id: &str,
+    tool: &Tool,
+    args: Value,
+    manager: Option<&crate::mcp_oauth_tokens::TokenManager>,
+) -> Result<Value> {
+    call_tool_checked(registry, id, &tool.name, Some(tool), manager, args).await
 }
 async fn call_tool_checked(
     registry: &Registry,
     id: &str,
     name: &str,
     expected: Option<&Tool>,
+    manager: Option<&crate::mcp_oauth_tokens::TokenManager>,
     args: Value,
 ) -> Result<Value> {
     registry.validate()?;
@@ -698,7 +727,7 @@ async fn call_tool_checked(
         return Err(err("arguments must be a bounded JSON object"));
     }
     tokio::time::timeout(DEADLINE, async {
-        let mut peer = Peer::start(id, server).await?;
+        let mut peer = Peer::start(id, server, manager).await?;
         let result = async {
             let tool = peer
                 .tools()

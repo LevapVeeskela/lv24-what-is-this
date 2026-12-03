@@ -35,9 +35,19 @@ struct ResourceDocument {
     authorization_servers: Vec<String>,
 }
 
+/// Preserve the RFC 9207 issuer identifier verbatim. The URL parser adds
+/// a slash to bare HTTPS origins; both identifiers are valid but distinct.
+pub(crate) fn issuer_url(raw: &str) -> Result<Url> {
+    let url = endpoint(raw)?;
+    if url.as_str() != raw && !(url.path() == "/" && url.as_str().strip_suffix('/') == Some(raw)) {
+        return Err(invalid());
+    }
+    Ok(url)
+}
+
 /// Validate exact resource identity and enumerate candidate issuers.
 /// Returned origins are not implicitly authorized for network access.
-pub fn resource_issuers(body: &[u8], expected_resource: &str) -> Result<Vec<Url>> {
+pub fn resource_issuers(body: &[u8], expected_resource: &str) -> Result<Vec<String>> {
     if body.len() > MAX_METADATA_BYTES {
         return Err(invalid());
     }
@@ -49,10 +59,18 @@ pub fn resource_issuers(body: &[u8], expected_resource: &str) -> Result<Vec<Url>
     {
         return Err(invalid());
     }
-    doc.authorization_servers
+    for issuer in &doc.authorization_servers {
+        issuer_url(issuer)?;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    if doc
+        .authorization_servers
         .iter()
-        .map(|s| endpoint(s))
-        .collect()
+        .any(|issuer| !seen.insert(issuer))
+    {
+        return Err(invalid());
+    }
+    Ok(doc.authorization_servers)
 }
 
 #[derive(Deserialize)]
@@ -73,6 +91,7 @@ struct ServerDocument {
 /// Validated metadata for a pre-registered public client with S256 and RFC 9207.
 /// Deliberately restrict endpoints to issuer origin until cross-origin approval exists.
 pub struct AuthorizationMetadata {
+    pub issuer_identifier: String,
     pub issuer: Url,
     pub authorization_endpoint: Url,
     pub token_endpoint: Url,
@@ -97,7 +116,7 @@ pub fn authorization_metadata(body: &[u8], expected_issuer: &str) -> Result<Auth
     {
         return Err(invalid());
     }
-    let issuer = endpoint(&doc.issuer)?;
+    let issuer = issuer_url(&doc.issuer)?;
     let authorization_endpoint = endpoint(&doc.authorization_endpoint)?;
     let token_endpoint = endpoint(&doc.token_endpoint)?;
     if authorization_endpoint.origin() != issuer.origin()
@@ -106,6 +125,7 @@ pub fn authorization_metadata(body: &[u8], expected_issuer: &str) -> Result<Auth
         return Err(invalid());
     }
     Ok(AuthorizationMetadata {
+        issuer_identifier: doc.issuer,
         issuer,
         authorization_endpoint,
         token_endpoint,
@@ -114,7 +134,7 @@ pub fn authorization_metadata(body: &[u8], expected_issuer: &str) -> Result<Auth
 
 /// RFC 8414 path insertion (not path suffix).
 pub fn server_metadata_url(issuer: &str) -> Result<Url> {
-    let mut url = endpoint(issuer)?;
+    let mut url = issuer_url(issuer)?;
     let path = if url.path() == "/" {
         String::new()
     } else {

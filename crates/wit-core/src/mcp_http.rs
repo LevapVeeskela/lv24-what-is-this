@@ -1,4 +1,4 @@
-//! Bounded legacy and explicit modern HTTP tool subset. No OAuth, GET SSE,
+//! Bounded legacy and explicit modern HTTP tool subset. Explicit OAuth context; no GET SSE,
 //! resumptions or implicit retries. Only explicit user-configured endpoints.
 use super::{FRAME_CAP, clean, env_name, err};
 use crate::Result;
@@ -35,9 +35,11 @@ pub struct HttpConfig {
     pub protocol: HttpProtocol,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bearer_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<crate::mcp_oauth_coordinator::OAuthSettings>,
 }
 impl HttpConfig {
-    pub(crate) fn endpoint(&self) -> Result<Url> {
+    pub fn endpoint(&self) -> Result<Url> {
         if !clean(&self.url, 2048) {
             return Err(err("invalid HTTP endpoint"));
         }
@@ -61,6 +63,11 @@ impl HttpConfig {
         if self.bearer_env.as_ref().is_some_and(|n| !env_name(n)) {
             return Err(err("invalid bearer environment name"));
         }
+        if self.oauth.is_some() && self.bearer_env.is_some() {
+            return Err(err(
+                "OAuth and bearer environment authentication are mutually exclusive",
+            ));
+        }
         Ok(url)
     }
 }
@@ -74,6 +81,11 @@ pub(super) struct HttpPeer {
 }
 impl HttpPeer {
     pub(super) fn new(cfg: &HttpConfig) -> Result<Self> {
+        if cfg.oauth.is_some() {
+            return Err(err(
+                "OAuth authentication requires the explicit token manager",
+            ));
+        }
         let url = cfg.endpoint()?;
         let bearer = cfg
             .bearer_env
@@ -92,6 +104,7 @@ impl HttpPeer {
             .transpose()?;
         let client = Client::builder()
             .no_proxy()
+            .retry(reqwest::retry::never())
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(20))
@@ -107,6 +120,36 @@ impl HttpPeer {
             modern: cfg.protocol == HttpProtocol::Stateless2026,
         })
     }
+    pub(super) async fn new_oauth(
+        cfg: &HttpConfig,
+        id: &str,
+        manager: &crate::mcp_oauth_tokens::TokenManager,
+    ) -> Result<Self> {
+        let url = cfg.endpoint()?;
+        let (binding, origins, _) = cfg
+            .oauth
+            .as_ref()
+            .ok_or_else(|| err("OAuth not configured"))?
+            .validated(id, &url)?;
+        let token = manager
+            .access(&binding, &origins)
+            .await?
+            .ok_or_else(|| err("MCP OAuth authorization required"))?;
+        let mut bearer = HeaderValue::from_str(&format!("Bearer {}", token.expose()))
+            .map_err(|_| err("invalid OAuth bearer"))?;
+        bearer.set_sensitive(true);
+        let client = crate::mcp_oauth_discovery::pinned_client(&url, &origins).await?;
+        Ok(Self {
+            client,
+            url,
+            bearer: Some(bearer),
+            session: None,
+            version: (cfg.protocol == HttpProtocol::Stateless2026)
+                .then(|| MODERN_VERSION.to_owned()),
+            modern: cfg.protocol == HttpProtocol::Stateless2026,
+        })
+    }
+
     pub(super) fn modern(&self) -> bool {
         self.modern
     }
@@ -468,6 +511,7 @@ mod tests {
                 http: Some(HttpConfig {
                     url,
                     bearer_env: None,
+                    oauth: None,
                     protocol: HttpProtocol::Legacy,
                 }),
                 command: String::new(),
@@ -990,5 +1034,42 @@ listener.listen(0,'127.0.0.1',() => console.log('http://127.0.0.1:'+listener.add
             .is_err()
         );
         assert!(parse_response(reply(99, json!({})), 2).is_err());
+    }
+    #[tokio::test]
+    async fn authenticated_http_401_never_replays_tool_call() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/mcp"))
+            .and(header("Authorization", "Bearer fixture-oauth"))
+            .and(header("Mcp-Method", "tools/call"))
+            .and(body_partial_json(json!({"method":"tools/call"})))
+            .respond_with(
+                ResponseTemplate::new(401)
+                    .insert_header("WWW-Authenticate", "Bearer error=invalid_token"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut registry = registry(format!("{}/mcp", server.uri()));
+        let cfg = registry
+            .servers
+            .get_mut("remote")
+            .unwrap()
+            .http
+            .as_mut()
+            .unwrap();
+        cfg.protocol = HttpProtocol::Stateless2026;
+        let mut peer = HttpPeer::new(cfg).unwrap();
+        // Test-only transport seam; production OAuth uses pinned public HTTPS.
+        let mut token = HeaderValue::from_static("Bearer fixture-oauth");
+        token.set_sensitive(true);
+        peer.bearer = Some(token);
+        let err = peer
+            .request(1, "tools/call", json!({"name":"fixture","arguments":{}}))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("401"));
+        assert!(!err.to_string().contains("fixture-oauth"));
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 }

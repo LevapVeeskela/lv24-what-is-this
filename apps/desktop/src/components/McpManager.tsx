@@ -3,9 +3,21 @@ import { invoke } from "@tauri-apps/api/core";
 import type { Translate } from "./Header";
 import { LoadingBlock } from "./Skeleton";
 
+
+interface OAuthSettings {
+  issuer: string;
+  authorization_endpoint: string;
+  token_endpoint: string;
+  client_id: string;
+  resource_metadata?: string;
+  scopes: string[];
+}
+interface OAuthPreview { metadataUrl: string | null; needsApproval: boolean; issuers: string[]; scopes: string[] }
+interface OAuthWizard { id: string; preview: OAuthPreview; approvedUrl: string | null; issuer: string; clientId: string; scopes: string }
+
 interface Server {
   enabled: boolean;
-  http?: { url: string; bearer_env?: string; protocol?: "legacy" | "stateless_2026" };
+  http?: { url: string; bearer_env?: string; protocol?: "legacy" | "stateless_2026"; oauth?: OAuthSettings };
   command: string;
   args: string[];
   env: string[];
@@ -41,9 +53,12 @@ export function McpManager({ t, onClose }: { t: Translate; onClose: () => void }
   const [rawMode, setRawMode] = useState(false);
   const [raw, setRaw] = useState("");
   const [saved, setSaved] = useState(false);
+  const [oauthWizard,setOauthWizard]=useState<OAuthWizard|null>(null);
+  const [oauthStatus,setOauthStatus]=useState<Record<string,boolean|undefined>>({});
+  const [loginFlow,setLoginFlow]=useState<string|null>(null);
   const dirty = draft !== null && JSON.stringify(draft) !== JSON.stringify(snapshot?.registry);
   const apply = (data: Snapshot) => {
-    setInstallChoice(null); setSnapshot(data); setDraft(data.registry); setTools({}); setSelected(null);
+    setOauthWizard(null); setOauthStatus({}); setInstallChoice(null); setSnapshot(data); setDraft(data.registry); setTools({}); setSelected(null);
     setResult(""); setApprove(false); setRaw(JSON.stringify(data.registry, null, 2)); setRawMode(false);
   };
   const refresh = async () => {
@@ -54,7 +69,7 @@ export function McpManager({ t, onClose }: { t: Translate; onClose: () => void }
   };
   useEffect(() => { void refresh(); }, []);
   const patch = (id: string, update: Partial<Server>) => {
-    setInstallChoice(null); setSaved(false);
+    setOauthWizard(null); setInstallChoice(null); setSaved(false);
     setApprove(false);
     setDraft(prev => prev ? { ...prev, servers: { ...prev.servers, [id]: { ...prev.servers[id], ...update } } } : prev);
   };
@@ -84,7 +99,7 @@ export function McpManager({ t, onClose }: { t: Translate; onClose: () => void }
   const probe = async (id: string) => {
     setBusy(id); setError(""); setSelected(null); setResult("");
     try {
-      const found = await invoke<Tool[]>("mcp_probe", { id });
+      const found = await invoke<Tool[]>("mcp_probe", { id, expected: snapshot?.registry.servers[id] });
       setTools(prev => ({ ...prev, [id]: found }));
     } catch (e) { setError(message(e)); }
     finally { setBusy(null); }
@@ -98,6 +113,59 @@ export function McpManager({ t, onClose }: { t: Translate; onClose: () => void }
     } catch (e) { setError(message(e)); }
     finally { setBusy(null); }
   };
+
+  const resetToolState = (id: string) => {
+    setTools(prev => Object.fromEntries(Object.entries(prev).filter(([key])=>key!==id)));
+    setSelected(null); setResult(""); setApprove(false);
+  };
+  const discoverOAuth = async (id: string, approvedUrl: string | null = null) => {
+    if (!snapshot || dirty || rawMode) return;
+    setBusy("oauth-discover:"+id); setError(""); setSaved(false);
+    try {
+      const preview=await invoke<OAuthPreview>("mcp_oauth_discover",{id,expected:snapshot.registry,approvedMetadataUrl:approvedUrl});
+      setOauthWizard({id,preview,approvedUrl,issuer:"",clientId:"",scopes:preview.scopes.join(" ")});
+    } catch(e) {setOauthWizard(null);setError(message(e));}
+    finally {setBusy(null);}
+  };
+  const configureOAuth = async () => {
+    if (!snapshot || !oauthWizard || dirty || rawMode || !oauthWizard.issuer || !oauthWizard.clientId.trim() || oauthWizard.preview.needsApproval) return;
+    const w=oauthWizard;
+    setBusy("oauth-configure:"+w.id);setError("");
+    try {
+      const settings=await invoke<OAuthSettings>("mcp_oauth_configure",{id:w.id,expected:snapshot.registry,approvedMetadataUrl:w.approvedUrl,issuer:w.issuer,clientId:w.clientId.trim(),scopes:w.scopes.trim().split(/\s+/).filter(Boolean)});
+      const http=snapshot.registry.servers[w.id].http;
+      if(http) patch(w.id,{enabled:false,http:{...http,bearer_env:undefined,oauth:settings}});
+      resetToolState(w.id);
+    } catch(e) {setError(message(e));}
+    finally{setBusy(null);}
+  };
+  const oauthAction = async (id: string, action: "login" | "status" | "logout") => {
+    if (!snapshot || dirty || rawMode) return;
+    setBusy("oauth-"+action+":"+id);setError("");setSaved(false);
+    if(action!=="status"){resetToolState(id);setOauthStatus(prev=>({...prev,[id]:undefined}));}
+    try{
+      const expected=snapshot.registry.servers[id];
+      if(action==="login"){
+        const flowId=Array.from(globalThis.crypto.getRandomValues(new Uint8Array(16)), b=>b.toString(16).padStart(2,"0")).join("");
+        setLoginFlow(flowId);
+        await invoke("mcp_oauth_login",{id,expected,flowId});
+        setOauthStatus(prev=>({...prev,[id]:true}));
+      }else if(action==="logout"){
+        await invoke("mcp_oauth_logout",{id,expected});
+        setOauthStatus(prev=>({...prev,[id]:false}));
+      }else{
+        const status=await invoke<boolean>("mcp_oauth_status",{id,expected});
+        setOauthStatus(prev=>({...prev,[id]:status}));
+      }
+    }catch(e){setError(message(e));}
+    finally{setLoginFlow(null);setBusy(null);}
+  };
+  const cancelOAuth = async () => {
+    if (!loginFlow) return;
+    try {await invoke("mcp_oauth_cancel",{flowId:loginFlow});}
+    catch(e){setError(message(e));}
+  };
+
   return <section className="settings mcp-manager">
     <header className="settings-head">
       <h2>{t("mcp.title")}</h2>
@@ -146,6 +214,51 @@ export function McpManager({ t, onClose }: { t: Translate; onClose: () => void }
                   <button type="button" onClick={()=>setInstallChoice(null)}>{t("common.close")}</button>
                 </div>}
               </>}
+
+              {server.http && !server.http.bearer_env && <>
+                <div className="mcp-oauth">
+                  {server.http.oauth ? <>
+                    <p><strong>{t("mcp.oauthConfigured")}</strong></p>
+                    <p><code>{server.http.oauth.issuer}</code></p>
+                    <p>{t("mcp.oauthClientId")}: <code>{server.http.oauth.client_id}</code></p>
+                    <p>{t("mcp.oauthScopes")}: <code>{server.http.oauth.scopes.join(" ") || "—"}</code></p>
+                    <p>{t("mcp.oauthNotice")}</p>
+                    {oauthStatus[id]!==undefined&&<p role="status">{t(oauthStatus[id]?"mcp.oauthStored":"mcp.oauthMissing")}</p>}
+                    <div className="mcp-card-actions">
+                      <button type="button" disabled={busy!==null||dirty||!server.enabled} onClick={()=>void oauthAction(id,"login")}>{t("mcp.oauthLogin")}</button>
+                      <button type="button" disabled={busy!==null||dirty} onClick={()=>void oauthAction(id,"status")}>{t("mcp.oauthStatus")}</button>
+                      <button type="button" disabled={busy!==null||dirty} onClick={()=>void oauthAction(id,"logout")}>{t("mcp.oauthLogout")}</button>
+                      <button type="button" disabled={busy!==null} onClick={()=>patch(id,{enabled:false,http:{...server.http!,oauth:undefined}})}>{t("mcp.oauthRemove")}</button>
+                    </div>
+                    {busy==="oauth-login:"+id&&<>
+                      <LoadingBlock label={t("mcp.oauthWaiting")} lines={2}/>
+                      <button type="button" disabled={!loginFlow} onClick={()=>void cancelOAuth()}>{t("mcp.oauthCancel")}</button>
+                    </>}
+                  </> : <>
+                    <button type="button" disabled={busy!==null||dirty||!server.enabled||!server.http.url.startsWith("https://")} onClick={()=>void discoverOAuth(id)}>{t("mcp.oauthDiscover")}</button>
+                    <p>{t("mcp.oauthIntro")}</p>
+                  </>}
+                  {oauthWizard?.id===id && <div className="mcp-oauth-wizard">
+                    {oauthWizard.preview.metadataUrl&&<p>{t("mcp.oauthMetadata")}: <code>{oauthWizard.preview.metadataUrl}</code></p>}
+                    {oauthWizard.preview.needsApproval ? <>
+                      <p>{t("mcp.oauthApproveMetadataNotice")}</p>
+                      <button type="button" disabled={busy!==null||dirty||!oauthWizard.preview.metadataUrl} onClick={()=>void discoverOAuth(id,oauthWizard.preview.metadataUrl)}>{t("mcp.oauthApproveMetadata")}</button>
+                    </> : <>
+                      <label>{t("mcp.oauthIssuer")}<select disabled={busy!==null||dirty} value={oauthWizard.issuer} onChange={e=>setOauthWizard({...oauthWizard,issuer:e.target.value})}>
+                        <option value="">{t("mcp.oauthSelectIssuer")}</option>
+                        {oauthWizard.preview.issuers.map(issuer=><option value={issuer} key={issuer}>{issuer}</option>)}
+                      </select></label>
+                      <label>{t("mcp.oauthClientId")}<input disabled={busy!==null||dirty} value={oauthWizard.clientId} onChange={e=>setOauthWizard({...oauthWizard,clientId:e.target.value})}/></label>
+                      <label>{t("mcp.oauthScopes")}<input disabled={busy!==null||dirty} value={oauthWizard.scopes} onChange={e=>setOauthWizard({...oauthWizard,scopes:e.target.value})}/></label>
+                      <p>{t("mcp.oauthConfigureNotice")}</p>
+                      <button type="button" disabled={busy!==null||dirty||!oauthWizard.issuer||!oauthWizard.clientId.trim()} onClick={()=>void configureOAuth()}>{t("mcp.oauthConfigure")}</button>
+                    </>}
+                    <button type="button" disabled={busy!==null} onClick={()=>setOauthWizard(null)}>{t("common.close")}</button>
+                  </div>}
+                  {(busy==="oauth-discover:"+id||busy==="oauth-configure:"+id)&&<LoadingBlock label={t("mcp.connecting")} lines={2}/>}
+                </div>
+              </>}
+
               <details>
                 <summary>{t("mcp.edit")}</summary>
                 <label>{t("mcp.transport")}<select value={server.http ? "http" : "stdio"} disabled={busy!==null}
@@ -154,8 +267,8 @@ export function McpManager({ t, onClose }: { t: Translate; onClose: () => void }
                 </select></label>
                 {server.http ? <>
                   <label>{t("mcp.httpUrl")}<input value={server.http.url} disabled={busy!==null} placeholder="https://example.org/mcp"
-                    onChange={e=>patch(id,{http:{...server.http!,url:e.target.value}})}/></label>
-                  <label>{t("mcp.bearerEnv")}<input value={server.http.bearer_env??""} disabled={busy!==null}
+                    onChange={e=>patch(id,{...(server.http?.oauth?{enabled:false}:{}),http:{...server.http!,url:e.target.value,oauth:undefined}})}/></label>
+                  <label>{t("mcp.bearerEnv")}<input value={server.http.bearer_env??""} disabled={busy!==null||!!server.http.oauth}
                     onChange={e=>patch(id,{http:{...server.http!,bearer_env:e.target.value.trim()||undefined}})}/></label>
                   <label>{t("mcp.protocol")}<select value={server.http.protocol??"legacy"} disabled={busy!==null}
                     onChange={e=>patch(id,{enabled:false,http:{...server.http!,protocol:e.target.value==="stateless_2026"?"stateless_2026":undefined}})}>

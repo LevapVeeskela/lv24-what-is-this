@@ -336,3 +336,8 @@ MemoryStore and synthetic token responses are tested; live OAuth exchange,
 OS credential persistence and cross-process coordination are not verified.
 The host must still check configuration generation and explicitly obtain
 origin approval, keep one manager per app process, and never replay tools/call.
+
+
+## Implementation checkpoint: desktop integration
+
+The earlier missing-integration findings describe historical checkpoints. Explicit discovery, browser login, keychain lifecycle and both HTTP transports are now connected to the desktop manager and agent execution. See [MCP host](mcp-host.md#explicit-desktop-mcp-oauth) for the current restricted subset and remaining live-provider limitations.

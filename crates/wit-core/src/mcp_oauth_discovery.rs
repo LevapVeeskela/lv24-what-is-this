@@ -90,6 +90,14 @@ pub(crate) async fn pinned_client(
         .map_err(|_| rejected())
 }
 pub async fn fetch_metadata(url: &Url, approved_origins: &[Origin]) -> Result<Vec<u8>> {
+    fetch_optional_metadata(url, approved_origins)
+        .await?
+        .ok_or_else(rejected)
+}
+pub(crate) async fn fetch_optional_metadata(
+    url: &Url,
+    approved_origins: &[Origin],
+) -> Result<Option<Vec<u8>>> {
     let client = pinned_client(url, approved_origins).await?;
     let response = client
         .get(url.clone())
@@ -97,7 +105,10 @@ pub async fn fetch_metadata(url: &Url, approved_origins: &[Origin]) -> Result<Ve
         .send()
         .await
         .map_err(|_| rejected())?;
-    bounded_body(response, 64 * 1024).await
+    if matches!(response.status().as_u16(), 404 | 410) {
+        return Ok(None);
+    }
+    bounded_body(response, 64 * 1024).await.map(Some)
 }
 pub(crate) async fn bounded_body(mut response: reqwest::Response, cap: usize) -> Result<Vec<u8>> {
     if !response.status().is_success() {

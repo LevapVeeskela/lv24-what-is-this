@@ -43,6 +43,7 @@ pub struct PendingAuthorization {
     verifier: SecretString,
     expires: Instant,
     issuer: url::Url,
+    issuer_identifier: String,
     resource: url::Url,
     redirect: url::Url,
 }
@@ -51,6 +52,15 @@ impl PendingAuthorization {
     /// Create fresh independent state and verifier for a validated flow.
     /// Endpoint trust and discovery must be enforced by the caller.
     pub fn new(issuer: url::Url, resource: url::Url, redirect: url::Url) -> Result<Self> {
+        Self::with_issuer_identifier(issuer.as_str(), resource, redirect)
+    }
+
+    pub(crate) fn with_issuer_identifier(
+        issuer_identifier: &str,
+        resource: url::Url,
+        redirect: url::Url,
+    ) -> Result<Self> {
+        let issuer = crate::mcp_oauth_metadata::issuer_url(issuer_identifier)?;
         if issuer.scheme() != "https"
             || resource.scheme() != "https"
             || [&issuer, &resource].iter().any(|u| {
@@ -76,6 +86,7 @@ impl PendingAuthorization {
             verifier: random_secret()?,
             expires: Instant::now() + Duration::from_secs(300),
             issuer,
+            issuer_identifier: issuer_identifier.to_owned(),
             resource,
             redirect,
         })
@@ -83,6 +94,9 @@ impl PendingAuthorization {
 
     pub fn issuer(&self) -> &url::Url {
         &self.issuer
+    }
+    pub fn issuer_identifier(&self) -> &str {
+        &self.issuer_identifier
     }
     pub fn resource(&self) -> &url::Url {
         &self.resource
@@ -108,7 +122,7 @@ impl PendingAuthorization {
     ) -> Result<SecretString> {
         if Instant::now() >= self.expires
             || state != self.state.expose()
-            || issuer != self.issuer.as_str()
+            || issuer != self.issuer_identifier
             || resource != &self.resource
             || redirect != &self.redirect
         {

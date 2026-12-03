@@ -9,7 +9,36 @@ use wit_core::{
 };
 
 #[derive(Default)]
-pub struct McpRuntime(Mutex<()>);
+pub struct McpRuntime {
+    pub(crate) operation: Mutex<()>,
+    manager: std::sync::OnceLock<wit_core::mcp_oauth_tokens::TokenManager>,
+    cancel: std::sync::Mutex<Option<(String, tokio::sync::oneshot::Sender<()>)>>,
+}
+impl McpRuntime {
+    pub(crate) fn manager_for(
+        &self,
+        registry: &Registry,
+        id: &str,
+    ) -> Result<Option<&wit_core::mcp_oauth_tokens::TokenManager>, String> {
+        let oauth = registry
+            .servers
+            .get(id)
+            .and_then(|s| s.http.as_ref())
+            .and_then(|h| h.oauth.as_ref());
+        if oauth.is_none() {
+            return Ok(None);
+        }
+        if crate::state::keyring_disabled() {
+            return Err("OAuth keychain access disabled".into());
+        }
+        if self.manager.get().is_none() {
+            let manager =
+                wit_core::mcp_oauth_tokens::TokenManager::keyring().map_err(|e| e.to_string())?;
+            let _ = self.manager.set(manager);
+        }
+        Ok(self.manager.get())
+    }
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -32,7 +61,7 @@ fn snapshot(paths: &AppPaths) -> Result<McpSnapshot, String> {
 }
 #[tauri::command(async)]
 pub async fn mcp_get(runtime: State<'_, McpRuntime>) -> Result<McpSnapshot, String> {
-    let _guard = runtime.0.lock().await;
+    let _guard = runtime.operation.lock().await;
     snapshot(&paths()?)
 }
 #[tauri::command(async)]
@@ -41,22 +70,46 @@ pub async fn mcp_save(
     registry: Registry,
     expected: Registry,
 ) -> Result<McpSnapshot, String> {
-    let _guard = runtime.0.lock().await;
+    let _guard = runtime.operation.lock().await;
     let paths = paths()?;
     if Registry::load(&paths).map_err(|e| e.to_string())? != expected {
         return Err("MCP configuration changed on disk; reload before saving".into());
+    }
+    registry.validate().map_err(|e| e.to_string())?;
+    // A changed or deleted OAuth configuration invalidates its old local
+    // credentials before saving; an unsuccessful save may require login again.
+    for (id, old) in &expected.servers {
+        if old.http.as_ref().is_some_and(|h| h.oauth.is_some())
+            && registry.servers.get(id).and_then(|s| s.http.as_ref()) != old.http.as_ref()
+        {
+            let manager = runtime
+                .manager_for(&expected, id)?
+                .ok_or("OAuth manager unavailable")?;
+            wit_core::mcp_oauth_coordinator::logout(&expected, id, manager)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
     }
     registry.save(&paths).map_err(|e| e.to_string())?;
     snapshot(&paths)
 }
 #[tauri::command(async)]
-pub async fn mcp_probe(runtime: State<'_, McpRuntime>, id: String) -> Result<Vec<Tool>, String> {
+pub async fn mcp_probe(
+    runtime: State<'_, McpRuntime>,
+    id: String,
+    expected: Option<Server>,
+) -> Result<Vec<Tool>, String> {
     let _guard = runtime
-        .0
+        .operation
         .try_lock()
         .map_err(|_| "MCP operation in progress".to_owned())?;
     let registry = Registry::load(&paths()?).map_err(|e| e.to_string())?;
-    wit_core::mcp_host::list_tools(&registry, &id)
+    let manager = runtime.manager_for(&registry, &id)?;
+    let server = registry.enabled(&id).map_err(|e| e.to_string())?;
+    if expected.as_ref().is_some_and(|s| s != server) || (manager.is_some() && expected.is_none()) {
+        return Err("MCP server configuration changed; reload before probing".into());
+    }
+    wit_core::mcp_host::list_tools_with_oauth(&registry, &id, manager)
         .await
         .map_err(|e| e.to_string())
 }
@@ -69,14 +122,15 @@ pub async fn mcp_call(
     expected: Server,
 ) -> Result<Value, String> {
     let _guard = runtime
-        .0
+        .operation
         .try_lock()
         .map_err(|_| "MCP operation in progress".to_owned())?;
     let registry = Registry::load(&paths()?).map_err(|e| e.to_string())?;
     if registry.enabled(&id).map_err(|e| e.to_string())? != &expected {
         return Err("MCP server configuration changed; reload and approve again".into());
     }
-    wit_core::mcp_host::call_selected_tool(&registry, &id, &tool, args)
+    let manager = runtime.manager_for(&registry, &id)?;
+    wit_core::mcp_host::call_selected_tool_with_oauth(&registry, &id, &tool, args, manager)
         .await
         .map_err(|e| e.to_string())
 }
@@ -88,7 +142,7 @@ pub async fn mcp_install(
     expected: Registry,
 ) -> Result<McpSnapshot, String> {
     let _guard = runtime
-        .0
+        .operation
         .try_lock()
         .map_err(|_| "MCP operation in progress".to_owned())?;
     let paths = paths()?;
@@ -112,7 +166,7 @@ pub async fn mcp_restore_defaults(
     expected: Registry,
 ) -> Result<McpSnapshot, String> {
     let _guard = runtime
-        .0
+        .operation
         .try_lock()
         .map_err(|_| "MCP operation in progress".to_owned())?;
     let paths = paths()?;
@@ -121,6 +175,192 @@ pub async fn mcp_restore_defaults(
         return Err("MCP configuration changed; reload first".into());
     }
     registry.restore_defaults().map_err(|e| e.to_string())?;
+    registry.validate().map_err(|e| e.to_string())?;
     registry.save(&paths).map_err(|e| e.to_string())?;
     snapshot(&paths)
+}
+
+fn matching_registry(expected: &Registry) -> Result<Registry, String> {
+    let registry = Registry::load(&paths()?).map_err(|e| e.to_string())?;
+    if &registry != expected {
+        return Err("MCP configuration changed; reload first".into());
+    }
+    Ok(registry)
+}
+
+fn matching_server(id: &str, expected: &Server) -> Result<Registry, String> {
+    let registry = Registry::load(&paths()?).map_err(|e| e.to_string())?;
+    if registry.servers.get(id) != Some(expected) {
+        return Err("MCP server configuration changed; reload first".into());
+    }
+    Ok(registry)
+}
+
+#[tauri::command(async)]
+pub async fn mcp_oauth_discover(
+    runtime: State<'_, McpRuntime>,
+    id: String,
+    expected: Registry,
+    approved_metadata_url: Option<String>,
+) -> Result<wit_core::mcp_oauth_coordinator::DiscoveryPreview, String> {
+    let _guard = runtime
+        .operation
+        .try_lock()
+        .map_err(|_| "MCP operation in progress".to_owned())?;
+    let registry = matching_registry(&expected)?;
+    let preview = wit_core::mcp_oauth_coordinator::discovery_preview(
+        &registry,
+        &id,
+        approved_metadata_url.as_deref(),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    matching_registry(&expected)?;
+    Ok(preview)
+}
+
+#[tauri::command(async)]
+pub async fn mcp_oauth_configure(
+    runtime: State<'_, McpRuntime>,
+    id: String,
+    expected: Registry,
+    approved_metadata_url: Option<String>,
+    issuer: String,
+    client_id: String,
+    scopes: Vec<String>,
+) -> Result<wit_core::mcp_oauth_coordinator::OAuthSettings, String> {
+    let _guard = runtime
+        .operation
+        .try_lock()
+        .map_err(|_| "MCP operation in progress".to_owned())?;
+    let registry = matching_registry(&expected)?;
+    let settings = wit_core::mcp_oauth_coordinator::discover_settings(
+        &registry,
+        &id,
+        approved_metadata_url.as_deref(),
+        &issuer,
+        client_id,
+        scopes,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    matching_registry(&expected)?;
+    Ok(settings)
+}
+
+struct LoginGuard<'a> {
+    runtime: &'a McpRuntime,
+    flow_id: String,
+}
+impl Drop for LoginGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.runtime.cancel.lock()
+            && slot.as_ref().is_some_and(|(id, _)| id == &self.flow_id)
+        {
+            slot.take();
+        }
+    }
+}
+
+#[tauri::command(async)]
+pub async fn mcp_oauth_login(
+    runtime: State<'_, McpRuntime>,
+    id: String,
+    expected: Server,
+    flow_id: String,
+) -> Result<(), String> {
+    let _guard = runtime
+        .operation
+        .try_lock()
+        .map_err(|_| "MCP operation in progress".to_owned())?;
+    if flow_id.is_empty()
+        || flow_id.len() > 128
+        || !flow_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err("Invalid OAuth flow identifier".into());
+    }
+    let registry = matching_server(&id, &expected)?;
+    let manager = runtime
+        .manager_for(&registry, &id)?
+        .ok_or("OAuth not configured")?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    {
+        let mut slot = runtime
+            .cancel
+            .lock()
+            .map_err(|_| "OAuth cancellation unavailable")?;
+        *slot = Some((flow_id.clone(), tx));
+    }
+    let _login = LoginGuard {
+        runtime: runtime.inner(),
+        flow_id,
+    };
+    tokio::select! {
+        biased;
+        _=rx=>Err("OAuth authorization cancelled".into()),
+        outcome=async{
+            let metadata=wit_core::mcp_oauth_coordinator::rediscover_configured(&registry,&id).await.map_err(|e|e.to_string())?;
+            let pending=wit_core::mcp_oauth_coordinator::prepare_login(&registry,&id,&metadata).await.map_err(|e|e.to_string())?;
+            matching_server(&id,&expected)?;
+            // Backend-only opener. No generic URL IPC, plugin registration,
+            // frontend opener permission or embedded navigation.
+            tauri_plugin_opener::open_url(pending.url().as_str(),None::<&str>).map_err(|_|"Cannot open system browser".to_owned())?;
+            let paths=paths()?;
+            pending.finish(manager,||Registry::load(&paths)).await.map_err(|e|e.to_string())
+        }=>outcome
+    }
+}
+
+#[tauri::command]
+pub fn mcp_oauth_cancel(runtime: State<'_, McpRuntime>, flow_id: String) -> Result<(), String> {
+    let mut slot = runtime
+        .cancel
+        .lock()
+        .map_err(|_| "OAuth cancellation unavailable")?;
+    if slot.as_ref().is_some_and(|(id, _)| id == &flow_id)
+        && let Some((_, tx)) = slot.take()
+    {
+        let _ = tx.send(());
+    }
+    Ok(())
+}
+
+#[tauri::command(async)]
+pub async fn mcp_oauth_status(
+    runtime: State<'_, McpRuntime>,
+    id: String,
+    expected: Server,
+) -> Result<bool, String> {
+    let _guard = runtime
+        .operation
+        .try_lock()
+        .map_err(|_| "MCP operation in progress".to_owned())?;
+    let registry = matching_server(&id, &expected)?;
+    let manager = runtime
+        .manager_for(&registry, &id)?
+        .ok_or("OAuth not configured")?;
+    wit_core::mcp_oauth_coordinator::status(&registry, &id, manager)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+pub async fn mcp_oauth_logout(
+    runtime: State<'_, McpRuntime>,
+    id: String,
+    expected: Server,
+) -> Result<(), String> {
+    let _guard = runtime
+        .operation
+        .try_lock()
+        .map_err(|_| "MCP operation in progress".to_owned())?;
+    let registry = matching_server(&id, &expected)?;
+    let manager = runtime
+        .manager_for(&registry, &id)?
+        .ok_or("OAuth not configured")?;
+    wit_core::mcp_oauth_coordinator::logout(&registry, &id, manager)
+        .await
+        .map_err(|e| e.to_string())
 }

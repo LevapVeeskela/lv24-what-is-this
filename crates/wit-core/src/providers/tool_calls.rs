@@ -374,6 +374,15 @@ impl McpAgentSession {
         current: &crate::mcp_host::Registry,
         proposal: &ToolProposal,
     ) -> Result<&AgentStage> {
+        self.execute_approved_with_oauth(current, proposal, None)
+            .await
+    }
+    pub async fn execute_approved_with_oauth(
+        &mut self,
+        current: &crate::mcp_host::Registry,
+        proposal: &ToolProposal,
+        manager: Option<&crate::mcp_oauth_tokens::TokenManager>,
+    ) -> Result<&AgentStage> {
         if !matches!(&self.stage,AgentStage::Approval{proposal:p} if p==proposal) {
             return Err(invalid("not the pending approval"));
         }
@@ -387,11 +396,12 @@ impl McpAgentSession {
             .find(|e| e.server_id == proposal.server_id && e.tool.name == proposal.tool)
             .ok_or_else(|| invalid("selected tool disappeared"))?;
         self.stage = AgentStage::Failed;
-        let result = crate::mcp_host::call_selected_tool(
+        let result = crate::mcp_host::call_selected_tool_with_oauth(
             &self.registry,
             &proposal.server_id,
             &selected.tool,
             proposal.arguments.clone(),
+            manager,
         )
         .await?;
         if serde_json::to_vec(&result)?.len() > MAX_RESULT {

@@ -128,3 +128,76 @@ describe("MCP integrations", () => {
     expect(run.disabled).toBe(true);
   });
 });
+
+describe("MCP OAuth wizard",()=>{
+  const oauth={issuer:"https://auth.example",authorization_endpoint:"https://auth.example/authorize",token_endpoint:"https://auth.example/token",client_id:"fixture-client",resource_metadata:"https://metadata.example/mcp",scopes:["read"]};
+  const remote={enabled:true,command:"",args:[],env:[],cwd:null,http:{url:"https://mcp.example/mcp"}};
+  it("requires cross-origin and issuer approval, saves disabled, then logs in explicitly",async()=>{
+    let registry={version:1,servers:{remote}};
+    const calls=vi.fn();
+    const snapshot=()=>({registry,servers:[{id:"remote",enabled:registry.servers.remote.enabled,installed:true}],configPath:"fixture/mcp.json"});
+    mockIPC((cmd,args)=>{
+      calls(cmd,args);
+      if(cmd==="mcp_get")return snapshot();
+      if(cmd==="mcp_oauth_discover"){
+        const approval=(args as {approvedMetadataUrl:string|null}).approvedMetadataUrl;
+        return {metadataUrl:oauth.resource_metadata,needsApproval:approval!==oauth.resource_metadata,issuers:approval?[oauth.issuer]:[],scopes:["read"]};
+      }
+      if(cmd==="mcp_oauth_configure")return oauth;
+      if(cmd==="mcp_save"){registry=(args as {registry:typeof registry}).registry;return snapshot();}
+      if(cmd==="mcp_oauth_login")return null;
+      if(cmd==="mcp_oauth_status")return true;
+      if(cmd==="mcp_oauth_logout")return null;
+      throw Error("unexpected command");
+    });
+    render(<McpManager t={t} onClose={()=>undefined}/>);
+    const user=userEvent.setup();
+    await screen.findByText("remote");
+    expect(calls.mock.calls.map(c=>c[0])).toEqual(["mcp_get"]);
+    await user.click(screen.getByRole("button",{name:t("mcp.oauthDiscover")}));
+    await screen.findByText(oauth.resource_metadata);
+    expect(calls.mock.calls.map(c=>c[0])).toEqual(["mcp_get","mcp_oauth_discover"]);
+    expect(screen.queryByLabelText(t("mcp.oauthIssuer"))).toBeNull();
+    await user.click(screen.getByRole("button",{name:t("mcp.oauthApproveMetadata")}));
+    await user.selectOptions(await screen.findByLabelText(t("mcp.oauthIssuer")),oauth.issuer);
+    await user.type(screen.getByLabelText(t("mcp.oauthClientId")),oauth.client_id);
+    await user.click(screen.getByRole("button",{name:t("mcp.oauthConfigure")}));
+    await screen.findByText(t("mcp.oauthConfigured"));
+    expect(calls.mock.calls.find(c=>c[0]==="mcp_oauth_configure")?.[1]).toMatchObject({issuer:oauth.issuer,approvedMetadataUrl:oauth.resource_metadata,clientId:oauth.client_id,scopes:["read"]});
+    const enable=screen.getByRole("checkbox",{name:t("mcp.enable")}) as HTMLInputElement;
+    const login=screen.getByRole("button",{name:t("mcp.oauthLogin")}) as HTMLButtonElement;
+    expect(enable.checked).toBe(false);
+    expect(login.disabled).toBe(true);
+    await user.click(screen.getByRole("button",{name:t("mcp.save")}));
+    await waitFor(()=>expect(calls.mock.calls.filter(c=>c[0]==="mcp_save").length).toBe(1));
+    await user.click(enable);
+    await user.click(screen.getByRole("button",{name:t("mcp.save")}));
+    await waitFor(()=>expect(login.disabled).toBe(false));
+    expect(calls.mock.calls.some(c=>c[0]==="mcp_oauth_login")).toBe(false);
+    await user.click(login);
+    await screen.findByText(t("mcp.oauthStored"));
+    expect(calls.mock.calls.find(c=>c[0]==="mcp_oauth_login")?.[1]).toMatchObject({id:"remote",expected:{enabled:true,http:{oauth}},flowId:expect.any(String)});
+    await user.click(screen.getByRole("button",{name:t("mcp.oauthLogout")}));
+    await screen.findByText(t("mcp.oauthMissing"));
+  });
+
+  it("cancels the exact active login without retry or tool call",async()=>{
+    const registry={version:1,servers:{remote:{...remote,http:{...remote.http,oauth}}}};
+    const calls=vi.fn();
+    let rejectLogin: ((reason:Error)=>void)|undefined;
+    mockIPC((cmd,args)=>{
+      calls(cmd,args);
+      if(cmd==="mcp_get")return {registry,servers:[{id:"remote",enabled:true,installed:true}],configPath:"fixture/mcp.json"};
+      if(cmd==="mcp_oauth_login")return new Promise((_,reject)=>{rejectLogin=reject;});
+      if(cmd==="mcp_oauth_cancel"){rejectLogin?.(Error("OAuth authorization cancelled"));return null;}
+      throw Error("unexpected command");
+    });
+    render(<McpManager t={t} onClose={()=>undefined}/>);
+    const user=userEvent.setup();
+    await user.click(await screen.findByRole("button",{name:t("mcp.oauthLogin")}));
+    await user.click(await screen.findByRole("button",{name:t("mcp.oauthCancel")}));
+    await screen.findByRole("alert");
+    expect(calls.mock.calls.map(c=>c[0])).toEqual(["mcp_get","mcp_oauth_login","mcp_oauth_cancel"]);
+    expect(calls.mock.calls[2]?.[1]).toMatchObject({flowId:(calls.mock.calls[1]?.[1] as {flowId:string} | undefined)?.flowId});
+  });
+});

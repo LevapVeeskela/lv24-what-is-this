@@ -34,7 +34,7 @@ export function AgentPicker({t, selected, onChange, disabled}:{
   async function probe(id:string){
     setBusy(id);setError("");
     onChange(selected.filter(s=>s.serverId!==id));
-    try {const list=await invoke<AgentTool[]>("mcp_probe",{id});setTools(prev=>({...prev,[id]:list}));}
+    try {const list=await invoke<AgentTool[]>("mcp_probe",{id,expected:snapshot?.registry.servers[id]});setTools(prev=>({...prev,[id]:list}));}
     catch(e){setError(errorText(e));}
     finally{setBusy(null);}
   }

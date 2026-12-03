@@ -13,6 +13,7 @@ pub mod managed_mcp;
 pub mod mcp_host;
 pub mod mcp_oauth;
 pub mod mcp_oauth_authorization;
+pub mod mcp_oauth_coordinator;
 pub mod mcp_oauth_discovery;
 pub mod mcp_oauth_loopback;
 pub mod mcp_oauth_metadata;

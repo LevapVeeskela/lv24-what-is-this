@@ -1315,3 +1315,17 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .mcp-install code { overflow-wrap:anywhere; flex:1; font-size:.78rem; color:var(--text-secondary); }
 .mcp-install-confirm { border-top:1px solid var(--border); }
 .mcp-install-confirm p { flex-basis:100%; margin:0; }
+
+.mcp-oauth {
+  display: grid;
+  gap: 0.5rem;
+  min-width: 0;
+}
+.mcp-oauth p { margin: 0; overflow-wrap: anywhere; }
+.mcp-oauth-wizard {
+  display: grid;
+  gap: 0.5rem;
+  min-width: 0;
+}
+.mcp-oauth-wizard label { display: grid; gap: 0.25rem; min-width: 0; }
+.mcp-oauth-wizard input, .mcp-oauth-wizard select { width: 100%; min-width: 0; }

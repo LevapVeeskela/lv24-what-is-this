@@ -1036,3 +1036,10 @@ Manual approval now carries and rechecks full Tool metadata, like the
 agent path. Legacy HTTP/stdio ignore this annotation. No new network
 destination, automatic auth, OAuth or MRTR in this increment.
 Reference: https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http
+
+
+### Explicit desktop MCP OAuth subset
+
+The desktop MCP Manager may configure OAuth for an existing HTTP MCP server only through explicit discovery, origin and issuer approval, pre-registered public client ID and scopes. Preparing a configuration leaves the server disabled until explicitly saved and enabled. Authorization uses the external system browser, S256 PKCE, a single-use loopback callback with exact state/issuer validation, and a system-keychain credential bound to server, resource, issuer, client, token endpoint and scopes. No credentials or verifier are returned through IPC. Login, cancellation, local status and logout are explicit. Configuration changes invalidate the old credential; refresh and credential operations are serialized in the app. Both HTTP lifecycles accept the same explicit OAuth context, mutually exclusive with an environment bearer token. Agent and manual tool execution retain their existing approval gates. Missing credentials and unauthorized responses fail closed; no automatic tool replay.
+
+The bounded discovery/HTTP policy requires approved public IPv4 HTTPS on 443, no redirects, same-origin authorization/token endpoints, S256 and issuer identification. Browser networking is outside the app's DNS pinning. No dynamic registration, CIMD, remote revocation or cross-process transactional guarantee. Live provider and production desktop E2E are required before claiming full interoperability; the local implementation is a restricted subset.

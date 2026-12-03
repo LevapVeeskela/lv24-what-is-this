@@ -205,3 +205,8 @@ are refused and no DELETE is sent. Complete results are supported;
 MRTR, tasks, parameter-header tools and OAuth remain outside this subset.
 No automatic protocol downgrade or replay is attempted. The existing
 legacy fixture retains its original lifecycle and DELETE assertions.
+
+
+## Subsequent OAuth integration
+
+The historical OAuth gaps above have been narrowed by the explicit desktop OAuth subset described in [MCP host](mcp-host.md#explicit-desktop-mcp-oauth). This does not establish full modern SDK or live-provider interoperability.

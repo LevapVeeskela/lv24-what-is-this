@@ -26,6 +26,7 @@ pub fn authorization_url(
     if !crate::mcp_host::valid_id(server_id)
         || flow.request_binding.is_some()
         || metadata.issuer != *flow.issuer()
+        || metadata.issuer_identifier != flow.issuer_identifier()
         || url.scheme() != "https"
         || url.origin() != metadata.issuer.origin()
         || !url.username().is_empty()
@@ -74,7 +75,7 @@ pub fn authorization_url(
 /// Contains credentials for one token exchange. Never serialize or log.
 pub struct AuthorizationGrant {
     pub(crate) request_binding: Option<crate::mcp_oauth::RequestBinding>,
-    pub(crate) issuer: Url,
+    pub(crate) issuer_identifier: String,
     pub(crate) resource: Url,
     pub(crate) redirect: Url,
     pub(crate) code: SecretString,
@@ -120,7 +121,7 @@ pub fn consume_callback(flow: PendingAuthorization, query: &str) -> Result<Autho
     let redirect = flow.redirect().clone();
     let mut flow = flow;
     let request_binding = flow.request_binding.take();
-    let bound_issuer = flow.issuer().clone();
+    let bound_issuer = flow.issuer_identifier().to_owned();
     let verifier = flow.complete(state, issuer, &resource, &redirect)?;
     if values.contains_key("error") {
         return Err(invalid());
@@ -128,7 +129,7 @@ pub fn consume_callback(flow: PendingAuthorization, query: &str) -> Result<Autho
     let code = values.remove("code").ok_or_else(invalid)?;
     Ok(AuthorizationGrant {
         request_binding,
-        issuer: bound_issuer,
+        issuer_identifier: bound_issuer,
         resource,
         redirect,
         code: SecretString::new(code),
@@ -148,6 +149,7 @@ mod tests {
         )
         .unwrap();
         let meta = AuthorizationMetadata {
+            issuer_identifier: issuer.as_str().to_owned(),
             issuer,
             authorization_endpoint: Url::parse("https://auth.example/authorize").unwrap(),
             token_endpoint: Url::parse("https://auth.example/token").unwrap(),

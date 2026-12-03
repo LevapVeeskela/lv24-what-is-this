@@ -9,11 +9,11 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::oneshot;
 use wit_core::{
     AppPaths, ChatRequest, ProviderClient,
-    mcp_host::{Registry, Server, Tool, list_tools},
+    mcp_host::{Registry, Server, Tool, list_tools_with_oauth},
     providers::tool_calls::{AgentStage, McpAgentSession, SelectedTool, ToolProposal},
 };
 
@@ -224,6 +224,7 @@ async fn run_agent(
         .map_err(|e| sanitize_error(&e))?;
     let paths = AppPaths::discover().map_err(|e| sanitize_error(&e))?;
     let registry = Registry::load(&paths).map_err(|e| sanitize_error(&e))?;
+    let mcp_runtime = app.state::<super::mcp::McpRuntime>();
     // Revalidate each displayed server and its complete advertised metadata.
     let mut catalog = std::collections::BTreeMap::<String, Vec<Tool>>::new();
     let mut selected = Vec::new();
@@ -239,7 +240,22 @@ async fn run_agent(
             if catalog.len() >= 4 {
                 return Err("Select at most four servers per turn".into());
             }
-            let tools = list_tools(&registry, &entry.server_id)
+            let _guard = mcp_runtime
+                .operation
+                .try_lock()
+                .map_err(|_| "MCP operation in progress".to_owned())?;
+            let current = Registry::load(&paths).map_err(|e| sanitize_error(&e))?;
+            if current
+                .enabled(&entry.server_id)
+                .map_err(|e| sanitize_error(&e))?
+                != registry
+                    .enabled(&entry.server_id)
+                    .map_err(|e| sanitize_error(&e))?
+            {
+                return Err("MCP configuration changed; refresh selected tools".into());
+            }
+            let manager = mcp_runtime.manager_for(&registry, &entry.server_id)?;
+            let tools = list_tools_with_oauth(&registry, &entry.server_id, manager)
                 .await
                 .map_err(|e| sanitize_error(&e))?;
             catalog.insert(entry.server_id.clone(), tools);
@@ -298,15 +314,21 @@ async fn run_agent(
             }
             AgentStage::Approval { proposal } => {
                 if ask_decision(app, state, runtime, id, Phase::Approval, &proposal, None).await? {
+                    let guard = mcp_runtime
+                        .operation
+                        .try_lock()
+                        .map_err(|_| "MCP operation in progress".to_owned())?;
                     let current = Registry::load(&paths).map_err(|e| sanitize_error(&e))?;
+                    let manager = mcp_runtime.manager_for(&current, &proposal.server_id)?;
                     let AgentStage::Review { result, .. } = agent
-                        .execute_approved(&current, &proposal)
+                        .execute_approved_with_oauth(&current, &proposal, manager)
                         .await
                         .map_err(|e| sanitize_error(&e))?
                         .clone()
                     else {
                         return Err("Missing MCP result".into());
                     };
+                    drop(guard);
                     if ask_decision(
                         app,
                         state,

@@ -485,3 +485,14 @@ OAuth is not implemented by this change.
 
 Specification:
 https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http
+
+
+## Explicit desktop MCP OAuth
+
+For an enabled HTTPS HTTP server, select OAuth discovery, approve a foreign metadata origin if required, select the exact issuer and supply a pre-registered public client ID and requested scopes. Preparing configuration does not authorize or enable it: save, explicitly enable and save, then sign in. The system browser is opened by the backend for the validated authorization URL; the frontend does not receive tokens or PKCE verifier. The one-shot loopback callback checks state and exact issuer. Cancel, local status and local logout are explicit actions.
+
+Discovery accepts bounded Bearer challenges and protected-resource metadata; absent metadata permits the bounded well-known fallbacks. New origins require explicit approval. The network layer rejects private/mixed DNS answers, pins approved public IPv4 HTTPS addresses, disallows redirects and does not automatically retry tool calls. The external browser has its own DNS and redirect handling. Authorization/token endpoints are restricted to the issuer origin. S256, issuer identification, positive token lifetime and public client authentication are required. Credentials are bound to server ID, resource, issuer, client, token endpoint and scopes; configuration changes invalidate the local credential. The app serializes MCP operations and credential mutations; out-of-process configuration edits are not a cross-process transaction.
+
+Both legacy and stateless HTTP support the same explicit OAuth context; environment bearer and OAuth cannot coexist. Missing credentials fail closed. An HTTP 401 never automatically replays a tool call. Tokens use the system keychain; logout is local deletion, not server-side revocation.
+
+Coverage includes metadata rejection, discovery, callback, refresh rotation, local HTTP token exchange, 401 no-replay, UI confirmation and cancellation, and an opt-in synthetic Windows Keychain roundtrip. Live provider and production desktop browser E2E remain unverified. Dynamic registration, CIMD, IPv6/non-443 endpoints, cross-origin issuer endpoints and remote revocation remain outside this subset.
