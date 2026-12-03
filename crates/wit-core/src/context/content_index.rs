@@ -1,10 +1,10 @@
-//! Bounded, verified, in-memory prefix index. Never caches prompt bytes.
+//! Bounded, verified, in-memory content index. Never caches prompt bytes.
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeSet, HashMap};
 use std::hash::BuildHasher;
 use std::io::Read as _;
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use super::relevance::{path_score, question_terms};
 use super::walk::{build_secret_matcher, cached_extra_matcher, is_symlink, matches, secret_match};
@@ -12,8 +12,9 @@ use crate::{ContextConfig, Result, WalkResult, WalkStatus};
 use sha2::{Digest, Sha256};
 
 const MAX_FILES: usize = 256;
-const PREFIX_BYTES: usize = 8192;
-const MAX_TERMS: usize = 512;
+const FILE_SCAN_BYTES: usize = 128 * 1024;
+const TOTAL_SCAN_BYTES: usize = 8 * 1024 * 1024;
+const MAX_TERMS: usize = 2048;
 const MAX_PATH_BYTES: usize = 4096;
 
 #[derive(Clone)]
@@ -25,19 +26,20 @@ struct Entry {
 /// No raw file body or plaintext terms are retained or serialized.
 #[derive(Clone, Default)]
 pub struct ContentIndex {
-    entries: HashMap<PathBuf, Entry>,
+    entries: HashMap<PathBuf, Arc<Entry>>,
     hasher: RandomState,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct IndexStats {
     pub scanned: usize,
+    pub scanned_bytes: usize,
     pub reused: usize,
     pub rebuilt: usize,
 }
 
 impl ContentIndex {
-    /// All inspected prefixes are freshly read; reuse tokenization only
+    /// All inspected bytes are freshly read; reuse tokenization only
     /// after digest equality. Replace the snapshot only on success.
     pub fn rank(
         &mut self,
@@ -84,7 +86,7 @@ impl ContentIndex {
                 if file.status != WalkStatus::Text {
                     continue;
                 }
-                if stats.scanned >= MAX_FILES {
+                if stats.scanned >= MAX_FILES || stats.scanned_bytes >= TOTAL_SCAN_BYTES {
                     break;
                 }
                 if file.absolute.as_os_str().as_encoded_bytes().len() > MAX_PATH_BYTES {
@@ -123,12 +125,12 @@ impl ContentIndex {
                     continue;
                 }
                 let mut prefix = Vec::new();
-                if handle
-                    .take(PREFIX_BYTES.min(cfg.max_file_bytes) as u64)
-                    .read_to_end(&mut prefix)
-                    .is_err()
-                    || prefix.contains(&0)
-                {
+                let limit = FILE_SCAN_BYTES
+                    .min(cfg.max_file_bytes)
+                    .min(TOTAL_SCAN_BYTES - stats.scanned_bytes);
+                let read = handle.take(limit as u64).read_to_end(&mut prefix);
+                stats.scanned_bytes += prefix.len();
+                if read.is_err() || prefix.contains(&0) {
                     continue;
                 }
                 let digest: [u8; 32] = Sha256::digest(&prefix).into();
@@ -142,16 +144,20 @@ impl ContentIndex {
                 } else {
                     stats.rebuilt += 1;
                     let text = String::from_utf8_lossy(&prefix);
-                    let hashes = text
+                    let mut hashes = BTreeSet::new();
+                    for word in text
                         .split(|c: char| !c.is_alphanumeric() && c != '_')
                         .filter(|w| w.len() <= 128 && w.chars().count() >= 3)
-                        .map(|w| self.hasher.hash_one(w.to_lowercase()))
-                        .take(MAX_TERMS)
-                        .collect();
-                    Entry {
+                    {
+                        hashes.insert(self.hasher.hash_one(word.to_lowercase()));
+                        if hashes.len() == MAX_TERMS {
+                            break;
+                        }
+                    }
+                    Arc::new(Entry {
                         digest,
                         terms: hashes,
-                    }
+                    })
                 };
                 *score += 3 * query_hashes
                     .iter()
@@ -287,6 +293,77 @@ mod tests {
         assert_eq!(walk, original);
         assert_eq!(index.entries.len(), old.len());
         assert!(index.entries.iter().all(|(k, v)| old[k].digest == v.digest));
+    }
+
+    #[test]
+    fn finds_terms_beyond_old_prefix_and_charges_aggregate_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        fs::write(root.join("a.txt"), "unrelated").unwrap();
+        fs::write(
+            root.join("z.txt"),
+            format!("{} parser", "word ".repeat(4000)),
+        )
+        .unwrap();
+        let cfg = ContextConfig::default();
+        let mut index = ContentIndex::default();
+        let mut walk = crate::walk(std::slice::from_ref(&root), &cfg).unwrap();
+        let stats = index.rank(&mut walk, &cfg, "parser", &|| false).unwrap();
+        assert!(stats.scanned_bytes > 8192);
+        assert_eq!(walk.files[0].relative, "z.txt");
+        for i in 0..70 {
+            fs::write(
+                root.join(format!("bulk-{i:03}.txt")),
+                vec![b'x'; FILE_SCAN_BYTES],
+            )
+            .unwrap();
+        }
+        let mut walk = crate::walk(&[root], &cfg).unwrap();
+        let stats = index.rank(&mut walk, &cfg, "parser", &|| false).unwrap();
+        assert_eq!(stats.scanned_bytes, TOTAL_SCAN_BYTES);
+        assert!(stats.scanned <= MAX_FILES);
+    }
+
+    #[test]
+    #[ignore = "controlled index benchmark; run explicitly"]
+    fn verified_index_benchmark() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        for i in 0..128 {
+            let text = (0..400)
+                .map(|n| format!("token{n} parser item{i} "))
+                .collect::<String>();
+            fs::write(root.join(format!("{i:03}.txt")), text).unwrap();
+        }
+        let cfg = ContextConfig::default();
+        let walked = crate::walk(&[root], &cfg).unwrap();
+        let mut cold = Vec::new();
+        let mut warm = Vec::new();
+        for _ in 0..5 {
+            let mut index = ContentIndex::default();
+            let mut first = walked.clone();
+            let start = std::time::Instant::now();
+            let a = index
+                .rank(&mut first, &cfg, "parser token200", &|| false)
+                .unwrap();
+            cold.push(start.elapsed().as_micros());
+            let mut second = walked.clone();
+            let start = std::time::Instant::now();
+            let b = index
+                .rank(&mut second, &cfg, "parser token200", &|| false)
+                .unwrap();
+            warm.push(start.elapsed().as_micros());
+            assert_eq!(first, second);
+            assert_eq!(a.rebuilt, 128);
+            assert_eq!(b.reused, 128);
+            assert_eq!(a.scanned_bytes, b.scanned_bytes);
+        }
+        cold.sort_unstable();
+        warm.sort_unstable();
+        eprintln!(
+            "files=128 cold_index_median_us={} warm_index_median_us={}",
+            cold[2], warm[2]
+        );
     }
 
     #[test]

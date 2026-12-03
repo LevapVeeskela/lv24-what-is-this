@@ -3,6 +3,7 @@
 //! Subcommand implementations.
 
 pub mod ask;
+mod chat;
 pub mod common;
 pub mod config;
 pub mod context;
@@ -23,6 +24,11 @@ pub async fn dispatch(cli: &Cli) -> wit_core::Result<()> {
         Command::Setup(args) => setup::run(args, cli).await,
         Command::Config { action } => config::run(action, cli).await,
         Command::Context { action } => context::run(action, cli),
+        Command::Chat {
+            provider,
+            model,
+            paths,
+        } => chat::run(provider.as_deref(), model.as_deref(), paths, cli).await,
         Command::Providers { action } => providers::run(action, cli).await,
         Command::Doctor { network } => doctor::run(cli, *network).await,
         Command::Mcp => mcp::run(cli).await,

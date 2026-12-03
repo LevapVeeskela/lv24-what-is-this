@@ -20,7 +20,7 @@ pub use discovery::{DiscoveredProvider, DiscoveryStatus, discover_local_provider
 pub use gemini::GeminiProvider;
 pub use models_cache::{
     CachedModels, MAX_FUTURE_SKEW_SECS, MODELS_CACHE_VERSION, MODELS_TTL_SECS, ModelsCacheFile,
-    list_models_cached,
+    list_models_cached, model_cache_scope,
 };
 pub use openai::OpenAiProvider;
 pub use preset::{ProviderPreset, preset, presets};

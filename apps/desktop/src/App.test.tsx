@@ -105,6 +105,8 @@ interface Backend {
   editCalls: Array<{ expectedPaths: string[]; expectedRevision: string | null; paths: string[] }>;
   resolveEdit: Array<(value: unknown) => void>;
   rejectEdit: Array<(err: unknown) => void>;
+  chatCalls: Array<{ requestId: string; prompt: string }>;
+  resolveChat: Array<(value: unknown) => void>;
 }
 
 interface BackendOptions {
@@ -139,6 +141,8 @@ function mockBackend(state: AppStateDto, options: BackendOptions = {}): Backend 
     editCalls: [],
     resolveEdit: [],
     rejectEdit: [],
+    chatCalls: [],
+    resolveChat: [],
   };
   mockIPC(
     (cmd, args) => {
@@ -157,6 +161,10 @@ function mockBackend(state: AppStateDto, options: BackendOptions = {}): Backend 
           backend.resolveEdit.push(resolve);
           backend.rejectEdit.push(reject);
         });
+      }
+      if (cmd === "chat_start") {
+        backend.chatCalls.push(args as Backend["chatCalls"][number]);
+        return new Promise((resolve) => backend.resolveChat.push(resolve));
       }
       if (cmd === "prepare_session") {
         const payload = args as PrepareArgs;
@@ -246,6 +254,43 @@ async function flushEffectQueue(): Promise<void> {
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+});
+
+describe("App history budget", () => {
+  it("shows omitted history after fast completion and ignores superseded turns", async () => {
+    const backend=mockBackend(dto());
+    const user=userEvent.setup();
+    render(<App />);
+    await screen.findByText("Ask about the selected files.");
+    await flushEffectQueue();
+    await act(async () => {
+      await emit(APP_EVENTS.request,{
+        requestId:"11",paths:["C:\\a.txt"],provider:"p",model:"saved-model",
+        summary:{contextRevision:"11",provider:"p",model:"saved-model",files:1,totalBytes:10,estimatedTokens:3,truncated:false},
+      });
+    });
+    const composer=screen.getByRole("textbox",{name:/Ask about the selected files/});
+    await user.type(composer,"first question{Enter}");
+    await waitFor(()=>expect(backend.chatCalls).toHaveLength(1));
+    await act(async()=>{
+      const requestId=backend.chatCalls[0]!.requestId;
+      await emit(APP_EVENTS.chatDelta,{requestId,text:"answer"});
+      await emit(APP_EVENTS.chatDone,{requestId,reason:"stop",usage:null});
+    });
+    await act(async()=>backend.resolveChat[0]?.({omittedMessages:4}));
+    await screen.findByText("4 older history messages were omitted from this request to fit the context window.");
+    await user.type(composer,"second question{Enter}");
+    await waitFor(()=>expect(backend.chatCalls).toHaveLength(2));
+    await act(async()=>{
+      await emit(APP_EVENTS.chatDone,{requestId:backend.chatCalls[1]!.requestId,reason:"stop",usage:null});
+      await emit(APP_EVENTS.request,{
+        requestId:"12",paths:["C:\\b.txt"],provider:"p",model:"saved-model",
+        summary:{contextRevision:"12",provider:"p",model:"saved-model",files:1,totalBytes:10,estimatedTokens:3,truncated:false},
+      });
+      backend.resolveChat[1]?.({omittedMessages:8});
+    });
+    expect(screen.queryByText(/8 older history messages/)).toBeNull();
+  });
 });
 
 describe("App context edits", () => {

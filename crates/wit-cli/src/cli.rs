@@ -109,6 +109,15 @@ pub enum Command {
         #[arg(value_name = "PATH", num_args(1..), required = true)]
         paths: Vec<PathBuf>,
     },
+    /// Run a multi-turn chat over a fixed local context snapshot.
+    Chat {
+        #[arg(long, value_name = "ID")]
+        provider: Option<String>,
+        #[arg(long, value_name = "MODEL")]
+        model: Option<String>,
+        #[arg(value_name = "PATH", num_args(1..), required = true)]
+        paths: Vec<PathBuf>,
+    },
     /// Inspect context without contacting an LLM or resolving keys.
     Context {
         #[command(subcommand)]

@@ -141,6 +141,7 @@ pub fn should_run_daily_check(command: &Command) -> bool {
             | Command::Menu { .. }
             | Command::Open { .. }
             | Command::Context { .. }
+            | Command::Chat { .. }
             | Command::Completions { .. }
             | Command::Providers {
                 action: crate::cli::ProvidersAction::Discover

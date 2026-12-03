@@ -153,8 +153,8 @@ alongside structured object results.
 
 ## Verified prefix index and regular-file handles
 
-The optional relevance pass re-reads up to 256 eligible prefixes (8192
-bytes each) under current classification/policy checks. A SHA-256 match
+The optional relevance pass re-reads up to 256 eligible files (up to 128 KiB
+per file, 8 MiB total) under current classification/policy checks. A SHA-256 match
 allows reuse of bounded keyed token hashes from the previous in-memory
 snapshot; deleted, renamed, excluded and changed prefixes are not reused.
 No raw content is cached, no index is written to disk, and final prompt
@@ -166,3 +166,11 @@ Unix uses O_NONBLOCK and, when following is disabled, O_NOFOLLOW. Windows
 uses OPEN_REPARSE_POINT and rejects reparse handles in non-follow mode.
 The opened handle must be regular. These checks do not establish a
 race-free chain of ancestor handles; the residual TOCTOU risk remains.
+
+
+Model-list cache entries now carry a non-secret scope digest of adapter kind,
+base URL, configured key source and whether a key was resolved. Legacy
+unscoped entries are misses and a changed endpoint never receives stale
+fallback from the old scope. Custom-header configurations bypass disk model
+caching. Key rotation within the same source requires refresh; neither raw
+keys nor credential-derived hashes are persisted.

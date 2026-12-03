@@ -426,7 +426,7 @@ window is checked against the complete estimated opening messages.
 Content relevance is opt-in, mutually exclusive with path-only ask
 --relevant. It combines path matches with local token overlap in bounded
 file prefixes, prioritizing directly selected files. Up to 256 candidates
-and 8192 bytes per candidate are inspected. The preview never emits file
+and up to 128 KiB per candidate are inspected, with an 8 MiB aggregate cap. The preview never emits file
 bodies; no embeddings or network service are used. Unscanned files retain
 path-only scores.
 
@@ -434,3 +434,16 @@ The completion command emits a script for bash, elvish, fish, powershell,
 or zsh from the CLI grammar. It does not load config or contact a provider
 or update server. Review the generated script before adding it to your
 shell profile; the command does not install it automatically.
+
+
+## Interactive chat (in-memory)
+
+    what-is-this chat --provider lm-studio ./src
+
+Each UTF-8 input line is a question, with :reset clearing the transcript and
+:quit exiting. The selected context remains a snapshot until the process
+exits. Responses stream as plain text. Completed turns are retained up to
+64 turns and 4 MiB of history, then oldest pairs are evicted. Each request
+uses the existing estimated provider window and output reserve. One
+provider client is reused for all turns. Failures exit nonzero; no hidden
+retry, model fallback, transcript persistence or automatic update query.

@@ -125,3 +125,28 @@ Stdio regression tests cover token presence/absence, monotonic milestones,
 no private fields and failure without completion. CLI uses clap_complete
 from the parser command graph to generate five supported shell scripts;
 generation is offline and does not mutate shell profiles.
+
+
+## Stage 6: extended index, cache identity, interactive CLI and UI races
+
+The index now scans up to 128 KiB per candidate and 8 MiB overall, with
+2048 distinct token hashes per file. Immutable entries are shared across
+snapshots; current bytes are always reread before digest matching. On a
+128-file fixture in a Windows debug build (five paired runs):
+initial median 172740 us, reused-index median 60025 us (2.88x).
+Both scans read equal bytes and produced identical ranking. This is an
+index construction comparison on a warm filesystem, not end-to-end or
+cold storage performance.
+
+Tests exercise same-id provider endpoint change, unscoped legacy cache
+miss, custom-header bypass, multi-turn CLI history/reset and oversized
+input, SSE chunk segmentation (1000 seeded streams), large-file ranking,
+aggregate scan bounds and completion-before-IPC-reply. Launch requests
+reject final-component symlinks/reparse points and special files, and
+CLI/MCP selection path bytes are capped in aggregate.
+
+Live generation is blocked in the validation environment: all four
+standard loopback model endpoints reported unreachable. No real LLM
+generation, native Explorer drag/drop, model-specific exact tokenization,
+embedding-based ranking, full ancestor-path race freedom, or full mutation
+campaign is claimed. These remain separately tracked acceptance items.

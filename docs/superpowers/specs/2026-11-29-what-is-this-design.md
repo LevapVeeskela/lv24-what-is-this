@@ -835,3 +835,35 @@ The offline completions subcommand writes a static completion script for
 the chosen shell (bash, elvish, fish, powershell, zsh) to stdout from the
 same clap command graph used by the parser. No configuration, keys, update
 check, shell-profile changes or network access at runtime.
+
+
+### Wave 5 provider cache identity and interactive CLI (5D/5E)
+Model-list entries bind to the adapter kind, exact base URL, configured key
+source and presence of a resolved key. Unscoped legacy entries are misses;
+do not fall back to another endpoint on failure. Custom-header providers
+bypass this cache because header values may be credentials. No credential
+value or credential-derived hash is persisted. A key rotation at an unchanged
+source requires explicit refresh. An interactive chat command reads bounded
+UTF-8 lines from stdin, reuses one provider client and prepared context, and
+projects complete prior turns into the existing estimated budget. The local
+commands :reset and :quit do not contact a model. No automatic chat retries
+or persistence. History retention is bounded independently of window size.
+
+
+### Wave 5 extended verified content index (5A/5B)
+Supersedes the earlier 8192-byte prefix cap: scan up to 128 KiB per eligible
+file, bounded by the configured file cap and 8 MiB aggregate read budget,
+and at most 256 attempted files. Index up to 2048 distinct keyed term
+hashes per file; duplicates do not exhaust the cap. Reuse immutable index
+entries by reference after digest verification. Files beyond the scan or
+token limit retain path score; this remains local lexical retrieval, not
+an embedding model. Record measured cold-index versus reused-index cost
+without implying that file reads are avoided.
+
+
+### Wave 5 launch-request boundary (5I)
+Reject NUL paths and non-regular or final-component symlink/reparse launch
+request files before reading. Unix opens with O_NONBLOCK and O_NOFOLLOW;
+Windows opens with OPEN_REPARSE_POINT and validates the handle. Keep the
+existing serialized request cap. CLI/MCP selections also cap the aggregate
+encoded path bytes at 256 KiB before any per-path filesystem access.

@@ -489,6 +489,16 @@ fn validate_selected_paths(paths: &[String]) -> Result<Vec<PathBuf>, String> {
             paths.len()
         ));
     }
+    let aggregate = paths
+        .iter()
+        .map(String::len)
+        .fold(0usize, usize::saturating_add);
+    if aggregate as u64 > wit_contract::request::MAX_REQUEST_BYTES {
+        return Err(format!(
+            "selected paths exceed {} aggregate bytes",
+            wit_contract::request::MAX_REQUEST_BYTES
+        ));
+    }
     let mut selections = Vec::with_capacity(paths.len());
     let mut seen: HashSet<PathBuf> = HashSet::with_capacity(paths.len());
     for raw in paths {
@@ -952,6 +962,9 @@ mod tests {
             "{error}"
         );
 
+        let aggregate = vec!["a".repeat(MAX_SELECTED_PATH_LEN); 9];
+        let error = validate_selected_paths(&aggregate).unwrap_err();
+        assert!(error.contains("aggregate bytes"), "{error}");
         let error = validate_selected_paths(&[String::new()]).unwrap_err();
         assert!(error.contains("must not be empty"), "{error}");
 

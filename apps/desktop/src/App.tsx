@@ -156,6 +156,9 @@ export function App() {
   const [dismissedUpdate, setDismissedUpdate] = useState<string | null>(null);
 
   const activeRequestId = useRef<string | null>(null);
+  // A fast backend can emit done before the start invoke resolves.
+  const completedRequestId = useRef<string | null>(null);
+  const modelListGeneration = useRef(0);
   /** Session epoch of the newest prepare/replacement applied or observed.
    * `prepare_session` responses carry the epoch they were built for; a lower
    * one belongs to a superseded selection and must never overwrite the
@@ -246,6 +249,7 @@ export function App() {
    * with the stale error); both are consumed. */
   const applySessionSelection = useCallback(
     (provider: string | null, nextModel: string | null) => {
+      completedRequestId.current = null;
       const token = makeRequestId();
       latestPrepareToken.current = token;
       const epochAtStart = latestPrepareEpoch.current;
@@ -418,6 +422,7 @@ export function App() {
   );
 
   const stopTurn = useCallback(() => {
+    completedRequestId.current = null;
     const id = activeRequestId.current;
     if (id === null) {
       return;
@@ -435,6 +440,7 @@ export function App() {
     (payload: RequestPayload) => {
       const requestId = payload.requestId ?? makeRequestId();
       latestPrepareToken.current = requestId;
+      completedRequestId.current = null;
       editInFlight.current = null;
       setContextEditing(false);
       // The launch epoch orders every prepare: anything built for an older
@@ -511,8 +517,10 @@ export function App() {
               startedAt !== null ? Math.max(1, Math.round((Date.now() - startedAt) / 1000)) : null,
             );
             if (event.payload.reason === "cancelled") {
+              completedRequestId.current = null;
               dispatch({ type: "cancel", requestId: event.payload.requestId });
             } else {
+              completedRequestId.current = event.payload.requestId;
               dispatch({
                 type: "done",
                 requestId: event.payload.requestId,
@@ -592,36 +600,37 @@ export function App() {
     };
   }, []);
 
-  // Model list follows the active provider.
-  useEffect(() => {
-    if (providerId === null) {
-      setModels([]);
-      return;
-    }
-    let cancelled = false;
+  // Automatic and manual model refresh share one request generation.
+  // A slow previous provider or cache response cannot replace a newer list.
+  const loadModels = useCallback((id: string, refresh: boolean) => {
+    const generation = ++modelListGeneration.current;
     setModelsLoading(true);
     setModelsError(null);
-    invoke<ModelInfoDto[]>("list_models", { id: providerId, refresh: false })
+    void invoke<ModelInfoDto[]>("list_models", { id, refresh })
       .then((list) => {
-        if (!cancelled) {
-          setModels(list);
-        }
+        if (modelListGeneration.current === generation) setModels(list);
       })
       .catch((err: unknown) => {
-        if (!cancelled) {
+        if (modelListGeneration.current === generation) {
           setModels([]);
           setModelsError(err instanceof Error ? err.message : String(err));
         }
       })
       .finally(() => {
-        if (!cancelled) {
-          setModelsLoading(false);
-        }
+        if (modelListGeneration.current === generation) setModelsLoading(false);
       });
-    return () => {
-      cancelled = true;
-    };
-  }, [providerId]);
+  }, []);
+
+  useEffect(() => {
+    setModels([]);
+    setModelsError(null);
+    if (providerId === null) {
+      setModelsLoading(false);
+    } else {
+      loadModels(providerId, false);
+    }
+    return () => { modelListGeneration.current += 1; };
+  }, [providerId, activeProvider?.baseUrl, activeProvider?.kind, activeProvider?.apiKeySource, loadModels]);
 
   // The effort select is derived from the selected model: when the selection
   // (or its loaded metadata) changes and the current effort is not among the
@@ -647,6 +656,7 @@ export function App() {
         return;
       }
       const id = makeRequestId();
+      completedRequestId.current = null;
       activeRequestId.current = id;
       dispatch({ type: "start", requestId: id, prompt });
       setNotice(null);
@@ -656,7 +666,8 @@ export function App() {
       turnStartedAtRef.current = Date.now();
       void startChat(id, prompt, providerId, model !== "" ? model : null, effort)
         .then((result) => {
-          if (activeRequestId.current === id && result !== undefined && result.omittedMessages > 0) {
+          if ((activeRequestId.current === id || completedRequestId.current === id) &&
+              result !== undefined && result.omittedMessages > 0) {
             setStatusNote(translateRef.current("chat.historyOmitted", { count: result.omittedMessages }));
           }
         })
@@ -696,6 +707,7 @@ export function App() {
         return;
       }
       const id = makeRequestId();
+      completedRequestId.current = null;
       activeRequestId.current = id;
       dispatch({ type: "restart", requestId: id });
       setNotice(null);
@@ -706,7 +718,8 @@ export function App() {
       void popTurn(includeReply)
         .then(() => startChat(id, prompt, providerId, model !== "" ? model : null, effort))
         .then((result) => {
-          if (activeRequestId.current === id && result !== undefined && result.omittedMessages > 0) {
+          if ((activeRequestId.current === id || completedRequestId.current === id) &&
+              result !== undefined && result.omittedMessages > 0) {
             setStatusNote(translateRef.current("chat.historyOmitted", { count: result.omittedMessages }));
           }
         })
@@ -742,6 +755,7 @@ export function App() {
         ? Math.max(MIN_CONTEXT_TOKENS, Math.floor(current / 2))
         : Math.max(MIN_CONTEXT_TOKENS, Math.ceil(estimated / 2));
     const prepareId = makeRequestId();
+    completedRequestId.current = null;
     latestPrepareToken.current = prepareId;
     const epochAtStart = latestPrepareEpoch.current;
     void saveSettings(settingsFromDto(state, { maxContextTokens: next }))
@@ -799,6 +813,7 @@ export function App() {
         return;
       }
       const token = makeRequestId();
+      completedRequestId.current = null;
       editInFlight.current = token;
       latestPrepareToken.current = token;
       setContextEditing(true);
@@ -911,16 +926,8 @@ export function App() {
     if (providerId === null) {
       return;
     }
-    setModelsLoading(true);
-    setModelsError(null);
-    invoke<ModelInfoDto[]>("list_models", { id: providerId, refresh: true })
-      .then((list) => setModels(list))
-      .catch((err: unknown) => {
-        setModels([]);
-        setModelsError(err instanceof Error ? err.message : String(err));
-      })
-      .finally(() => setModelsLoading(false));
-  }, [providerId]);
+    loadModels(providerId, true);
+  }, [providerId, loadModels]);
 
   const openSettings = useCallback(() => setView("settings"), []);
   const openSetup = useCallback(() => setView("wizard"), []);

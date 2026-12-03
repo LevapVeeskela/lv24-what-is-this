@@ -79,11 +79,20 @@ pub fn load_config(cli: &Cli) -> wit_core::Result<(AppPaths, LoadedConfig)> {
 /// inaccessible one get distinct messages: `NotFound` is "does not exist",
 /// every other I/O failure is "cannot access path …: <os error>".
 pub fn validate_selections(paths: &[PathBuf]) -> wit_core::Result<()> {
-    use wit_contract::request::{MAX_PATH_LEN, MAX_REQUEST_PATHS};
+    use wit_contract::request::{MAX_PATH_LEN, MAX_REQUEST_BYTES, MAX_REQUEST_PATHS};
 
     if paths.is_empty() || paths.len() > MAX_REQUEST_PATHS {
         return Err(WitError::Config(format!(
             "select between 1 and {MAX_REQUEST_PATHS} paths"
+        )));
+    }
+    let aggregate = paths
+        .iter()
+        .map(|p| p.as_os_str().as_encoded_bytes().len())
+        .fold(0usize, usize::saturating_add);
+    if aggregate as u64 > MAX_REQUEST_BYTES {
+        return Err(WitError::Config(format!(
+            "selected paths exceed {MAX_REQUEST_BYTES} aggregate bytes"
         )));
     }
     for path in paths {

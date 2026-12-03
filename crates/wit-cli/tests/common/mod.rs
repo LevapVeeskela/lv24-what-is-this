@@ -113,11 +113,19 @@ impl TestHome {
         if let Some(parent) = cache.parent() {
             fs::create_dir_all(parent).expect("create cache dir");
         }
+        let cfg = wit_core::Config::load(
+            &wit_core::AppPaths::from_config_file(self.config_file()),
+            self.root(),
+        )
+        .unwrap()
+        .config;
+        let scope = wit_core::providers::model_cache_scope(&cfg.providers[provider_id], true);
         let raw = serde_json::json!({
             "version": 1,
             "providers": {
                 provider_id: {
                     "fetched_at_unix": fetched_at_unix,
+                    "scope": scope,
                     "models": models,
                 }
             }
