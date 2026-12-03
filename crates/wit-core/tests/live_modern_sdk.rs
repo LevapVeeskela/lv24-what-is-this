@@ -91,3 +91,58 @@ async fn live_modern_sdk_json_and_sse() {
     child.kill().await.unwrap();
     child.wait().await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires installed Node.js and isolated npm ci of scripts/fixtures/mcp-modern-sdk"]
+async fn live_modern_sdk_stdio() {
+    let root = PathBuf::from(
+        std::env::var_os("WIT_LIVE_MODERN_MCP_SDK").expect("explicit fixture directory"),
+    );
+    assert!(root.is_absolute());
+    let pkg: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(root.join("node_modules/@modelcontextprotocol/server/package.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pkg["version"], "2.4.0");
+    let node =
+        PathBuf::from(std::env::var_os("WIT_LIVE_MODERN_NODE").expect("explicit Node executable"));
+    assert!(node.is_absolute());
+    let mut script = tempfile::Builder::new()
+        .prefix("wit-stdio-")
+        .suffix(".mjs")
+        .tempfile_in(&root)
+        .unwrap();
+    std::io::Write::write_all(
+        &mut script,
+        include_bytes!("../../../scripts/fixtures/mcp-modern-sdk/stdio.mjs"),
+    )
+    .unwrap();
+    let script = script.into_temp_path();
+    let mut registry = Registry::parse(
+        &serde_json::to_vec(&json!({"version":1,"servers":{"fixture":{
+          "enabled":true,"stdio_protocol":"stateless_2026","command":node,"cwd":root,
+          "args":[script.to_string_lossy()]
+        }}}))
+        .unwrap(),
+    )
+    .unwrap();
+    let tools = list_tools(&registry, "fixture").await.unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].name, "echo");
+    assert!(tools[0].read_only);
+    let result = call_selected_tool(
+        &registry,
+        "fixture",
+        &tools[0],
+        json!({"text":"real-modern-stdio"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["resultType"], "complete");
+    assert_eq!(result["content"][0]["text"], "real-modern-stdio");
+    registry.servers.get_mut("fixture").unwrap().stdio_protocol =
+        wit_core::mcp_host::StdioProtocol::Legacy;
+    assert!(list_tools(&registry, "fixture").await.is_err());
+    println!("MODERN_SDK_STDIO=PASS");
+}

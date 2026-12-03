@@ -34,6 +34,28 @@ function setup(installable=false) {
 afterEach(() => {cleanup();vi.restoreAllMocks();});
 
 describe("MCP integrations", () => {
+
+  it("opts into modern stdio explicitly, disables on change and clears on HTTP switch",async()=>{
+    const calls=setup();const user=userEvent.setup();
+    const card=(await screen.findByText("lv24-brain")).closest("article")!;
+    await user.click(within(card).getByText(t("mcp.edit")));
+    const protocol=within(card).getByLabelText(t("mcp.protocol")) as HTMLSelectElement;
+    expect(protocol.value).toBe("legacy");
+    await user.click(within(card).getByRole("checkbox",{name:t("mcp.enable")}));
+    await user.selectOptions(protocol,"stateless_2026");
+    expect((within(card).getByRole("checkbox",{name:t("mcp.enable")}) as HTMLInputElement).checked).toBe(false);
+    expect(calls.mock.calls.map(c=>c[0])).toEqual(["mcp_get"]);
+    await user.click(screen.getByRole("button",{name:t("mcp.save")}));
+    await waitFor(()=>expect(calls.mock.calls.map(c=>c[0])).toEqual(["mcp_get","mcp_save"]));
+    expect(calls.mock.calls[1]?.[1]).toMatchObject({registry:{servers:{"lv24-brain":{enabled:false,stdio_protocol:"stateless_2026"}}}});
+    await user.selectOptions(within(card).getByLabelText(t("mcp.transport")),"http");
+    await user.type(within(card).getByLabelText(t("mcp.httpUrl")),"https://example.org/mcp");
+    await user.click(screen.getByRole("button",{name:t("mcp.save")}));
+    await waitFor(()=>expect(calls.mock.calls.map(c=>c[0])).toEqual(["mcp_get","mcp_save","mcp_save"]));
+    const saved=calls.mock.calls[2]?.[1] as {registry:{servers:Record<string,{stdio_protocol?:string;http?:unknown}>}};
+    expect(saved.registry.servers["lv24-brain"].stdio_protocol).toBeUndefined();
+  });
+
   it("opts into modern HTTP only explicitly and disables the server on protocol change",async()=>{
     const calls=setup();
     const user=userEvent.setup();

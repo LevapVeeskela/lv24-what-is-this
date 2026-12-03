@@ -17,6 +17,7 @@ interface OAuthWizard { id: string; preview: OAuthPreview; approvedUrl: string |
 
 interface Server {
   enabled: boolean;
+  stdio_protocol?: "legacy" | "stateless_2026";
   http?: { url: string; bearer_env?: string; protocol?: "legacy" | "stateless_2026"; oauth?: OAuthSettings };
   command: string;
   args: string[];
@@ -262,7 +263,7 @@ export function McpManager({ t, onClose }: { t: Translate; onClose: () => void }
               <details>
                 <summary>{t("mcp.edit")}</summary>
                 <label>{t("mcp.transport")}<select value={server.http ? "http" : "stdio"} disabled={busy!==null}
-                  onChange={e=>patch(id,e.target.value==="http" ? {http:{url:""},command:"",args:[],env:[],cwd:null,enabled:false} : {http:undefined,enabled:false})}>
+                  onChange={e=>patch(id,e.target.value==="http" ? {http:{url:""},stdio_protocol:undefined,command:"",args:[],env:[],cwd:null,enabled:false} : {http:undefined,enabled:false})}>
                   <option value="stdio">stdio</option><option value="http">Streamable HTTP</option>
                 </select></label>
                 {server.http ? <>
@@ -278,6 +279,12 @@ export function McpManager({ t, onClose }: { t: Translate; onClose: () => void }
                   {server.http.protocol==="stateless_2026"&&<p>{t("mcp.protocolModernNotice")}</p>}
                   <p>{t("mcp.httpNotice")}</p>
                 </> : <>
+                <label>{t("mcp.protocol")}<select value={server.stdio_protocol??"legacy"} disabled={busy!==null}
+                  onChange={e=>{patch(id,{enabled:false,stdio_protocol:e.target.value==="stateless_2026"?"stateless_2026":undefined});resetToolState(id);}}>
+                  <option value="legacy">{t("mcp.protocolLegacy")}</option>
+                  <option value="stateless_2026">{t("mcp.protocolModern")}</option>
+                </select></label>
+                {server.stdio_protocol==="stateless_2026"&&<p>{t("mcp.stdioModernNotice")}</p>}
                 <label>{t("mcp.command")}<input value={server.command} disabled={busy !== null}
                   placeholder={t("mcp.auto")} onChange={e=>patch(id,{command:e.target.value})}/></label>
                 <label>{t("mcp.args")}<textarea value={server.args.join("\n")} disabled={busy !== null}

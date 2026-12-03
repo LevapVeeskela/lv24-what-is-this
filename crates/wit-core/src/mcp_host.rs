@@ -26,12 +26,28 @@ fn err(message: &str) -> WitError {
     WitError::Config(format!("MCP: {message}"))
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StdioProtocol {
+    #[default]
+    Legacy,
+    #[serde(rename = "stateless_2026")]
+    Stateless2026,
+}
+impl StdioProtocol {
+    fn is_legacy(&self) -> bool {
+        *self == Self::Legacy
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Server {
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http: Option<HttpConfig>,
+    #[serde(default, skip_serializing_if = "StdioProtocol::is_legacy")]
+    pub stdio_protocol: StdioProtocol,
     /// An absolute executable path, never a shell command or package installer.
     /// An empty string permits installed-runtime discovery for known presets.
     #[serde(default)]
@@ -54,6 +70,7 @@ fn preset(args: Vec<String>, env: Vec<String>) -> Server {
     Server {
         enabled: false,
         http: None,
+        stdio_protocol: crate::mcp_host::StdioProtocol::Legacy,
         command: String::new(),
         args,
         env,
@@ -125,7 +142,8 @@ impl Registry {
                 if let Some(oauth) = &http.oauth {
                     oauth.validated(id, &endpoint)?;
                 }
-                if !s.command.is_empty()
+                if s.stdio_protocol != StdioProtocol::Legacy
+                    || !s.command.is_empty()
                     || !s.args.is_empty()
                     || !s.env.is_empty()
                     || s.cwd.is_some()
@@ -395,12 +413,15 @@ pub struct Tool {
     pub read_only: bool,
 }
 struct StdioPeer {
-    _child: Child,
-    input: ChildStdin,
+    child: Child,
+    input: Option<ChildStdin>,
     output: BufReader<ChildStdout>,
+    modern: bool,
+    deadline: tokio::time::Instant,
 }
 impl StdioPeer {
     async fn start(id: &str, s: &Server) -> Result<Self> {
+        let deadline = tokio::time::Instant::now() + DEADLINE - Duration::from_millis(750);
         let (exe, args) = resolve(id, s)?;
         let mut command = Command::new(exe);
         command
@@ -445,9 +466,11 @@ impl StdioPeer {
         let input = child.stdin.take().ok_or_else(|| err("missing stdin"))?;
         let output = BufReader::new(child.stdout.take().ok_or_else(|| err("missing stdout"))?);
         Ok(Self {
-            _child: child,
-            input,
+            child,
+            input: Some(input),
             output,
+            modern: s.stdio_protocol == StdioProtocol::Stateless2026,
+            deadline,
         })
     }
     async fn send(&mut self, value: Value) -> Result<()> {
@@ -456,18 +479,58 @@ impl StdioPeer {
             return Err(err("request too large"));
         }
         bytes.push(b'\n');
-        self.input
+        let input = self
+            .input
+            .as_mut()
+            .ok_or_else(|| err("stdio input closed"))?;
+        input
             .write_all(&bytes)
             .await
             .map_err(|_| err("server write failed"))?;
-        self.input
-            .flush()
-            .await
-            .map_err(|_| err("server flush failed"))
+        input.flush().await.map_err(|_| err("server flush failed"))
     }
-    async fn request(&mut self, id: u64, method: &str, params: Value) -> Result<Value> {
-        self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
-            .await?;
+    async fn request(&mut self, id: u64, method: &str, mut params: Value) -> Result<Value> {
+        if self.modern {
+            if !matches!(method, "server/discover" | "tools/list" | "tools/call") {
+                return Err(err("unsupported modern stdio method"));
+            }
+            params["_meta"] = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                "io.modelcontextprotocol/clientInfo":{"name":"what-is-this","version":crate::VERSION},
+                "io.modelcontextprotocol/clientCapabilities":{}});
+        }
+        let message = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+        if !self.modern {
+            self.send(message).await?;
+            return self.receive(id).await;
+        }
+        let deadline = self
+            .deadline
+            .min(tokio::time::Instant::now() + Duration::from_secs(15));
+        if deadline <= tokio::time::Instant::now() {
+            return Err(err("modern stdio operation deadline exceeded"));
+        }
+        tokio::time::timeout_at(deadline, self.send(message))
+            .await
+            .map_err(|_| err("modern stdio write timed out"))??;
+        match tokio::time::timeout_at(deadline, self.receive(id)).await {
+            Ok(result) => crate::mcp_result::require_complete(method, result?),
+            Err(_) => {
+                let _ = tokio::time::timeout(Duration::from_millis(250), self.send(json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":id}}))).await;
+                Err(err("modern stdio request timed out"))
+            }
+        }
+    }
+    async fn close(&mut self) {
+        // EOF first; forced termination only for an owned child that does not exit.
+        self.input.take();
+        if !matches!(
+            tokio::time::timeout(Duration::from_millis(250), self.child.wait()).await,
+            Ok(Ok(_))
+        ) {
+            let _ = tokio::time::timeout(Duration::from_millis(250), self.child.kill()).await;
+        }
+    }
+    async fn receive(&mut self, id: u64) -> Result<Value> {
         for _ in 0..64 {
             let mut bytes = Vec::new();
             let n = (&mut self.output)
@@ -485,6 +548,9 @@ impl StdioPeer {
             }
             if msg.get("method").is_some() {
                 if let Some(request_id) = msg.get("id") {
+                    if self.modern {
+                        return Err(err("unexpected server request in modern stdio"));
+                    }
                     // No sampling, elicitation, roots or other capabilities advertised.
                     self.send(json!({"jsonrpc":"2.0","id":request_id,"error":{"code":-32601,"message":"Client method not supported"}})).await?;
                 }
@@ -602,13 +668,18 @@ impl Peer {
             }
         }
     }
-    async fn close(&self) {
-        if let Transport::Http(p) = &self.transport {
-            p.close().await;
+    async fn close(&mut self) {
+        match &mut self.transport {
+            Transport::Http(p) => p.close().await,
+            Transport::Stdio(p) if p.modern => p.close().await,
+            _ => {}
         }
     }
     fn modern(&self) -> bool {
-        matches!(&self.transport,Transport::Http(p) if p.modern())
+        match &self.transport {
+            Transport::Stdio(p) => p.modern,
+            Transport::Http(p) => p.modern(),
+        }
     }
     async fn tools(&mut self) -> Result<Vec<Tool>> {
         let mut cursor: Option<String> = None;
@@ -640,7 +711,9 @@ impl Peer {
                 {
                     return Err(err("invalid, duplicate or excessive tools"));
                 }
-                if self.modern() && !http::valid_parameter_headers(schema) {
+                if matches!(&self.transport, Transport::Http(p) if p.modern())
+                    && !http::valid_parameter_headers(schema)
+                {
                     tracing::warn!(
                         "excluding tool with invalid or unsupported MCP parameter-header schema"
                     );
@@ -827,6 +900,7 @@ rl.on('line', line => {
             Server {
                 enabled: true,
                 http: None,
+                stdio_protocol: crate::mcp_host::StdioProtocol::Legacy,
                 command: installed("node")
                     .expect("node on PATH")
                     .to_string_lossy()
@@ -868,6 +942,102 @@ rl.on('line', line => {
             assert!(!tools.is_empty(), "{id}");
             println!("LV24_DISCOVERY={id} tools={}", tools.len());
         }
+    }
+
+    #[test]
+    fn stdio_protocol_configuration_is_additive_and_exclusive() {
+        let mut registry = Registry::default();
+        assert!(
+            serde_json::to_value(&registry).unwrap()["servers"]["lv24-brain"]
+                .get("stdio_protocol")
+                .is_none()
+        );
+        registry
+            .servers
+            .get_mut("lv24-brain")
+            .unwrap()
+            .stdio_protocol = StdioProtocol::Stateless2026;
+        let bytes = serde_json::to_vec(&registry).unwrap();
+        assert_eq!(Registry::parse(&bytes).unwrap(), registry);
+        let mut value = serde_json::to_value(registry).unwrap();
+        assert_eq!(
+            value["servers"]["lv24-brain"]["stdio_protocol"],
+            "stateless_2026"
+        );
+        value["servers"]["lv24-brain"]["http"] = json!({"url":"http://127.0.0.1:9999/mcp"});
+        value["servers"]["lv24-brain"]["args"] = json!([]);
+        assert!(Registry::parse(&serde_json::to_vec(&value).unwrap()).is_err());
+        value["servers"]["lv24-brain"]["http"] = Value::Null;
+        value["servers"]["lv24-brain"]["stdio_protocol"] = json!("unknown");
+        assert!(Registry::parse(&serde_json::to_vec(&value).unwrap()).is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires installed Node.js; explicit real subprocess fixture"]
+    async fn modern_stdio_cancellation_and_unsolicited_request_fail_closed() {
+        let root = tempfile::tempdir().unwrap();
+        let script = root.path().join("server.cjs");
+        let log = root.path().join("methods.txt");
+        std::fs::write(&script,r#"
+const fs=require('node:fs');
+const rl=require('node:readline').createInterface({input:process.stdin});
+const mode=process.argv[2], log=process.argv[3];
+rl.on('line',line=>{
+  const m=JSON.parse(line);
+  fs.appendFileSync(log,(m.method??'client-response')+':'+(m.params?.requestId??m.id??'')+'\n');
+  if(m.method==='server/discover'){
+    if(m.params?._meta?.['io.modelcontextprotocol/protocolVersion']!=='2026-07-28')process.exit(2);
+    if(mode==='unsolicited')console.log(JSON.stringify({jsonrpc:'2.0',id:'server-request',method:'sampling/createMessage',params:{}}));
+  }
+});
+"#).unwrap();
+        let node = installed("node")
+            .expect("node on PATH")
+            .to_string_lossy()
+            .into_owned();
+        let make = |mode: &str| Server {
+            enabled: true,
+            http: None,
+            stdio_protocol: StdioProtocol::Stateless2026,
+            command: node.clone(),
+            args: vec![
+                script.to_string_lossy().into_owned(),
+                mode.into(),
+                log.to_string_lossy().into_owned(),
+            ],
+            env: vec![],
+            cwd: Some(root.path().to_path_buf()),
+        };
+        let mut peer = StdioPeer::start("fixture", &make("unsolicited"))
+            .await
+            .unwrap();
+        let error = peer
+            .request(1, "server/discover", json!({}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unexpected server request"));
+        peer.close().await;
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "server/discover:1\n"
+        );
+        std::fs::write(&log, "").unwrap();
+        let mut peer = StdioPeer::start("fixture", &make("timeout")).await.unwrap();
+        peer.deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        assert!(
+            peer.request(7, "server/discover", json!({}))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("timed out")
+        );
+        peer.close().await;
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "server/discover:7\nnotifications/cancelled:7\n"
+        );
+        println!("MODERN_STDIO_CANCEL=PASS");
     }
 
     #[test]

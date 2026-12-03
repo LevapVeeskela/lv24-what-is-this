@@ -609,6 +609,7 @@ rl.on('line',line=>{
             Server {
                 enabled: true,
                 http: None,
+                stdio_protocol: crate::mcp_host::StdioProtocol::Legacy,
                 command: node.to_string_lossy().into_owned(),
                 args: vec![
                     script.to_string_lossy().into_owned(),
@@ -746,6 +747,7 @@ rl.on('line',line=>{
             Server {
                 enabled: true,
                 http: None,
+                stdio_protocol: crate::mcp_host::StdioProtocol::Legacy,
                 command: node.to_string_lossy().into_owned(),
                 args: vec![
                     script.to_string_lossy().into_owned(),

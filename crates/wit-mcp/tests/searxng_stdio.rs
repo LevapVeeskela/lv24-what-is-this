@@ -52,6 +52,7 @@ async fn native_search_mcp_stdio_contract() {
         Server {
             enabled: true,
             http: None,
+            stdio_protocol: wit_core::mcp_host::StdioProtocol::Legacy,
             command: env!("CARGO_BIN_EXE_what-is-this-mcp").into(),
             args: vec!["--searxng".into(), format!("http://{address}/search")],
             env: vec![],

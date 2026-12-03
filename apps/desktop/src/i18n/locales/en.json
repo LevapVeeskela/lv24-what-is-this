@@ -323,6 +323,7 @@
   "mcp.protocol": "Protocol lifecycle",
   "mcp.protocolLegacy": "Legacy (2025 handshake)",
   "mcp.protocolModern": "2026-07-28 stateless (limited tools)",
+  "mcp.stdioModernNotice": "Modern stdio uses explicit discovery and per-request metadata, without HTTP routing headers. Additional input and tasks are not enabled. Changing protocol disables the server until enabled and saved again.",
   "mcp.protocolModernNotice": "Explicit stateless discovery and tool calls. Annotated arguments may also appear in HTTP routing headers; invalid annotations exclude the tool. No automatic downgrade, extra input requests or tasks. Changing protocol disables this server until enabled and saved again.",
   "mcp.oauthConfigured": "OAuth configured",
   "mcp.oauthIntro": "Optional OAuth for a saved, enabled HTTPS server with a pre-registered public client. Discovery does not authorize or call tools.",

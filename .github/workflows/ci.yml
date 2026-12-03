@@ -39,6 +39,18 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: 24
+      - name: Install pinned MCP SDK interoperability fixture
+        run: npm ci --prefix scripts/fixtures/mcp-modern-sdk --ignore-scripts --no-audit --no-fund
+      - name: Real MCP SDK HTTP and stdio interoperability
+        shell: bash
+        run: |
+          set -euo pipefail
+          export WIT_LIVE_MODERN_MCP_SDK="$(node -p 'require("node:path").resolve("scripts/fixtures/mcp-modern-sdk")')"
+          export WIT_LIVE_MODERN_NODE="$(node -p 'process.execPath')"
+          export WIT_LIVE_MODERN_MCP_BEARER=wit-modern-sdk-fixture
+          cargo test --locked -p wit-core --test live_modern_sdk -- --ignored --nocapture
+          cargo test --locked -p wit-core --lib modern_stdio_cancellation_and_unsolicited_request_fail_closed -- --ignored --nocapture
+          cargo test --locked -p wit-core --lib stdio_fixture_negotiation_pagination_and_manual_call -- --ignored --nocapture
       - run: node apps/desktop/scripts/prepare-resources.mjs --check-config
       - run: pnpm install --frozen-lockfile
       # Spec §13: fail on high/critical advisories in production dependencies.

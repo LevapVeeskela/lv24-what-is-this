@@ -496,3 +496,42 @@ Discovery accepts bounded Bearer challenges and protected-resource metadata; abs
 Both legacy and stateless HTTP support the same explicit OAuth context; environment bearer and OAuth cannot coexist. Missing credentials fail closed. An HTTP 401 never automatically replays a tool call. Tokens use the system keychain; logout is local deletion, not server-side revocation.
 
 Coverage includes metadata rejection, discovery, callback, refresh rotation, local HTTP token exchange, 401 no-replay, UI confirmation and cancellation, and an opt-in synthetic Windows Keychain roundtrip. Live provider and production desktop browser E2E remain unverified. Dynamic registration, CIMD, IPv6/non-443 endpoints, cross-origin issuer endpoints and remote revocation remain outside this subset.
+
+## Wave 6: explicit modern stdio client (development)
+
+The local server registry now supports an optional top-level
+`stdio_protocol: "stateless_2026"` field. Omitting it preserves the legacy
+handshake and legacy serialized form. HTTP configuration must not be mixed
+with this field. In the Desktop manager select stdio and the modern
+protocol explicitly; the protocol change disables the server and clears
+its discovered tool selection until it is saved and explicitly enabled.
+
+The local client launches the selected trusted executable using the
+existing restricted environment and absolute path policy. It sends
+server/discover, tools/list and tools/call with per-request metadata;
+it never sends initialize, session headers or HTTP parameter headers
+in this mode. It rejects server-initiated JSON-RPC requests instead of
+responding. Only complete results are delivered to callers; MRTR and
+task envelopes are distinguished, bounded and refused without a retry
+or capability claim. Legacy clients continue using their existing
+handshake and notification behavior.
+
+For modern stdio the client reserves shutdown time within the existing
+20-second operation bound. It attempts a cancellation notification
+when a sent request reaches its deadline, closes stdin and waits briefly
+for the owned subprocess before forced termination. A hard parent
+abort, partial pipe write or process failure may prevent delivery of
+the notification; no automatic replay is attempted. Cancellation
+is not a rollback of remote side effects.
+
+The published TypeScript SDK 2.4.0 stdio fixture passed discovery and a
+real echo invocation, with legacy mode refused by the modern-only
+fixture. The existing SDK HTTP JSON and SSE tests also passed. This
+does not mean that the bundled wit-mcp server itself speaks modern
+stdio yet. MRTR continuation approval, sampling/elicitation/roots,
+Tasks lifecycle, subscriptions and other extensions remain separate
+implementation work.
+
+See the [Wave 6 spec](superpowers/specs/2026-12-03-mcp-wave6.md),
+[stdio binding](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio)
+and [MRTR](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr).

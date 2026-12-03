@@ -509,6 +509,7 @@ mod tests {
                     oauth: None,
                     protocol: HttpProtocol::Legacy,
                 }),
+                stdio_protocol: crate::mcp_host::StdioProtocol::Legacy,
                 command: String::new(),
                 args: vec![],
                 env: vec![],
