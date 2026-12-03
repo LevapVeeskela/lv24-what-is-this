@@ -1,6 +1,6 @@
 # Voice input and read-aloud
 
-Development implementation; managed mode is not in the published v0.1.2 release.
+Managed local Whisper and read-aloud are available in v0.1.3.
 
 ## Speech to text (STT)
 

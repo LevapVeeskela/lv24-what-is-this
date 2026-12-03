@@ -1,6 +1,6 @@
 # v0.1.3 candidate ? release acceptance
 
-Status: unpublished source candidate. Existing tag v0.1.2 is not moved.
+Status: published v0.1.3 on December 3, 2026. Tag resolves to b686222da6ac2298e4ae00d9447f0151beee37fc. Earlier candidate-stage evidence below is retained as history. Existing tag v0.1.2 was not moved.
 No Authenticode signature or release publication is implied by this document.
 
 ## Changes since v0.1.2
@@ -95,3 +95,39 @@ passed with a unique synthetic entry which was removed. The OAuth
 suite passed 34 regular tests plus the opt-in keychain test; wit-core
 passed 281 regular tests, 13 opt-in tests skipped. This is not evidence
 of a successful external provider login.
+
+## Published release acceptance (2026-12-03)
+
+Release v0.1.3 was published at 16:04:29 UTC from
+b686222da6ac2298e4ae00d9447f0151beee37fc. Both branch CI runs
+47139491731 and 47139492559 passed, as did every job in release run
+47143793884, including the clean-runner NSIS installation and removal,
+manifest signing, embedded-key verification and publication.
+
+Independent acceptance downloaded all seven release assets. The signed
+manifest passed embedded-key verification; every signed archive digest
+and all four checksums matched the downloaded bytes. ZIP inventories
+matched the exact expected CLI/MCP and six-file GUI layouts.
+
+| Asset | SHA-256 |
+| --- | --- |
+| what-is-this-linux-x86_64.zip | 70ed34921f8f59efe68d6fd70e77ddde29c486d25e4be8db8231d1a4065915ea |
+| what-is-this-windows-x86_64.zip | a6dd8dc4948e59b9deac89ccce5409e25a8104d470e3fb7d84cec5c6fe30b179 |
+| what-is-this-windows-x86_64-gui.zip | 3f07df601094ae65513ba608b488916eb23178ba4ca9c74525601a9bb97b6730 |
+| what-is-this-windows-x86_64-setup.exe | 167477ae538f9c302036e84abc483877c5b7d05f29708f02057458d85158ca6c |
+
+The downloaded GUI payload then passed the real six-file detached
+helper apply/rollback test against read-only copies of the installed
+0.1.1 binaries. The extracted published WhatIsThis.exe passed native
+WebView2 TTS completion/cancel, localized layout, MCP Manager and
+managed Whisper synthetic WebM/Opus acceptance. No existing installation
+or user profile was modified. This was a local apply/rollback test of
+verified downloaded assets, not the old client's live update request.
+
+The release API reported isImmutable=false. Do not describe this
+release as repository-enforced immutable; the signed archive manifest
+is still verified by the updater. The standalone installer checksum
+is not authenticated by that manifest, and the installer is not
+Authenticode-signed. External OAuth login, physical microphone capture,
+audible quality, and live external model/search services remain subject
+to separate acceptance. Do not replace the tag or published assets.

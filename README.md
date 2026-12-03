@@ -10,7 +10,7 @@
 
 What is this? turns a selection of local files and directories into a bounded, reviewable context for a language model. Use your own cloud API or local runtime; there is no required account, subscription, or proprietary model service.
 
-> The current source tree is the **unpublished v0.1.3 candidate**; v0.1.2 remains the published release. MCP assistant, native tool calls, modern stateless HTTP, restricted OAuth and managed local voice are candidate features. See the [release notes](https://github.com/LevapVeeskela/lv24-what-is-this/releases) and [candidate acceptance](docs/release-0.1.3.md).
+> **v0.1.3 is published.** MCP assistant, native tool calls, modern stateless HTTP, restricted OAuth and managed local voice are included. See the [release](https://github.com/LevapVeeskela/lv24-what-is-this/releases/tag/v0.1.3) and [acceptance record](docs/release-0.1.3.md).
 
 ![Light workspace with selected files and quick prompts](docs/screenshots/welcome-light.png)
 
@@ -18,13 +18,13 @@ What is this? turns a selection of local files and directories into a bounded, r
 
 | Interface | Status | Capabilities |
 |---|---|---|
-| Windows desktop | v0.1.2 | Explorer launch, drag-and-drop, context inspection and editing, provider/model selection, streaming Markdown chat, cancel/retry/regenerate, light/dark/system themes |
-| CLI | v0.1.2 | One-shot answers, interactive chat, JSON or versioned NDJSON, offline context preview, shell completions, provider setup and diagnostics |
-| MCP server | v0.1.2 | Four tools over stdio, structured ask/preview results, progress notifications and cancellation |
-| Desktop MCP assistant | Unreleased | In-app MCP client with five presets, managed npm installation for three of them, Streamable HTTP, explicit tool approval and result review, model-native tool calls for OpenAI-compatible, Anthropic and Gemini providers |
-| Voice | Unreleased | Managed local Whisper or external loopback speech-to-text with editable transcript insertion, OS read-aloud with stop and no cloud fallback |
-| Core | v0.1.2 | Parallel file classification, bounded context, verified lexical index, optional local embeddings, history projection and compaction, provider retries for model listing |
-| Local inference | v0.1.2 | Discover Ollama, LM Studio, vLLM and llama.cpp; explicitly opt into local semantic ranking or server tokenization |
+| Windows desktop | v0.1.3 | Explorer launch, drag-and-drop, context inspection and editing, provider/model selection, streaming Markdown chat, cancel/retry/regenerate, light/dark/system themes |
+| CLI | v0.1.3 | One-shot answers, interactive chat, JSON or versioned NDJSON, offline context preview, shell completions, provider setup and diagnostics |
+| MCP server | v0.1.3 | Four tools over stdio, structured ask/preview results, progress notifications and cancellation |
+| Desktop MCP assistant | v0.1.3 | In-app MCP client with five presets, managed npm installation for three of them, Streamable HTTP, explicit tool approval and result review, model-native tool calls for OpenAI-compatible, Anthropic and Gemini providers |
+| Voice | v0.1.3 | Managed local Whisper or external loopback speech-to-text with editable transcript insertion, OS read-aloud with stop and no cloud fallback |
+| Core | v0.1.3 | Parallel file classification, bounded context, verified lexical index, optional local embeddings, history projection and compaction, provider retries for model listing |
+| Local inference | v0.1.3 | Discover Ollama, LM Studio, vLLM and llama.cpp; explicitly opt into local semantic ranking or server tokenization |
 
 ## Screenshots
 
@@ -187,11 +187,11 @@ Example arguments for `wit_ask`:
 {"paths":["src","Cargo.toml"],"question":"Explain the architecture","provider":"ollama","content_relevant":true}
 ```
 
-Stdio stdout is JSON-RPC only; diagnostics go to stderr. Relative paths resolve on the MCP server machine, not a remote client's filesystem. The published v0.1.2 server is independent of the in-app MCP assistant described next.
+Stdio stdout is JSON-RPC only; diagnostics go to stderr. Relative paths resolve on the MCP server machine, not a remote client's filesystem. The published v0.1.3 server is independent of the in-app MCP assistant described next.
 
 ## MCP assistant (unreleased)
 
-The Desktop integrations page is an MCP client, separate from the `what-is-this mcp` server. It is included in the unpublished v0.1.3 candidate, not in v0.1.2.
+The Desktop integrations page is an MCP client, separate from the `what-is-this mcp` server. It is included starting with v0.1.3.
 
 Five presets are available in new default registries. Existing custom registries are preserved.
 
@@ -217,7 +217,7 @@ Configuration is `mcp.json` next to `config.toml` (Windows: `%APPDATA%\LV24\What
 
 ## Voice input and read-aloud (unreleased)
 
-Voice is included in the unpublished v0.1.3 candidate, not in v0.1.2. See [voice setup and validation](docs/voice.md).
+Voice is included starting with v0.1.3. See [voice setup and validation](docs/voice.md).
 
 **Speech to text.** Open the microphone panel beside the chat input, enable local transcription, enter the service endpoint and choose Auto, English, Russian or Chinese, then save before recording. The default endpoint is `http://127.0.0.1:3792/transcribe`. Choose the managed local Whisper mode for explicit isolated installation and start/stop on Windows x64, or run a compatible LV24 voice-api service separately. The app never sends audio to lv24.by. Only explicit loopback IP addresses and `/transcribe` or `/api/voice/transcribe` are accepted; remote hosts, userinfo, query strings, fragments, proxies and redirects are refused. A take is limited to 60 seconds, the multipart request to 5 MiB and transcription to 120 seconds. **Stop and transcribe** posts the audio; **Cancel** discards it and requests cancellation of an in-flight local request. The app stores no audio, and the local service has its own data policy. The transcript is appended to the editable draft and never sent automatically. Configuration lives in `voice.json` next to `config.toml` and is disabled by default:
 
