@@ -151,3 +151,20 @@ follows the locale (`What is this?` / localized equivalent).
 Same policy as the CLI: selected file contents go to the configured provider
 and nowhere else; no chat persistence, no telemetry, no history. Keys live in
 the OS keychain or `env:NAME`; the UI only ever sees `has_key`.
+
+
+## Wave 5 local discovery and conversation budget
+
+Settings > Discover local servers probes the four fixed loopback endpoints
+without sending credentials or modifying configuration. Configure opens an
+unsaved provider draft with the reported model list. Existing provider ids
+cannot be overwritten through discovery. The chat toolbar supports case-
+insensitive model-id search while preserving the selected model.
+
+For a known provider context window, the desktop sends the system context,
+latest question and as many recent complete turns as fit the estimated input
+budget (output and framing reserve deducted). Older history remains visible
+and stored; the UI reports how many messages were omitted from that request.
+If even system context and question do not fit, reduce context or shorten
+the question. Unknown model windows retain the previous behavior; estimates
+are not exact tokenization.

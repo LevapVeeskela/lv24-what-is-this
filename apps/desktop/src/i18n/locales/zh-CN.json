@@ -191,5 +191,20 @@
   "update.restarting": "正在重启以完成更新…",
   "update.applyFailed": "更新失败：{message}",
   "update.checkFailed": "检查更新失败：{message}",
-  "update.upToDate": "已是最新版本（{version}）。"
+  "update.upToDate": "已是最新版本（{version}）。",
+  "header.searchModels": "搜索模型",
+  "header.noModelMatches": "没有匹配的模型。",
+  "settings.discoverLocal": "发现本地服务",
+  "settings.discovering": "正在发现本地服务...",
+  "settings.discoveryFailed": "发现本地服务失败。",
+  "settings.discoveryHint": "仅验证 API 兼容性，未验证服务身份或聊天能力。",
+  "settings.discoveryAvailable": "可用",
+  "settings.discoveryEmpty": "无模型",
+  "settings.discoveryAuth": "需要认证",
+  "settings.discoveryUnreachable": "无法连接",
+  "settings.discoveryInvalid": "无效响应",
+  "settings.discoveryHttp": "HTTP 错误",
+  "settings.discoveryModels": "{count} 个模型",
+  "settings.discoveryConfigure": "配置",
+  "chat.historyOmitted": "为适应上下文窗口，本次请求已省略 {count} 条旧消息。"
 }

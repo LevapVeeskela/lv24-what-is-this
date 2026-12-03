@@ -191,5 +191,20 @@
   "update.restarting": "Restarting to finish the update…",
   "update.applyFailed": "Update failed: {message}",
   "update.checkFailed": "Update check failed: {message}",
-  "update.upToDate": "You are up to date ({version})."
+  "update.upToDate": "You are up to date ({version}).",
+  "header.searchModels": "Search models",
+  "header.noModelMatches": "No matching models.",
+  "settings.discoverLocal": "Discover local servers",
+  "settings.discovering": "Discovering local servers...",
+  "settings.discoveryFailed": "Local server discovery failed.",
+  "settings.discoveryHint": "Compatible endpoints only. Server identity and chat support are not verified.",
+  "settings.discoveryAvailable": "Available",
+  "settings.discoveryEmpty": "No models",
+  "settings.discoveryAuth": "Authentication required",
+  "settings.discoveryUnreachable": "Unreachable",
+  "settings.discoveryInvalid": "Invalid response",
+  "settings.discoveryHttp": "HTTP error",
+  "settings.discoveryModels": "{count} models",
+  "settings.discoveryConfigure": "Configure",
+  "chat.historyOmitted": "{count} older history messages were omitted from this request to fit the context window."
 }

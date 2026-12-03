@@ -14,7 +14,7 @@ pub mod paths;
 pub mod providers;
 pub mod secrets;
 
-pub use chat::{ChatSession, SYSTEM_PROMPT, build_messages};
+pub use chat::{ChatProjection, ChatSession, SYSTEM_PROMPT, build_messages, project_chat_turn};
 pub use config::{
     ApiKeySource, Config, ContextConfig, LoadedConfig, MenuConfig, ProviderConfig, ProviderKind,
     UiConfig, UpdateConfig,
@@ -32,11 +32,12 @@ pub use menu::{
 };
 pub use paths::AppPaths;
 pub use providers::{
-    AnthropicProvider, CachedModels, ChatEvent, ChatMessage, ChatRequest, ChatRole, GeminiProvider,
-    MAX_FUTURE_SKEW_SECS, MODELS_CACHE_VERSION, MODELS_TTL_SECS, ModelInfo, ModelsCacheFile,
-    OpenAiProvider, ProviderClient, ProviderPreset, REASONING_EFFORTS, SseDecoder, SseEvent, Usage,
-    is_local_provider, is_valid_reasoning_effort, known_reasoning_efforts, list_models_cached,
-    preset, presets,
+    AnthropicProvider, CachedModels, ChatEvent, ChatMessage, ChatRequest, ChatRole,
+    DiscoveredProvider, DiscoveryStatus, GeminiProvider, MAX_FUTURE_SKEW_SECS,
+    MODELS_CACHE_VERSION, MODELS_TTL_SECS, ModelInfo, ModelsCacheFile, OpenAiProvider,
+    ProviderClient, ProviderPreset, REASONING_EFFORTS, SseDecoder, SseEvent, Usage,
+    discover_local_providers, is_local_provider, is_valid_reasoning_effort,
+    known_reasoning_efforts, list_models_cached, preset, presets,
 };
 pub use secrets::{
     KEYRING_SERVICE, KeyringStore, MemoryStore, SecretStore, SecretString, resolve_api_key,

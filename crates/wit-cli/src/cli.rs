@@ -250,6 +250,8 @@ pub enum MenuAction {
 /// `providers` subcommand actions.
 #[derive(Debug, Subcommand)]
 pub enum ProvidersAction {
+    /// Probe the fixed local provider presets without keys or configuration.
+    Discover,
     /// List configured providers and their key state (never prints secrets).
     List,
     /// Print cached model ids for a provider (`--refresh` refetches).

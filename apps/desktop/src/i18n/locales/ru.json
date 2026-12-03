@@ -191,5 +191,20 @@
   "update.restarting": "Перезапуск для завершения обновления…",
   "update.applyFailed": "Не удалось обновить: {message}",
   "update.checkFailed": "Не удалось проверить обновления: {message}",
-  "update.upToDate": "У вас последняя версия ({version})."
+  "update.upToDate": "У вас последняя версия ({version}).",
+  "header.searchModels": "Поиск моделей",
+  "header.noModelMatches": "Нет подходящих моделей.",
+  "settings.discoverLocal": "Найти локальные серверы",
+  "settings.discovering": "Поиск серверов...",
+  "settings.discoveryFailed": "Не удалось выполнить поиск.",
+  "settings.discoveryHint": "Проверена только совместимость API, не тип сервера или чат.",
+  "settings.discoveryAvailable": "Доступен",
+  "settings.discoveryEmpty": "Нет моделей",
+  "settings.discoveryAuth": "Требуется авторизация",
+  "settings.discoveryUnreachable": "Недоступен",
+  "settings.discoveryInvalid": "Некорректный ответ",
+  "settings.discoveryHttp": "Ошибка HTTP",
+  "settings.discoveryModels": "Моделей: {count}",
+  "settings.discoveryConfigure": "Настроить",
+  "chat.historyOmitted": "Из запроса исключено старых сообщений: {count} (лимит контекста)."
 }

@@ -704,3 +704,38 @@ once, on HTTP 429/502/503/504 or a connection failure. Backoff is bounded
 (250 ms default, Retry-After delta-seconds up to 2 s; longer or unsupported
 Retry-After is returned without retry). All chat POST requests remain single
 attempt: there is no automatic duplicate generation or cross-provider fallback.
+
+
+### Wave 5 local discovery (5C) and model search (5G)
+Explicit CLI providers discover and desktop Settings discovery probe exactly the
+four local presets (LM Studio, Ollama, vLLM, llama.cpp) concurrently using GET
+/v1/models. No credentials, proxy, redirects, remote addresses, cache writes or
+config mutation. A 2-second per-probe total deadline and 1 MiB strict response
+cap apply. Status distinguishes available, empty, auth_required, unreachable,
+invalid_response and http_error; model ids are sorted/deduplicated and validated.
+A reachable compatible endpoint does not establish the server's actual product
+identity or chat capability. Settings can prefill an unsaved new provider only
+when no merged provider has that id; explicit Save remains required.
+The chat model selector filters case-insensitively by id, retains the active
+model, and resets its search on provider changes.
+
+### Wave 5 history projection (5H)
+When a provider has a known context window, estimate all messages using
+ceil(UTF-8 bytes / 3) plus eight tokens per message, and reserve max_output_tokens
+plus 256 framing tokens. Retain leading system messages, latest user prompt,
+and the newest contiguous suffix of complete user/assistant turns that fits.
+An unfinished previous turn is not included. Never cut message bodies or
+mutate stored history merely to fit. Report omitted history messages to the
+desktop as a localized status. If the required system messages and latest
+prompt cannot fit, reject before storing/sending that prompt and advise
+reducing context or question size. Unknown window preserves previous behavior.
+The estimate is not a model-specific tokenizer and cannot guarantee acceptance.
+
+
+### Wave 5 indexed root attribution (5A)
+For ordinary relative paths, index normalized selected roots once and examine
+only lexical ancestors of each file. Preserve the previous exact-match over
+containment rule, most-specific root, first-root tie breaking, and input order.
+Use the reference scan for unusual relative path components and Windows
+verbatim paths, where joining semantics may differ. The index contains only
+path metadata, is rebuilt on every call and never caches file contents.

@@ -129,14 +129,18 @@ export function setSessionProvider(
   });
 }
 
+export interface ChatStartResult {
+  omittedMessages: number;
+}
+
 export function startChat(
   requestId: string,
   prompt: string,
   provider?: string | null,
   model?: string | null,
   effort?: ReasoningEffort | null,
-): Promise<void> {
-  return invoke<void>("chat_start", {
+): Promise<ChatStartResult | undefined> {
+  return invoke<ChatStartResult | undefined>("chat_start", {
     requestId,
     prompt,
     provider: provider ?? null,

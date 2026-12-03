@@ -650,6 +650,11 @@ export function App() {
       setTurnDuration(null);
       turnStartedAtRef.current = Date.now();
       void startChat(id, prompt, providerId, model !== "" ? model : null, effort)
+        .then((result) => {
+          if (activeRequestId.current === id && result !== undefined && result.omittedMessages > 0) {
+            setStatusNote(translateRef.current("chat.historyOmitted", { count: result.omittedMessages }));
+          }
+        })
         .catch((err: unknown) => {
           if (activeRequestId.current === id) {
             activeRequestId.current = null;
@@ -695,6 +700,11 @@ export function App() {
       turnStartedAtRef.current = Date.now();
       void popTurn(includeReply)
         .then(() => startChat(id, prompt, providerId, model !== "" ? model : null, effort))
+        .then((result) => {
+          if (activeRequestId.current === id && result !== undefined && result.omittedMessages > 0) {
+            setStatusNote(translateRef.current("chat.historyOmitted", { count: result.omittedMessages }));
+          }
+        })
         .catch((err: unknown) => {
           if (activeRequestId.current === id) {
             activeRequestId.current = null;

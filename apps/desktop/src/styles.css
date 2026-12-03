@@ -1039,3 +1039,15 @@ select {
 ::-webkit-scrollbar-track {
   background: transparent;
 }
+
+
+.model-search input {
+  max-width: 12rem;
+  width: 100%;
+  min-width: 6rem;
+  font-size: 0.85rem;
+  padding: 5px 8px;
+}
+.local-discovery {
+  margin-block: 12px;
+}

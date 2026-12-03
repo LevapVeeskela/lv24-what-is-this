@@ -38,6 +38,86 @@ pub fn build_messages(bundle: &ContextBundle, question: &str) -> Vec<ChatMessage
     ]
 }
 
+/// Per-request projection of history, without deleting stored messages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatProjection {
+    pub messages: Vec<ChatMessage>,
+    pub omitted_messages: usize,
+}
+
+const CHAT_FRAMING_RESERVE: usize = 256;
+const MESSAGE_OVERHEAD: usize = 8;
+
+fn message_cost(text: &str) -> usize {
+    crate::estimate_tokens(text.len()).saturating_add(MESSAGE_OVERHEAD)
+}
+
+/// Project leading system messages, a contiguous suffix of complete turns,
+/// and the new question into the estimated input budget. No message body is
+/// split. Unknown windows preserve the legacy unbounded projection.
+pub fn project_chat_turn(
+    history: &[ChatMessage],
+    prompt: &str,
+    context_window: Option<u32>,
+    max_output_tokens: u32,
+) -> crate::Result<ChatProjection> {
+    let latest = ChatMessage {
+        role: ChatRole::User,
+        content: prompt.to_owned(),
+    };
+    let Some(window) = context_window else {
+        let mut messages = history.to_vec();
+        messages.push(latest);
+        return Ok(ChatProjection {
+            messages,
+            omitted_messages: 0,
+        });
+    };
+    let budget = (window as usize)
+        .saturating_sub(max_output_tokens as usize)
+        .saturating_sub(CHAT_FRAMING_RESERVE);
+    let system_count = history
+        .iter()
+        .take_while(|message| message.role == ChatRole::System)
+        .count();
+    let required = history[..system_count]
+        .iter()
+        .fold(message_cost(prompt), |total, message| {
+            total.saturating_add(message_cost(&message.content))
+        });
+    if required > budget {
+        return Err(crate::WitError::Context(
+            "estimated system context and question exceed the provider window; reduce context or shorten the question".into()
+        ));
+    }
+    let mut remaining = budget - required;
+    let mut end = history.len();
+    // Omit trailing unfinished user messages from prior failed turns.
+    while end > system_count && history[end - 1].role == ChatRole::User {
+        end -= 1;
+    }
+    let mut start = end;
+    while start.saturating_sub(system_count) >= 2 {
+        let pair = &history[start - 2..start];
+        if pair[0].role != ChatRole::User || pair[1].role != ChatRole::Assistant {
+            break;
+        }
+        let cost = message_cost(&pair[0].content).saturating_add(message_cost(&pair[1].content));
+        if cost > remaining {
+            break;
+        }
+        remaining -= cost;
+        start -= 2;
+    }
+    let mut messages = history[..system_count].to_vec();
+    messages.extend_from_slice(&history[start..end]);
+    messages.push(latest);
+    Ok(ChatProjection {
+        messages,
+        omitted_messages: history.len() - system_count - (end - start),
+    })
+}
+
 /// A plain multi-turn chat container (no async, no provider logic).
 ///
 /// The opening messages (typically from [`build_messages`]) are stored once;
@@ -143,6 +223,57 @@ mod tests {
             .filter(|m| m.content.contains("a.txt"))
             .count();
         assert_eq!(context_hits, 1);
+    }
+
+    #[test]
+    fn projected_history_keeps_newest_complete_pair_and_system_context() {
+        let mut session = ChatSession::new("p", "m", build_messages(&bundle(), &"x".repeat(3000)));
+        session.push_assistant("old response");
+        session.push_user("recent question");
+        session.push_assistant("recent response");
+        let before = session.clone();
+        let projected = project_chat_turn(session.messages(), "next", Some(700), 128).unwrap();
+        assert_eq!(projected.omitted_messages, 2);
+        assert_eq!(projected.messages.len(), 5);
+        assert_eq!(projected.messages[0], before.messages[0]);
+        assert_eq!(projected.messages[1], before.messages[1]);
+        assert_eq!(projected.messages[2].content, "recent question");
+        assert_eq!(projected.messages[3].content, "recent response");
+        assert_eq!(projected.messages[4].content, "next");
+        assert_eq!(session, before);
+    }
+
+    #[test]
+    fn projection_rejects_required_context_without_truncating() {
+        let history = build_messages(&bundle(), "first");
+        assert!(project_chat_turn(&history[..2], &"x".repeat(3000), Some(700), 128).is_err());
+        let unknown = project_chat_turn(&history, "next", None, 128).unwrap();
+        assert_eq!(&unknown.messages[..history.len()], history);
+        assert_eq!(unknown.omitted_messages, 0);
+    }
+
+    #[test]
+    fn projection_omits_unfinished_turn_and_never_splits_pairs() {
+        let mut session = ChatSession::new("p", "m", build_messages(&bundle(), "first"));
+        session.push_assistant("answer");
+        session.push_user("unfinished");
+        let projected = project_chat_turn(session.messages(), "next", Some(1000), 128).unwrap();
+        assert_eq!(projected.omitted_messages, 1);
+        assert_eq!(
+            projected.messages[projected.messages.len() - 2].content,
+            "answer"
+        );
+        assert_eq!(projected.messages.last().unwrap().content, "next");
+        let required = session.messages()[..2]
+            .iter()
+            .map(|m| message_cost(&m.content))
+            .sum::<usize>()
+            + message_cost("next");
+        let pair = message_cost("first") + message_cost("answer");
+        let window = u32::try_from(required + pair - 1 + CHAT_FRAMING_RESERVE + 128).unwrap();
+        let small = project_chat_turn(session.messages(), "next", Some(window), 128).unwrap();
+        assert_eq!(small.messages.len(), 3);
+        assert_eq!(small.omitted_messages, 3);
     }
 
     #[test]

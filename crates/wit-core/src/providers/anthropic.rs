@@ -75,7 +75,7 @@ impl AnthropicProvider {
                 let body = http::read_body_capped(response, http::MAX_ERROR_BODY_BYTES).await?;
                 return Err(http::provider_http_error(status, &body, self.key.as_ref()));
             }
-            let body = http::read_body_capped(response, http::MAX_MODELS_BODY_BYTES).await?;
+            let body = http::read_body_strict(response, http::MAX_MODELS_BODY_BYTES).await?;
             let parsed: serde_json::Value = serde_json::from_slice(&body)
                 .map_err(|error| WitError::Provider(format!("invalid models response: {error}")))?;
             ids.extend(

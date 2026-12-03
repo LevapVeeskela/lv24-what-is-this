@@ -165,3 +165,19 @@ export function settingsFromDto(
       };
   return { ...base, ...overrides };
 }
+
+
+export interface DiscoveredProvider {
+  id: string;
+  label: string;
+  baseUrl: string;
+  status: "available" | "empty" | "auth_required" | "unreachable" | "invalid_response" | "http_error";
+  models: string[];
+  contextWindow: number;
+  maxOutputTokens: number;
+}
+
+/** Explicit fixed-loopback discovery. No credentials or settings writes. */
+export function discoverLocalProviders(): Promise<DiscoveredProvider[]> {
+  return invoke<DiscoveredProvider[]>("discover_local_providers");
+}

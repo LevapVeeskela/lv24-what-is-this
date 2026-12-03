@@ -205,6 +205,7 @@ pub fn run() {
             commands::providers::set_default_provider,
             commands::providers::test_provider,
             commands::providers::list_models,
+            commands::providers::discover_local_providers,
             commands::settings::install_menu,
             commands::settings::uninstall_menu,
             commands::setup::list_presets,

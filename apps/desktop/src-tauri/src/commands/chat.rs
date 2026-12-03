@@ -18,7 +18,7 @@ use tauri::{AppHandle, Emitter, State};
 
 use crate::commands::require_key_for_network;
 use crate::state::{
-    AppState, SessionInfo, begin_turn, complete_turn, ensure_session_bundle, fail_turn,
+    AppState, SessionInfo, begin_turn_projected, complete_turn, ensure_session_bundle, fail_turn,
     prepare_session as prepare_session_state, reserve_session_epoch, sanitize_error,
     set_session_provider as set_session_provider_state, store_chat, take_chat,
 };
@@ -92,6 +92,12 @@ pub fn get_context_files(
     crate::state::context_files_page(&state, &context_revision, offset)
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatStartDto {
+    omitted_messages: usize,
+}
+
 /// Start streaming an answer for `prompt` over the current session context.
 /// Replaces any in-flight stream.
 ///
@@ -115,7 +121,7 @@ pub async fn chat_start(
     provider: Option<String>,
     model: Option<String>,
     reasoning_effort: Option<String>,
-) -> Result<(), String> {
+) -> Result<ChatStartDto, String> {
     // Validate before touching session state: a bad effort must not abort a
     // running stream or consume a turn.
     let reasoning_effort = normalize_reasoning_effort(reasoning_effort)?;
@@ -135,7 +141,7 @@ pub async fn chat_start(
     // error must not leave an active request id behind.
     let client =
         wit_core::ProviderClient::build(provider_cfg, key).map_err(|e| sanitize_error(&e))?;
-    let messages = begin_turn(
+    let projected = begin_turn_projected(
         &state,
         epoch,
         &request_id,
@@ -146,7 +152,7 @@ pub async fn chat_start(
     )?;
     let req = wit_core::ChatRequest {
         model: model_id,
-        messages,
+        messages: projected.messages,
         max_output_tokens,
         reasoning_effort,
     };
@@ -159,7 +165,9 @@ pub async fn chat_start(
         fail_turn(&state, &request_id);
         return Err(err);
     }
-    Ok(())
+    Ok(ChatStartDto {
+        omitted_messages: projected.omitted_messages,
+    })
 }
 
 /// Walk/assemble `paths` once, store the bundle and selection, and return

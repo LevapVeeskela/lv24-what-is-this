@@ -264,6 +264,29 @@ pub(crate) async fn read_body_capped(
     Ok(body)
 }
 
+/// Read a complete success response under a strict byte cap. Unlike error
+/// previews, a syntactically valid JSON prefix of an oversized body is not
+/// accepted as the complete response.
+pub(crate) async fn read_body_strict(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| WitError::Provider("failed to read complete response body".into()))?
+    {
+        if chunk.len() > limit.saturating_sub(body.len()) {
+            return Err(WitError::Provider(format!(
+                "response exceeded the {limit} byte cap"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 /// Strip trailing `/` characters so `{base}/models` never doubles a slash.
 pub(crate) fn normalize_base_url(base_url: &str) -> &str {
     base_url.trim_end_matches('/')

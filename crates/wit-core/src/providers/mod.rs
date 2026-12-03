@@ -1,6 +1,7 @@
 //! Provider presets, HTTP layer, model listing and streaming chat.
 
 pub mod anthropic;
+mod discovery;
 pub mod gemini;
 mod http;
 pub mod models_cache;
@@ -15,6 +16,7 @@ use crate::error::Result;
 use crate::secrets::SecretString;
 
 pub use anthropic::AnthropicProvider;
+pub use discovery::{DiscoveredProvider, DiscoveryStatus, discover_local_providers};
 pub use gemini::GeminiProvider;
 pub use models_cache::{
     CachedModels, MAX_FUTURE_SKEW_SECS, MODELS_CACHE_VERSION, MODELS_TTL_SECS, ModelsCacheFile,

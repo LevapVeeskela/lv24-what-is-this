@@ -383,3 +383,15 @@ provider, even when a provider is selected to apply its context window.
 The optional question ranks paths locally; the ask flag opts into the same
 ranking. Default ask behavior remains unchanged. Ranking is a filename/path
 heuristic, not semantic retrieval; all privacy filters and budgets still apply.
+
+
+## Local server discovery (Wave 5)
+
+    what-is-this providers discover
+
+Returns a JSON array for the built-in loopback endpoints (Ollama 11434,
+LM Studio 1234, vLLM 8000 and llama.cpp 8080). No configuration is loaded,
+no keys are resolved and no provider is created. All four probes use a
+two-second deadline, no proxies or redirects, and no chat requests. Status
+reports whether the model-list endpoint responded with a compatible list;
+it does not identify the server software or verify generation support.

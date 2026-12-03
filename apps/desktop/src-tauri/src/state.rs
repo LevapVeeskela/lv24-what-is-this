@@ -16,7 +16,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
-use wit_core::{AppPaths, ChatMessage, ChatRole, ChatSession, Config, ContextBundle, WitError};
+#[cfg(test)]
+use wit_core::ChatMessage;
+use wit_core::{AppPaths, ChatRole, ChatSession, Config, ContextBundle, WitError};
 
 /// Env var disabling OS-keychain access: a test/CI seam shared with the CLI
 /// (`wit-cli` `common::KEYRING_DISABLED_ENV`).
@@ -1030,6 +1032,7 @@ pub fn take_chat(state: &AppState) -> Result<Option<tauri::async_runtime::JoinHa
 /// otherwise a new session is started (the opening messages carry the context
 /// exactly once). The prompt is appended; the returned messages are what the
 /// provider call sends.
+#[cfg(test)]
 pub fn begin_turn(
     state: &AppState,
     epoch: u64,
@@ -1039,11 +1042,36 @@ pub fn begin_turn(
     provider_id: &str,
     model_id: &str,
 ) -> Result<Vec<ChatMessage>, String> {
+    begin_turn_projected(
+        state,
+        epoch,
+        request_id,
+        bundle,
+        prompt,
+        provider_id,
+        model_id,
+    )
+    .map(|projected| projected.messages)
+}
+
+pub fn begin_turn_projected(
+    state: &AppState,
+    epoch: u64,
+    request_id: &str,
+    bundle: &ContextBundle,
+    prompt: &str,
+    provider_id: &str,
+    model_id: &str,
+) -> Result<wit_core::ChatProjection, String> {
     let mut inner = state.lock()?;
     if inner.prepare_epoch != epoch {
         return Err(STALE_SELECTION_MESSAGE.to_string());
     }
-    inner.active_request_id = Some(request_id.to_string());
+    let (window, output) = inner
+        .config
+        .providers
+        .get(provider_id)
+        .map_or((None, 0), |cfg| (cfg.context_window, cfg.max_output_tokens));
     let reuse = match (&inner.session, &inner.session_bundle) {
         (Some(session), Some((_, stored))) => {
             session.provider_id == provider_id
@@ -1052,15 +1080,22 @@ pub fn begin_turn(
         }
         _ => false,
     };
-    if reuse {
+    let projected = if reuse {
         let session = inner.session.as_mut().expect("session checked above");
+        let projected = wit_core::project_chat_turn(session.messages(), prompt, window, output)
+            .map_err(|e| sanitize_error(&e))?;
         session.push_user(prompt);
-        Ok(session.messages().to_vec())
+        projected
     } else {
         let messages = wit_core::build_messages(bundle, prompt);
-        inner.session = Some(ChatSession::new(provider_id, model_id, messages.clone()));
-        Ok(messages)
-    }
+        let projected =
+            wit_core::project_chat_turn(&messages[..messages.len() - 1], prompt, window, output)
+                .map_err(|e| sanitize_error(&e))?;
+        inner.session = Some(ChatSession::new(provider_id, model_id, messages));
+        projected
+    };
+    inner.active_request_id = Some(request_id.to_string());
+    Ok(projected)
 }
 
 /// Finish a turn: append the full assistant text when `request_id` is still

@@ -9,7 +9,7 @@
 //! selected root: matching directories prune traversal, matching files are
 //! listed as [`WalkStatus::Ignored`] or [`WalkStatus::Secret`].
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
@@ -71,9 +71,27 @@ impl WalkResult {
     /// files match no root get `None`.
     pub fn root_attribution(&self) -> Vec<Option<RootAttribution>> {
         let roots: Vec<PathBuf> = self.roots.iter().map(|root| absolutize(root)).collect();
+        let mut index = HashMap::<&Path, usize>::with_capacity(roots.len());
+        for (i, root) in roots.iter().enumerate() {
+            index.entry(root.as_path()).or_insert(i);
+        }
+        // A Windows verbatim prefix changes PathBuf::push normalization.
+        // The reference scan remains authoritative for such paths.
+        let unusual_roots = roots.iter().any(|root| unusual_prefix(root));
         self.files
             .iter()
-            .map(|file| attribute(&roots, &file.absolute, &file.relative))
+            .map(|file| {
+                if unusual_roots
+                    || unusual_prefix(&file.absolute)
+                    || !Path::new(&file.relative)
+                        .components()
+                        .all(|part| matches!(part, std::path::Component::Normal(_)))
+                {
+                    attribute(&roots, &file.absolute, &file.relative)
+                } else {
+                    indexed_attribute(&index, &file.absolute, &file.relative)
+                }
+            })
             .collect()
     }
 }
@@ -88,7 +106,36 @@ pub struct RootAttribution {
     pub is_root: bool,
 }
 
-/// Attribute one file to its most specific matching root.
+/// Windows verbatim paths can normalize appended components differently.
+fn unusual_prefix(path: &Path) -> bool {
+    matches!(path.components().next(), Some(std::path::Component::Prefix(prefix))
+        if prefix.kind().is_verbatim())
+}
+
+/// For ordinary relative paths, an exact join match must be an ancestor.
+/// Ancestors are visited deepest-first: remember the first containment
+/// candidate, but return the first exact match even when it is shallower.
+fn indexed_attribute(
+    index: &HashMap<&Path, usize>,
+    absolute: &Path,
+    relative: &str,
+) -> Option<RootAttribution> {
+    let mut containment = None;
+    for ancestor in absolute.ancestors() {
+        let Some(&root) = index.get(ancestor) else {
+            continue;
+        };
+        let is_root = ancestor == absolute;
+        let attribution = RootAttribution { root, is_root };
+        if is_root || ancestor.join(relative) == absolute {
+            return Some(attribution);
+        }
+        containment.get_or_insert(attribution);
+    }
+    containment
+}
+
+/// Reference scan, also used for unusual paths.
 fn attribute(roots: &[PathBuf], absolute: &Path, relative: &str) -> Option<RootAttribution> {
     // (direct match, root depth, attribution)
     let mut best: Option<(u8, usize, RootAttribution)> = None;
@@ -706,6 +753,90 @@ mod tests {
                 root: 0,
                 is_root: true
             })]
+        );
+    }
+
+    #[test]
+    fn indexed_attribution_matches_reference_for_nested_and_duplicate_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let roots = vec![
+            root.join("a"),
+            root.to_path_buf(),
+            root.join("a"),
+            root.join("a/b"),
+            root.join("a/b/file.txt"),
+            root.join("unrelated"),
+        ];
+        let files = [
+            (root.join("a/b/file.txt"), "a/b/file.txt".to_string()),
+            (root.join("a/b/other.txt"), "a/b/other.txt".to_string()),
+            (root.join("a/b/other.txt"), "other.txt".to_string()),
+            (root.join("a/b/other.txt"), "mismatch.txt".to_string()),
+            (root.join("missing.txt"), "missing.txt".to_string()),
+            (root.join("a/file.txt"), "file.txt".to_string()),
+            (
+                root.join("a/file.txt"),
+                root.join("a/file.txt").to_string_lossy().into_owned(),
+            ),
+            (root.join("a/file.txt"), "../a/file.txt".to_string()),
+        ]
+        .into_iter()
+        .map(|(absolute, relative)| WalkedFile {
+            absolute,
+            relative,
+            bytes: 0,
+            status: WalkStatus::Text,
+        })
+        .collect();
+        let result = WalkResult { roots, files };
+        let expected: Vec<_> = result
+            .files
+            .iter()
+            .map(|f| attribute(&result.roots, &f.absolute, &f.relative))
+            .collect();
+        assert_eq!(result.root_attribution(), expected);
+    }
+
+    #[test]
+    #[ignore = "controlled attribution benchmark; run explicitly"]
+    fn indexed_attribution_large_selection_matches_reference() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots: Vec<_> = (0..1000)
+            .map(|n| dir.path().join(format!("root-{n:04}")))
+            .collect();
+        let files = (0..5000)
+            .map(|n| WalkedFile {
+                absolute: roots[n % roots.len()].join(format!("file-{n}.txt")),
+                relative: format!("file-{n}.txt"),
+                bytes: 1,
+                status: WalkStatus::Text,
+            })
+            .collect();
+        let result = WalkResult { roots, files };
+        let mut reference_times = Vec::new();
+        let mut indexed_times = Vec::new();
+        for _ in 0..3 {
+            let start = std::time::Instant::now();
+            let reference: Vec<_> = result
+                .files
+                .iter()
+                .map(|f| attribute(&result.roots, &f.absolute, &f.relative))
+                .collect();
+            reference_times.push(start.elapsed().as_micros());
+            let start = std::time::Instant::now();
+            let indexed = result.root_attribution();
+            indexed_times.push(start.elapsed().as_micros());
+            assert_eq!(indexed, reference);
+        }
+        reference_times.sort_unstable();
+        indexed_times.sort_unstable();
+        eprintln!(
+            "roots={} files={} reference_median_us={} indexed_median_us={}",
+            result.roots.len(),
+            result.files.len(),
+            reference_times[1],
+            indexed_times[1]
         );
     }
 
