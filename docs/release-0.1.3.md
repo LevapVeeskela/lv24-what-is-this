@@ -41,3 +41,40 @@ manifest authenticates the CLI/GUI zip assets, not the separate EXE.
 - No new tag, signing-key change, publication, or installation on the user's working host is authorized by this acceptance document.
 
 The first hosted installer smoke (36b0bae) passed the layout, x64 PE and Explorer registration checks, but failed the installed GUI digest check. Tauri bundle-type patching is disabled for the single NSIS distribution because the app uses its own signed ZIP updater. The exact six-file digest check is retained; clean install and removal must pass on a subsequent runner.
+
+## Candidate acceptance update (869883c, 2026-12-03)
+
+GitHub CI passed on both master and develop (Windows, Ubuntu and dependency
+policy). Installer Acceptance run 47131708279 passed installation, exact
+six-file digest checks, Explorer registration and uninstallation on a
+fresh Windows runner. The first runner's GUI digest failure was fixed by
+disabling Tauri bundle-type binary patching; the strict digest check remains.
+
+The 0.1.3 production executable passed default chat, agent review, external
+Voice API and managed Whisper WebView2 scenarios. The managed runtime's
+content fingerprint correctly rejected an old CRLF cache; reinstalling
+with the current checkout restored readiness and the real synthetic WAV
+test completed in 2316 ms. This is not physical microphone acceptance.
+
+The opt-in production TTS smoke uses a synthetic English answer and the
+actual WebView2 SpeechSynthesis implementation. It observes native start,
+end and cancellation, verifies the chosen voice is local, and confirms
+no additional chat request. It passed on the Windows development host.
+It does not assert audible output or multilingual pronunciation quality.
+
+Reproduce with the built executable, no other running WhatIsThis instance,
+and an isolated screenshot directory:
+
+    $env:WIT_TEST_PRODUCTION = "1"
+    $env:WIT_TEST_TTS = "1"
+    node scripts/capture_desktop_docs.mjs target/release/WhatIsThis.exe <isolated screenshots directory>
+
+A short synthetic sample may be audible. The test does not access the
+physical microphone or user conversations.
+
+The independent manual release signing preflight workflow can check that
+the configured Actions secret signs a synthetic manifest accepted by
+the embedded trust root. It runs only on master, uses a reserved invalid
+URL and version 0.0.0, never publishes or uploads its signature, and
+does not create a tag. The actual release still must sign and verify its
+own payloads.

@@ -8,6 +8,8 @@ import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const production = process.env.WIT_TEST_PRODUCTION === "1";
+const ttsSmoke = process.env.WIT_TEST_TTS === "1";
+if(ttsSmoke && (!production || ["WIT_TEST_AGENT_ONLY","WIT_TEST_VOICE_ONLY","WIT_TEST_MANAGED_VOICE"].some(k=>process.env[k]==="1"))) throw Error("TTS smoke requires default production fixture");
 if (production && (!process.argv[2] || !process.argv[3])) {
   throw Error("Production smoke requires an explicit built executable and isolated screenshot output directory");
 }
@@ -86,7 +88,7 @@ if (agentOnly) {
 async function executions() {
   try{return (await readFile(marker,"utf8")).trim().split("\n").filter(Boolean).length;}catch(e){if(e.code==="ENOENT")return 0;throw e;}
 }
-const answer = [
+const answer = ttsSmoke ? ["The context is read-only. This is a local speech test."] : [
   "## Project overview\n\n",
   "This is a small **HTTP service** that exposes a health/status response. The selected files describe its behavior and configuration.\n\n",
   "| File | Responsibility |\n| --- | --- |\n| README.md | Project overview |\n| server.ts | Status response |\n| config.json | Port and logging |\n\n",
@@ -205,8 +207,8 @@ async function open(theme, locale = "en") {
     pending.set(id, msg => { clearTimeout(timer); if (msg.error) j(Error(msg.error.message)); else r(msg.result); });
     ws.send(JSON.stringify({id,method,params}));
   });
-  const ev = async expression => {
-    const result = await cdp("Runtime.evaluate",{expression, returnByValue:true, awaitPromise:true});
+  const ev = async (expression, userGesture=false) => {
+    const result = await cdp("Runtime.evaluate",{expression, returnByValue:true, awaitPromise:true, userGesture});
     if (result.exceptionDetails) throw Error("DOM evaluation failed: " + expression);
     return result.result.value;
   };
@@ -356,6 +358,25 @@ try {
   await page.ev("document.querySelector('.chat-scroll').scrollTop=0");
   await sleep(250);
   await page.capture("chat-dark");
+  if(ttsSmoke){
+    // Observe native speech events; do not replace the engine or synthesize fake events.
+    await wait(()=>page.ev("window.speechSynthesis?.getVoices().some(v=>v.localService&&/^en(?:[-_]|$)/i.test(v.lang))"),"installed local English voice",15000);
+    await page.ev("(() => { const synth=window.speechSynthesis; const original=synth.speak.bind(synth); window.__witTts=[]; synth.speak=function(u){window.__witTts.push({event:\"submit\",local:u.voice?.localService===true}); for(const event of [\"start\",\"end\",\"error\"]) u.addEventListener(event,()=>window.__witTts.push({event})); return original(u);}; return true; })()");
+    await page.ev("document.querySelector(\".voice-read\").click()",true);
+    await wait(()=>page.ev("window.__witTts.some(e=>e.event===\"start\")"),"native local speech start",10000);
+    await wait(()=>page.ev("window.__witTts.some(e=>e.event===\"end\") && document.querySelector(\".voice-read\")?.textContent===\"Read aloud\""),"native speech completion",30000);
+    let audit=await page.ev("window.__witTts");
+    if(audit.filter(e=>e.event==="submit").length!==1||audit.some(e=>e.event==="submit"&&!e.local||e.event==="error"))throw Error("Native TTS audit failed: "+JSON.stringify(audit));
+    console.log("NATIVE_TTS_LOCAL_COMPLETION=PASS");
+    await page.ev("window.__witTts=[]; document.querySelector(\".voice-read\").click()",true);
+    await wait(()=>page.ev("window.__witTts.some(e=>e.event===\"start\") && document.querySelector(\".voice-read\")?.textContent===\"Stop reading\""),"second native speech start",10000);
+    await page.ev("document.querySelector(\".voice-read\").click()",true);
+    await wait(()=>page.ev("!window.speechSynthesis.speaking && !window.speechSynthesis.pending && document.querySelector(\".voice-read\")?.textContent===\"Read aloud\""),"native speech cancellation",10000);
+    audit=await page.ev("window.__witTts");
+    if(audit.filter(e=>e.event==="submit").length!==1||audit.some(e=>e.event==="submit"&&!e.local))throw Error("TTS cancellation audit failed");
+    if(chatCalls!==1)throw Error("Unexpected network chat during TTS");
+    console.log("NATIVE_TTS_STOP=PASS");
+  }
   // Stress Markdown intrinsic sizing without sending additional requests.
   await page.ev("(() => { const body = document.querySelector('.message-assistant .message-body'); const p = document.createElement('p'); p.textContent = 'x'.repeat(1000); const pre = document.createElement('pre'); pre.textContent = 'long_code_'.repeat(120); const wrapper = document.createElement('div'); wrapper.className = 'markdown-table-scroll'; const table = document.createElement('table'); const row = table.insertRow(); for (let i=0;i<18;i++) row.insertCell().textContent = 'Column ' + i; wrapper.append(table); body.append(p,pre,wrapper); return true; })()");
   for (const width of [1200, 1100, 900, 760, 640]) {

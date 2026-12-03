@@ -265,3 +265,14 @@ local syntax checking is not evidence that the installer ran.
 ## Manual NSIS attachment
 
 The release workflow now retains the exact clean-runner-verified NSIS executable as `what-is-this-windows-x86_64-setup.exe` and includes its digest in `checksums.txt`. The signed v1 updater manifest still lists the compatible zip assets only. The EXE is not an Authenticode-signed binary and its standalone checksum is not authenticated by that manifest. The published tag must match all three product version declarations (Cargo, desktop package and Tauri).
+
+## Manual signing preflight (no publication)
+
+Run the **release signing preflight** workflow on master to verify the
+configured Actions secret against the updater's embedded trust root.
+It builds the tool before exposing the secret to the signing step, signs
+a synthetic version 0.0.0 manifest with a reserved invalid URL, verifies
+it, and deletes the temporary files. No tag, release, downloadable
+signature or write permission is required. A successful preflight
+confirms key consistency only; actual release assets must still be
+signed and verified by the release workflow.

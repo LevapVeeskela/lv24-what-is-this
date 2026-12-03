@@ -1,0 +1,49 @@
+name: release signing preflight
+# Test the configured release key against the updater's embedded trust root.
+# No release tag, publication, downloadable signed artifact or write token.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: release-signing-preflight
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: "1.95.0"
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the manifest tool without the signing secret
+        run: cargo build --locked -p wit-release-tools
+      - name: Check configured key against embedded trust root
+        env:
+          WIT_RELEASE_SIGNING_KEY: ${{ secrets.WIT_RELEASE_SIGNING_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${WIT_RELEASE_SIGNING_KEY:-}" ]; then
+            echo "::error::Release signing secret is not configured"
+            exit 1
+          fi
+          umask 077
+          scratch="$(mktemp -d)"
+          trap 'rm -rf -- "$scratch"' EXIT
+          tool=target/debug/wit-release-tools
+          # Deliberately non-release version and reserved non-resolving URL.
+          # The synthetic signature is never uploaded or published.
+          digest="$(printf 'wit signing preflight' | sha256sum | cut -d' ' -f1)"
+          "$tool" manifest --version 0.0.0 --channel stable --min-config-version 1 \
+            --asset "cli,linux,x86_64,preflight.zip,https://example.invalid/preflight.zip,$digest" \
+            --out "$scratch/release.json"
+          "$tool" sign --key-env WIT_RELEASE_SIGNING_KEY \
+            --manifest "$scratch/release.json" --out "$scratch/release.json.sig"
+          unset WIT_RELEASE_SIGNING_KEY
+          "$tool" verify --embedded --manifest "$scratch/release.json" \
+            --signature "$scratch/release.json.sig"
+          echo "RELEASE_SIGNING_PREFLIGHT=PASS"
