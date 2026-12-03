@@ -19,7 +19,7 @@ fn no_update_home() -> TestHome {
 #[test]
 fn update_rollback_without_previous_files_exits_3() {
     let home = no_update_home();
-    let install_dir = tempfile::tempdir().unwrap();
+    let install_dir = stateful_install_dir();
     let runner = copy_stateful_runner(install_dir.path());
     cmd_for(&home, &runner)
         .args(["update", "--rollback"])
@@ -35,7 +35,7 @@ fn update_rollback_without_previous_files_exits_3() {
 #[test]
 fn update_rollback_restores_previous_files_and_keeps_the_copy() {
     let home = no_update_home();
-    let install_dir = tempfile::tempdir().unwrap();
+    let install_dir = stateful_install_dir();
     std::fs::write(install_dir.path().join("what-is-this.exe"), b"current").unwrap();
     std::fs::write(
         install_dir.path().join("what-is-this.exe.previous"),
@@ -67,7 +67,7 @@ fn update_rollback_restores_previous_files_and_keeps_the_copy() {
 #[test]
 fn update_rollback_refuses_while_another_applier_holds_the_lock() {
     let home = no_update_home();
-    let install_dir = tempfile::tempdir().unwrap();
+    let install_dir = stateful_install_dir();
     let runner = copy_stateful_runner(install_dir.path());
     // A live per-install lock: rollback must not rename files concurrently.
     std::fs::write(install_dir.path().join("apply.lock"), b"held 0\n").unwrap();
@@ -82,11 +82,29 @@ fn update_rollback_refuses_while_another_applier_holds_the_lock() {
         ));
 }
 
-/// Copy the built CLI into `dir` under a neutral name so its install
-/// directory (the parent of the running executable) is the temp dir.
+/// Keep the Unix fixture on the executable's filesystem so linking is
+/// atomic and never creates an executable opened for writing by a sibling.
+fn stateful_install_dir() -> tempfile::TempDir {
+    #[cfg(unix)]
+    {
+        let built = assert_cmd::cargo::cargo_bin("what-is-this");
+        tempfile::tempdir_in(built.parent().expect("CLI parent")).expect("fixture directory")
+    }
+    #[cfg(not(unix))]
+    {
+        tempfile::tempdir().expect("fixture directory")
+    }
+}
+
+/// Use a neutral runner name. Rollback modifies only the install payload,
+/// never runner.exe. On Unix a hard link avoids ETXTBSY caused by concurrent
+/// fork/exec while a sibling test copies the executable.
 fn copy_stateful_runner(dir: &std::path::Path) -> std::path::PathBuf {
     let built = assert_cmd::cargo::cargo_bin("what-is-this");
     let runner = dir.join("runner.exe");
+    #[cfg(unix)]
+    std::fs::hard_link(&built, &runner).expect("link immutable CLI binary");
+    #[cfg(not(unix))]
     std::fs::copy(&built, &runner).expect("copy CLI binary");
     runner
 }

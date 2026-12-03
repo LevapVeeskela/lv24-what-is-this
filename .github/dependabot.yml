@@ -20,6 +20,11 @@ updates:
     # Keep the repository's Conventional Commits convention.
     commit-message:
       prefix: "chore"
+    # The generated COM interfaces and implementation macro must share a
+    # windows-core version. Review these two crates together manually.
+    ignore:
+      - dependency-name: "windows-core"
+      - dependency-name: "windows"
     groups:
       cargo-minor-patch:
         patterns: ["*"]

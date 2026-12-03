@@ -24,7 +24,7 @@ thiserror.workspace = true
 wit-contract.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = [
+windows = { version = "=0.62.2", features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_System_Com",
@@ -34,7 +34,8 @@ windows = { version = "0.62", features = [
 ] }
 # Direct dependency: the `#[implement]` macro expands to code that refers to
 # `::windows_core`, which must resolve through the extern prelude.
-windows-core = "0.62"
+# Keep windows and its generated COM traits on the exact same release.
+windows-core = "=0.62.2"
 
 [dev-dependencies]
 tempfile.workspace = true
