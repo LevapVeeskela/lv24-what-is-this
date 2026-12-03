@@ -30,7 +30,15 @@ pub fn pkce_s256(verifier: &str) -> Result<String> {
 }
 
 /// Ephemeral, single-use correlation data; never serialize or log.
+pub(crate) struct RequestBinding {
+    pub server_id: String,
+    pub client_id: String,
+    pub scopes: Vec<String>,
+    pub token_endpoint: url::Url,
+}
+
 pub struct PendingAuthorization {
+    pub(crate) request_binding: Option<RequestBinding>,
     state: SecretString,
     verifier: SecretString,
     expires: Instant,
@@ -63,6 +71,7 @@ impl PendingAuthorization {
             return Err(oauth_error("invalid OAuth flow binding"));
         }
         Ok(Self {
+            request_binding: None,
             state: random_secret()?,
             verifier: random_secret()?,
             expires: Instant::now() + Duration::from_secs(300),

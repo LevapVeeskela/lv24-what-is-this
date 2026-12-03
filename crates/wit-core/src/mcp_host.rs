@@ -89,7 +89,7 @@ impl Default for Registry {
 fn clean(s: &str, limit: usize) -> bool {
     s.len() <= limit && !s.chars().any(char::is_control)
 }
-fn valid_id(s: &str) -> bool {
+pub(crate) fn valid_id(s: &str) -> bool {
     !s.is_empty()
         && clean(s, 64)
         && s.bytes()

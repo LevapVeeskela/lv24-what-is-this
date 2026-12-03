@@ -17,12 +17,15 @@ fn bounded(value: &str, max: usize) -> bool {
 /// Caller must explicitly approve browser launch and the selected scopes.
 pub fn authorization_url(
     metadata: &AuthorizationMetadata,
-    flow: &PendingAuthorization,
+    flow: &mut PendingAuthorization,
+    server_id: &str,
     client_id: &str,
     scopes: &[String],
 ) -> Result<Url> {
     let mut url = metadata.authorization_endpoint.clone();
-    if metadata.issuer != *flow.issuer()
+    if !crate::mcp_host::valid_id(server_id)
+        || flow.request_binding.is_some()
+        || metadata.issuer != *flow.issuer()
         || url.scheme() != "https"
         || url.origin() != metadata.issuer.origin()
         || !url.username().is_empty()
@@ -55,13 +58,27 @@ pub fn authorization_url(
             query.append_pair("scope", &scopes.join(" "));
         }
     }
+    crate::mcp_oauth_discovery::approved_destination(
+        &metadata.token_endpoint,
+        &[metadata.issuer.origin()],
+    )?;
+    flow.request_binding = Some(crate::mcp_oauth::RequestBinding {
+        server_id: server_id.to_owned(),
+        client_id: client_id.to_owned(),
+        scopes: scopes.to_vec(),
+        token_endpoint: metadata.token_endpoint.clone(),
+    });
     Ok(url)
 }
 
 /// Contains credentials for one token exchange. Never serialize or log.
 pub struct AuthorizationGrant {
-    pub code: SecretString,
-    pub verifier: SecretString,
+    pub(crate) request_binding: Option<crate::mcp_oauth::RequestBinding>,
+    pub(crate) issuer: Url,
+    pub(crate) resource: Url,
+    pub(crate) redirect: Url,
+    pub(crate) code: SecretString,
+    pub(crate) verifier: SecretString,
 }
 
 /// Strictly parse one callback query and consume the pending flow.
@@ -101,12 +118,19 @@ pub fn consume_callback(flow: PendingAuthorization, query: &str) -> Result<Autho
     let issuer = values.get("iss").ok_or_else(invalid)?;
     let resource = flow.resource().clone();
     let redirect = flow.redirect().clone();
+    let mut flow = flow;
+    let request_binding = flow.request_binding.take();
+    let bound_issuer = flow.issuer().clone();
     let verifier = flow.complete(state, issuer, &resource, &redirect)?;
     if values.contains_key("error") {
         return Err(invalid());
     }
     let code = values.remove("code").ok_or_else(invalid)?;
     Ok(AuthorizationGrant {
+        request_binding,
+        issuer: bound_issuer,
+        resource,
+        redirect,
         code: SecretString::new(code),
         verifier,
     })
@@ -132,8 +156,15 @@ mod tests {
     }
     #[test]
     fn url_binds_resource_and_pkce() {
-        let (flow, meta) = setup();
-        let url = authorization_url(&meta, &flow, "client&safe", &["read".into()]).unwrap();
+        let (mut flow, meta) = setup();
+        let url = authorization_url(
+            &meta,
+            &mut flow,
+            "server-a",
+            "client&safe",
+            &["read".into()],
+        )
+        .unwrap();
         let q: BTreeMap<_, _> = url.query_pairs().into_owned().collect();
         assert_eq!(q["client_id"], "client&safe");
         assert_eq!(q["state"], flow.state());
@@ -146,10 +177,19 @@ mod tests {
     }
     #[test]
     fn rejects_invalid_authorization_inputs() {
-        let (flow, mut meta) = setup();
-        assert!(authorization_url(&meta, &flow, "client", &["read write".into()]).is_err());
+        let (mut flow, mut meta) = setup();
+        assert!(
+            authorization_url(
+                &meta,
+                &mut flow,
+                "server-a",
+                "client",
+                &["read write".into()]
+            )
+            .is_err()
+        );
         meta.authorization_endpoint = Url::parse("https://evil.example/authorize").unwrap();
-        assert!(authorization_url(&meta, &flow, "client", &[]).is_err());
+        assert!(authorization_url(&meta, &mut flow, "server-a", "client", &[]).is_err());
     }
     #[test]
     fn valid_callback_consumes_flow() {

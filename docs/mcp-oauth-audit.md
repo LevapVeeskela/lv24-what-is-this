@@ -312,7 +312,27 @@ loopback listener. These modules are not wired into MCP operations or the UI.
 The discovery policy currently rejects non-443 HTTPS endpoints and does not
 support IPv6 transport; metadata requires a pre-registered public client,
 S256 and issuer identification. Full discovery orchestration, challenge
-handling, token exchange/storage/refresh, browser launch, configuration and
+handling, browser launch, configuration and
 UI integration remain outstanding. No live external OAuth interoperability
 or production E2E has been established. Existing bearer and unauthenticated
 MCP flows are unchanged.
+
+## Token exchange checkpoint (not yet connected to the MCP host)
+
+The core now implements bound authorization code exchange, validated Bearer
+token responses, expiry, scope checks and a dedicated keychain token manager.
+Authorization grants and keychain account identifiers bind server ID, issuer,
+resource, client ID and token endpoint. The manager serializes credential
+transitions within one application process. Refresh consumes the old local
+record before transmission: ambiguous failure or cancellation requires
+reauthorization rather than reuse of a potentially rotated refresh token.
+Local sign-out is not remote revocation. The shared HTTP client disables
+redirects, proxies and retries and pins approved public IPv4 addresses.
+
+The first increment requires an explicit positive expires_in value, limits
+the response and stored record to 16 KiB, and rejects server-added scopes.
+The actual OS keychain may impose smaller record limits. The injected
+MemoryStore and synthetic token responses are tested; live OAuth exchange,
+OS credential persistence and cross-process coordination are not verified.
+The host must still check configuration generation and explicitly obtain
+origin approval, keep one manager per app process, and never replay tools/call.

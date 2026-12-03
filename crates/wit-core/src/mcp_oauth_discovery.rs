@@ -24,7 +24,7 @@ fn public_address(ip: IpAddr) -> bool {
         || a == 203 && b == 0 && c == 113)
 }
 
-fn approved_destination(url: &Url, origins: &[Origin]) -> Result<()> {
+pub(crate) fn approved_destination(url: &Url, origins: &[Origin]) -> Result<()> {
     if url.scheme() != "https"
         || !matches!(url.host(), Some(url::Host::Domain(d)) if d.contains('.') && !d.ends_with('.') && !d.ends_with(".local") && !d.ends_with(".localhost"))
         || !url.username().is_empty()
@@ -65,7 +65,10 @@ fn checked_addresses(addresses: Vec<SocketAddr>) -> Result<Vec<SocketAddr>> {
 /// Fetch an explicitly approved HTTPS metadata URL, pinning vetted IPv4
 /// addresses. IPv6 is not used; no fallback to unvalidated DNS is permitted.
 /// Caller must obtain origin approval from trusted local configuration or UI.
-pub async fn fetch_metadata(url: &Url, approved_origins: &[Origin]) -> Result<Vec<u8>> {
+pub(crate) async fn pinned_client(
+    url: &Url,
+    approved_origins: &[Origin],
+) -> Result<reqwest::Client> {
     approved_destination(url, approved_origins)?;
     let host = url.host_str().ok_or_else(rejected)?;
     let addresses =
@@ -76,30 +79,37 @@ pub async fn fetch_metadata(url: &Url, approved_origins: &[Origin]) -> Result<Ve
             .take(65)
             .collect();
     let addresses = checked_addresses(addresses)?;
-    let client = reqwest::Client::builder()
+    reqwest::Client::builder()
         .no_proxy()
+        .retry(reqwest::retry::never())
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(15))
         .resolve_to_addrs(host, &addresses)
         .build()
-        .map_err(|_| rejected())?;
-    let mut response = client
+        .map_err(|_| rejected())
+}
+pub async fn fetch_metadata(url: &Url, approved_origins: &[Origin]) -> Result<Vec<u8>> {
+    let client = pinned_client(url, approved_origins).await?;
+    let response = client
         .get(url.clone())
         .header(reqwest::header::ACCEPT, "application/json")
         .send()
         .await
         .map_err(|_| rejected())?;
+    bounded_body(response, 64 * 1024).await
+}
+pub(crate) async fn bounded_body(mut response: reqwest::Response, cap: usize) -> Result<Vec<u8>> {
     if !response.status().is_success() {
         return Err(rejected());
     }
-    const CAP: usize = 64 * 1024;
-    if response.content_length().is_some_and(|n| n > CAP as u64) {
+
+    if response.content_length().is_some_and(|n| n > cap as u64) {
         return Err(rejected());
     }
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| rejected())? {
-        if chunk.len() > CAP - body.len() {
+        if chunk.len() > cap - body.len() {
             return Err(rejected());
         }
         body.extend_from_slice(&chunk);
