@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { Translate } from "./Header";
 import { LoadingBlock } from "./Skeleton";
@@ -31,6 +31,16 @@ interface Snapshot {
   configPath: string;
 }
 interface Tool { name: string; description: string; inputSchema: unknown; readOnly: boolean }
+type StateReply = {kind:"complete";result:unknown} | {kind:"pending";ticket:string;round:number};
+type PendingReply = Extract<StateReply,{kind:"pending"}>;
+function stateOnlySupported(server:Server) {
+  if (!server.http) return server.stdio_protocol==="stateless_2026" && !!server.command && !server.env.length;
+  if (server.http.protocol!=="stateless_2026" || server.http.bearer_env || server.http.oauth) return false;
+  try {
+    const host=new URL(server.http.url).hostname;
+    return host==="[::1]" || /^127\.[0-9]+\.[0-9]+\.[0-9]+$/.test(host);
+  } catch {return false;}
+}
 const descriptions = {
   "lv24-brain": "mcp.brain",
   "lv24-diagram": "mcp.diagram",
@@ -50,6 +60,18 @@ export function McpManager({ t, onClose }: { t: Translate; onClose: () => void }
   const [selected, setSelected] = useState<{ id: string; tool: Tool } | null>(null);
   const [args, setArgs] = useState("{}");
   const [result, setResult] = useState("");
+  const [pending,setPending]=useState<PendingReply|null>(null);
+  const pendingRef=useRef<PendingReply|null>(null);
+  const mounted=useRef(true);
+  const updatePending=(value:PendingReply|null)=>{pendingRef.current=value;setPending(value);};
+  useEffect(()=>{
+    mounted.current=true;
+    return ()=>{
+      mounted.current=false;
+      const p=pendingRef.current;
+      if(p) void invoke("mcp_discard_state_call",{ticket:p.ticket}).catch(()=>undefined);
+    };
+  },[]);
   const [approve, setApprove] = useState(false);
   const [rawMode, setRawMode] = useState(false);
   const [raw, setRaw] = useState("");
@@ -109,12 +131,43 @@ export function McpManager({ t, onClose }: { t: Translate; onClose: () => void }
     if (!selected || !approve || dirty || rawMode || !snapshot) return;
     setApprove(false); setBusy("call"); setError(""); setResult("");
     try {
-      const value: unknown = await invoke("mcp_call", { id: selected.id, tool: selected.tool, args: JSON.parse(args), expected: snapshot.registry.servers[selected.id] });
-      setResult(JSON.stringify(value, null, 2));
+      const expected=snapshot.registry.servers[selected.id];
+      const payload={id:selected.id,tool:selected.tool,args:JSON.parse(args),expected};
+      if(stateOnlySupported(expected)) acceptStateReply(await invoke<StateReply>("mcp_begin_state_call",payload));
+      else {
+        const value:unknown=await invoke("mcp_call",payload);
+        setResult(JSON.stringify(value,null,2));
+      }
     } catch (e) { setError(message(e)); }
     finally { setBusy(null); }
   };
 
+  const acceptStateReply=(reply:StateReply)=>{
+    if(!mounted.current){
+      if(reply.kind==="pending") void invoke("mcp_discard_state_call",{ticket:reply.ticket}).catch(()=>undefined);
+      return;
+    }
+    if(reply.kind==="pending") updatePending(reply);
+    else {updatePending(null);setResult(JSON.stringify(reply.result,null,2));}
+  };
+  const resumeState=async()=>{
+    if(!pending||busy!==null)return;
+    const ticket=pending.ticket;
+    setBusy("resume");setError("");
+    try{acceptStateReply(await invoke<StateReply>("mcp_resume_state_call",{ticket}));}
+    catch(e){
+      updatePending(null);setError(message(e));
+      void invoke("mcp_discard_state_call",{ticket}).catch(()=>undefined);
+    }
+    finally{setBusy(null);}
+  };
+  const discardState=async()=>{
+    if(!pending||busy!==null)return;
+    setBusy("discard");setError("");
+    try{await invoke("mcp_discard_state_call",{ticket:pending.ticket});updatePending(null);}
+    catch(e){setError(message(e));}
+    finally{setBusy(null);}
+  };
   const resetToolState = (id: string) => {
     setTools(prev => Object.fromEntries(Object.entries(prev).filter(([key])=>key!==id)));
     setSelected(null); setResult(""); setApprove(false);
@@ -167,6 +220,20 @@ export function McpManager({ t, onClose }: { t: Translate; onClose: () => void }
     catch(e){setError(message(e));}
   };
 
+  if(pending && selected) return <section className="settings mcp-manager">
+    <header className="settings-head"><h2>{t("mcp.mrtrTitle")}</h2></header>
+    <section className="mcp-call">
+      <h3>{selected.id} / {selected.tool.name}</h3>
+      <p>{t("mcp.mrtrNotice",{round:pending.round})}</p>
+      <p>{t("mcp.arguments")}</p><pre className="mcp-result">{args}</pre>
+      {error&&<div className="inline-error" role="alert">{error}</div>}
+      <div className="mcp-card-actions">
+        <button type="button" disabled={busy!==null} onClick={()=>void resumeState()}>{t("mcp.mrtrContinue")}</button>
+        <button type="button" disabled={busy!==null} onClick={()=>void discardState()}>{t("mcp.mrtrDiscard")}</button>
+      </div>
+      {busy==="resume"&&<LoadingBlock label={t("mcp.running")} lines={3}/>}
+    </section>
+  </section>;
   return <section className="settings mcp-manager">
     <header className="settings-head">
       <h2>{t("mcp.title")}</h2>

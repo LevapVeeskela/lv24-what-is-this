@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen, within, waitFor } from "@testing-library/react";
+import { cleanup, render, screen, within, waitFor, fireEvent } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { mockIPC } from "@tauri-apps/api/mocks";
 import { McpManager } from "./McpManager";
@@ -221,5 +221,62 @@ describe("MCP OAuth wizard",()=>{
     await screen.findByRole("alert");
     expect(calls.mock.calls.map(c=>c[0])).toEqual(["mcp_get","mcp_oauth_login","mcp_oauth_cancel"]);
     expect(calls.mock.calls[2]?.[1]).toMatchObject({flowId:(calls.mock.calls[1]?.[1] as {flowId:string} | undefined)?.flowId});
+  });
+});
+
+describe("Manual state-only MRTR",()=>{
+  async function setupPending(reply:"complete"|"pending"|"error"="complete") {
+    const id="fixture";
+    const configured={enabled:true,command:"C:/fixture/node.exe",args:["server.cjs"],env:[],cwd:null,stdio_protocol:"stateless_2026"};
+    const registry={version:1,servers:{[id]:configured}};
+    const calls=vi.fn();
+    mockIPC((cmd,args)=>{
+      calls(cmd,args);
+      if(cmd==="mcp_get")return {registry,servers:[{id,enabled:true,installed:true}],configPath:"fixture/mcp.json"};
+      if(cmd==="mcp_probe")return [tool];
+      if(cmd==="mcp_begin_state_call")return {kind:"pending",ticket:"ticket-one",round:2};
+      if(cmd==="mcp_resume_state_call"){
+        if(reply==="error")throw Error("continuation expired");
+        if(reply==="pending")return {kind:"pending",ticket:"ticket-two",round:3};
+        return {kind:"complete",result:{content:[{type:"text",text:"fixture completed"}]}};
+      }
+      if(cmd==="mcp_discard_state_call")return null;
+      throw Error("unexpected command");
+    });
+    render(<McpManager t={t} onClose={()=>undefined}/>);
+    const user=userEvent.setup();
+    await user.click(await screen.findByRole("button",{name:t("mcp.probe")}));
+    await user.click(await screen.findByRole("button",{name:/brain_search/}));
+    const input=screen.getByLabelText(t("mcp.arguments"));
+    fireEvent.change(input,{target:{value:JSON.stringify({text:"original"})}});
+    await user.click(screen.getByRole("checkbox",{name:t("mcp.approve")}));
+    await user.click(screen.getByRole("button",{name:t("mcp.call")}));
+    await screen.findByRole("button",{name:t("mcp.mrtrContinue")});
+    return {calls,user};
+  }
+  it("requires another explicit approval and sends only the backend ticket",async()=>{
+    const {calls,user}=await setupPending();
+    expect(calls.mock.calls.map(c=>c[0])).toEqual(["mcp_get","mcp_probe","mcp_begin_state_call"]);
+    expect(calls.mock.calls[2]?.[1]).toMatchObject({id:"fixture",args:{text:"original"}});
+    expect(screen.queryByText("ticket-one")).toBeNull();
+    expect(screen.queryByRole("button",{name:t("mcp.call")})).toBeNull();
+    await user.click(screen.getByRole("button",{name:t("mcp.mrtrContinue")}));
+    await screen.findByText(/fixture completed/);
+    expect(calls.mock.calls[3]).toEqual(["mcp_resume_state_call",{ticket:"ticket-one"}]);
+  });
+  it("discards pending round without invoking the original tool again",async()=>{
+    const {calls,user}=await setupPending();
+    await user.click(screen.getByRole("button",{name:t("mcp.mrtrDiscard")}));
+    await waitFor(()=>expect(screen.queryByRole("button",{name:t("mcp.mrtrContinue")})).toBeNull());
+    expect(calls.mock.calls.map(c=>c[0])).toEqual(["mcp_get","mcp_probe","mcp_begin_state_call","mcp_discard_state_call"]);
+    expect(calls.mock.calls[3]).toEqual(["mcp_discard_state_call",{ticket:"ticket-one"}]);
+  });
+  it("does not auto-resume a subsequent round",async()=>{
+    const {calls,user}=await setupPending("pending");
+    await user.click(screen.getByRole("button",{name:t("mcp.mrtrContinue")}));
+    await screen.findByText(/round \(3 of 4\)/);
+    expect(calls.mock.calls.filter(c=>c[0]==="mcp_resume_state_call")).toHaveLength(1);
+    await user.click(screen.getByRole("button",{name:t("mcp.mrtrDiscard")}));
+    await waitFor(()=>expect(calls.mock.calls.at(-1)).toEqual(["mcp_discard_state_call",{ticket:"ticket-two"}]));
   });
 });

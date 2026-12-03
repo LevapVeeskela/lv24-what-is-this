@@ -11,10 +11,19 @@ use wit_core::{
 #[derive(Default)]
 pub struct McpRuntime {
     pub(crate) operation: Mutex<()>,
+    pending_state:
+        std::sync::Arc<std::sync::Mutex<Option<Box<wit_core::mcp_host::PendingStateCall>>>>,
     manager: std::sync::OnceLock<wit_core::mcp_oauth_tokens::TokenManager>,
     cancel: std::sync::Mutex<Option<(String, tokio::sync::oneshot::Sender<()>)>>,
 }
 impl McpRuntime {
+    fn clear_pending_state(&self) -> Result<(), String> {
+        self.pending_state
+            .lock()
+            .map_err(|_| "MCP continuation unavailable")?
+            .take();
+        Ok(())
+    }
     pub(crate) fn manager_for(
         &self,
         registry: &Registry,
@@ -62,6 +71,7 @@ fn snapshot(paths: &AppPaths) -> Result<McpSnapshot, String> {
 #[tauri::command(async)]
 pub async fn mcp_get(runtime: State<'_, McpRuntime>) -> Result<McpSnapshot, String> {
     let _guard = runtime.operation.lock().await;
+    runtime.clear_pending_state()?;
     snapshot(&paths()?)
 }
 #[tauri::command(async)]
@@ -71,6 +81,7 @@ pub async fn mcp_save(
     expected: Registry,
 ) -> Result<McpSnapshot, String> {
     let _guard = runtime.operation.lock().await;
+    runtime.clear_pending_state()?;
     let paths = paths()?;
     if Registry::load(&paths).map_err(|e| e.to_string())? != expected {
         return Err("MCP configuration changed on disk; reload before saving".into());
@@ -103,6 +114,7 @@ pub async fn mcp_probe(
         .operation
         .try_lock()
         .map_err(|_| "MCP operation in progress".to_owned())?;
+    runtime.clear_pending_state()?;
     let registry = Registry::load(&paths()?).map_err(|e| e.to_string())?;
     let manager = runtime.manager_for(&registry, &id)?;
     let server = registry.enabled(&id).map_err(|e| e.to_string())?;
@@ -125,6 +137,7 @@ pub async fn mcp_call(
         .operation
         .try_lock()
         .map_err(|_| "MCP operation in progress".to_owned())?;
+    runtime.clear_pending_state()?;
     let registry = Registry::load(&paths()?).map_err(|e| e.to_string())?;
     if registry.enabled(&id).map_err(|e| e.to_string())? != &expected {
         return Err("MCP server configuration changed; reload and approve again".into());
@@ -133,6 +146,119 @@ pub async fn mcp_call(
     wit_core::mcp_host::call_selected_tool_with_oauth(&registry, &id, &tool, args, manager)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ManualStateReply {
+    Complete { result: Value },
+    Pending { ticket: String, round: u8 },
+}
+fn store_outcome(
+    runtime: &McpRuntime,
+    outcome: wit_core::mcp_host::ManualStateOutcome,
+) -> Result<ManualStateReply, String> {
+    match outcome {
+        wit_core::mcp_host::ManualStateOutcome::Complete(result) => {
+            Ok(ManualStateReply::Complete { result })
+        }
+        wit_core::mcp_host::ManualStateOutcome::Pending(p) => {
+            let ticket = p.ticket().to_owned();
+            let remaining = p.remaining();
+            let reply = ManualStateReply::Pending {
+                ticket: ticket.clone(),
+                round: p.round(),
+            };
+            // No await while holding this slot, and the operation gate is held.
+            *runtime
+                .pending_state
+                .lock()
+                .map_err(|_| "MCP continuation unavailable")? = Some(p);
+            let weak = std::sync::Arc::downgrade(&runtime.pending_state);
+            tokio::spawn(async move {
+                tokio::time::sleep(remaining).await;
+                if let Some(slot) = weak.upgrade()
+                    && let Ok(mut slot) = slot.lock()
+                    && slot
+                        .as_ref()
+                        .is_some_and(|p| p.ticket() == ticket && p.expired())
+                {
+                    slot.take();
+                }
+            });
+            Ok(reply)
+        }
+    }
+}
+
+#[tauri::command(async)]
+pub async fn mcp_begin_state_call(
+    runtime: State<'_, McpRuntime>,
+    id: String,
+    tool: Tool,
+    args: Value,
+    expected: Server,
+) -> Result<ManualStateReply, String> {
+    let _guard = runtime
+        .operation
+        .try_lock()
+        .map_err(|_| "MCP operation in progress".to_owned())?;
+    runtime.clear_pending_state()?;
+    let registry = matching_server(&id, &expected)?;
+    let outcome = wit_core::mcp_host::begin_state_call(&registry, &id, &tool, args)
+        .await
+        .map_err(|e| e.to_string())?;
+    store_outcome(&runtime, outcome)
+}
+
+#[tauri::command(async)]
+pub async fn mcp_resume_state_call(
+    runtime: State<'_, McpRuntime>,
+    ticket: String,
+) -> Result<ManualStateReply, String> {
+    let _guard = runtime
+        .operation
+        .try_lock()
+        .map_err(|_| "MCP operation in progress".to_owned())?;
+    let pending = {
+        let mut slot = runtime
+            .pending_state
+            .lock()
+            .map_err(|_| "MCP continuation unavailable")?;
+        if slot.as_ref().is_some_and(|p| p.expired()) {
+            slot.take();
+        }
+        if slot.as_ref().is_none_or(|p| p.ticket() != ticket) {
+            return Err("MCP continuation missing or expired".into());
+        }
+        slot.take().ok_or("MCP continuation missing")?
+    };
+    // Consume before any possible network operation, including config read.
+    let registry = Registry::load(&paths()?).map_err(|e| e.to_string())?;
+    let outcome = pending.resume(&registry).await.map_err(|e| e.to_string())?;
+    store_outcome(&runtime, outcome)
+}
+
+#[tauri::command(async)]
+pub async fn mcp_discard_state_call(
+    runtime: State<'_, McpRuntime>,
+    ticket: String,
+) -> Result<(), String> {
+    let _guard = runtime
+        .operation
+        .try_lock()
+        .map_err(|_| "MCP operation in progress".to_owned())?;
+    let mut slot = runtime
+        .pending_state
+        .lock()
+        .map_err(|_| "MCP continuation unavailable")?;
+    if slot
+        .as_ref()
+        .is_some_and(|p| p.ticket() == ticket || p.expired())
+    {
+        slot.take();
+    }
+    Ok(())
 }
 
 #[tauri::command(async)]
@@ -145,6 +271,7 @@ pub async fn mcp_install(
         .operation
         .try_lock()
         .map_err(|_| "MCP operation in progress".to_owned())?;
+    runtime.clear_pending_state()?;
     let paths = paths()?;
     let registry = Registry::load(&paths).map_err(|e| e.to_string())?;
     if registry != expected {
@@ -169,6 +296,7 @@ pub async fn mcp_restore_defaults(
         .operation
         .try_lock()
         .map_err(|_| "MCP operation in progress".to_owned())?;
+    runtime.clear_pending_state()?;
     let paths = paths()?;
     let mut registry = Registry::load(&paths).map_err(|e| e.to_string())?;
     if registry != expected {

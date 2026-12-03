@@ -123,6 +123,21 @@ pub(crate) fn require_complete(method: &str, value: Value) -> Result<Value> {
     }
 }
 
+/// Accept only the deliberately narrow, state-only continuation subset.
+pub(crate) fn complete_or_state(method: &str, value: Value) -> Result<Value> {
+    match classify(method, &value)? {
+        ModernResultKind::Complete => Ok(value),
+        ModernResultKind::InputRequired
+            if method == "tools/call"
+                && value.get("inputRequests").is_none()
+                && value["requestState"].is_string() =>
+        {
+            Ok(value)
+        }
+        _ => require_complete(method, value),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

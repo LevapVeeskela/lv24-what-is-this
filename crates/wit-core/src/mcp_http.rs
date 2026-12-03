@@ -239,9 +239,22 @@ impl HttpPeer {
         &mut self,
         id: u64,
         method: &str,
-        mut params: Value,
+        params: Value,
         mirrored: HeaderMap,
     ) -> Result<Value> {
+        self.request_impl(id, method, params, mirrored, false).await
+    }
+    pub(super) async fn request_impl(
+        &mut self,
+        id: u64,
+        method: &str,
+        mut params: Value,
+        mirrored: HeaderMap,
+        allow_state: bool,
+    ) -> Result<Value> {
+        if allow_state && !self.modern {
+            return Err(err("continuation requires modern transport"));
+        }
         if self.modern {
             if !matches!(method, "server/discover" | "tools/list" | "tools/call") {
                 return Err(err("unsupported modern MCP method"));
@@ -281,6 +294,7 @@ impl HttpPeer {
             let value = serde_json::from_slice(&bytes).map_err(|_| err("invalid HTTP MCP JSON"))?;
             return self.complete(
                 method,
+                allow_state,
                 parse_response(value, id)?.ok_or_else(|| err("missing HTTP MCP response"))?,
             );
         }
@@ -310,14 +324,16 @@ impl HttpPeer {
                 let value =
                     serde_json::from_str(&event.data).map_err(|_| err("invalid HTTP MCP event"))?;
                 if let Some(result) = parse_response(value, id)? {
-                    return self.complete(method, result);
+                    return self.complete(method, allow_state, result);
                 }
             }
         }
         Err(err("HTTP MCP stream ended without a complete response"))
     }
-    fn complete(&self, method: &str, result: Value) -> Result<Value> {
-        if self.modern {
+    fn complete(&self, method: &str, allow_state: bool, result: Value) -> Result<Value> {
+        if self.modern && allow_state {
+            crate::mcp_result::complete_or_state(method, result)
+        } else if self.modern {
             crate::mcp_result::require_complete(method, result)
         } else {
             Ok(result)

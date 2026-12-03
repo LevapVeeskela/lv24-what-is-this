@@ -564,3 +564,31 @@ actual local provider-stream cancellation (no late result), and the
 real wit-core client talking to the bundled server. No external
 credentials or physical user files are involved. This is the complete
 result tools subset, not full MCP 2026 compliance.
+
+## Wave 6: manual state-only MRTR (development)
+
+Eligible manual tool calls in the Desktop MCP Manager now accept a bounded
+`input_required` result containing only an opaque `requestState`. This is
+limited to explicit modern stdio executables without environment secret
+references and literal-loopback modern HTTP without bearer or OAuth.
+Automatic preset resolution, credential-bearing/remote servers and agent
+calls remain complete-only. Client capabilities remain empty.
+
+The UI presents the same server, tool and original arguments, with explicit
+Approve and continue / Discard actions (EN/RU/ZH). Only a random one-use
+ticket and round number cross IPC; the server state is kept in Rust memory,
+not exposed to the WebView or model. Each approved round reconnects to the
+same configuration, repeats discovery and exact tool metadata comparison,
+uses a fresh JSON-RPC ID and echoes the state verbatim with the original
+method and arguments. No inputResponses or automatic retry. A maximum of
+four calls in 120 seconds is allowed, subject to the existing per-call
+deadline. Pending state is dropped on expiry, manual refresh/new call,
+registry save/restore or explicit discard. A lost reply or failure does not
+permit reuse of a consumed ticket. Discard is not remote undo/cancel.
+
+Coverage: four regular local HTTP/core tests, a real Node subprocess
+modern stdio test, and three frontend approval/discard/multiple-round
+regressions. The actual SDK interoperability and old complete-only tests
+remain in the CI gate. Elicitation forms and URL mode, roots, sampling,
+Tasks lifecycle, subscriptions, authenticated MRTR and production native
+WebView MRTR acceptance remain future work.

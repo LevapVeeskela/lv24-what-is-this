@@ -489,7 +489,19 @@ impl StdioPeer {
             .map_err(|_| err("server write failed"))?;
         input.flush().await.map_err(|_| err("server flush failed"))
     }
-    async fn request(&mut self, id: u64, method: &str, mut params: Value) -> Result<Value> {
+    async fn request(&mut self, id: u64, method: &str, params: Value) -> Result<Value> {
+        self.request_impl(id, method, params, false).await
+    }
+    async fn request_impl(
+        &mut self,
+        id: u64,
+        method: &str,
+        mut params: Value,
+        allow_state: bool,
+    ) -> Result<Value> {
+        if allow_state && !self.modern {
+            return Err(err("continuation requires modern transport"));
+        }
         if self.modern {
             if !matches!(method, "server/discover" | "tools/list" | "tools/call") {
                 return Err(err("unsupported modern stdio method"));
@@ -513,6 +525,7 @@ impl StdioPeer {
             .await
             .map_err(|_| err("modern stdio write timed out"))??;
         match tokio::time::timeout_at(deadline, self.receive(id)).await {
+            Ok(result) if allow_state => crate::mcp_result::complete_or_state(method, result?),
             Ok(result) => crate::mcp_result::require_complete(method, result?),
             Err(_) => {
                 let _ = tokio::time::timeout(Duration::from_millis(250), self.send(json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":id}}))).await;
@@ -585,6 +598,14 @@ impl Peer {
         server: &Server,
         manager: Option<&crate::mcp_oauth_tokens::TokenManager>,
     ) -> Result<Self> {
+        Self::start_at(id, server, manager, 1).await
+    }
+    async fn start_at(
+        id: &str,
+        server: &Server,
+        manager: Option<&crate::mcp_oauth_tokens::TokenManager>,
+        next: u64,
+    ) -> Result<Self> {
         let transport = match &server.http {
             Some(cfg) if cfg.oauth.is_some() => {
                 let manager = manager
@@ -594,7 +615,7 @@ impl Peer {
             Some(cfg) => Transport::Http(Box::new(http::HttpPeer::new(cfg)?)),
             None => Transport::Stdio(Box::new(StdioPeer::start(id, server).await?)),
         };
-        let mut peer = Self { transport, next: 1 };
+        let mut peer = Self { transport, next };
         let result = peer.initialize().await;
         if let Err(error) = result {
             peer.close().await;
@@ -645,26 +666,31 @@ impl Peer {
         }
     }
     async fn call(&mut self, tool: &Tool, args: Value) -> Result<Value> {
+        self.call_impl(tool, args, None, false).await
+    }
+    async fn call_impl(
+        &mut self,
+        tool: &Tool,
+        args: Value,
+        state: Option<&str>,
+        allow_state: bool,
+    ) -> Result<Value> {
         let id = self.next;
         self.next += 1;
+        let mut params = json!({"name":tool.name,"arguments":args});
+        if let Some(state) = state {
+            params["requestState"] = json!(state);
+        }
         match &mut self.transport {
-            Transport::Stdio(p) => {
-                p.request(id, "tools/call", json!({"name":tool.name,"arguments":args}))
-                    .await
-            }
+            Transport::Stdio(p) => p.request_impl(id, "tools/call", params, allow_state).await,
             Transport::Http(p) => {
                 let headers = if p.modern() {
-                    http::parameter_headers(&tool.input_schema, &args)?
+                    http::parameter_headers(&tool.input_schema, &params["arguments"])?
                 } else {
                     reqwest::header::HeaderMap::new()
                 };
-                p.request_with_headers(
-                    id,
-                    "tools/call",
-                    json!({"name":tool.name,"arguments":args}),
-                    headers,
-                )
-                .await
+                p.request_impl(id, "tools/call", params, headers, allow_state)
+                    .await
             }
         }
     }
@@ -817,6 +843,10 @@ async fn call_tool_checked(
     .await
     .map_err(|_| err("tool deadline exceeded"))?
 }
+
+#[path = "mcp_mrtr.rs"]
+mod mrtr;
+pub use mrtr::{ManualStateOutcome, PendingStateCall, begin_state_call};
 
 #[cfg(test)]
 mod tests {
