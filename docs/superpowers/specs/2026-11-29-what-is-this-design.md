@@ -988,3 +988,15 @@ bootstrap script uses the user's explicitly supplied LV24 voice-api
 source checkout, isolated Python environment, Whisper Small model and
 loopback serving; no auto-start from the application. Do not install
 global packages or change user voice.json automatically.
+
+### Native Anthropic and Gemini agent turns
+Use the same bounded, non-streaming tool dialogue for all three provider
+kinds. Anthropic Messages API and Gemini generateContent use native
+tool declarations, original assistant blocks and matching tool results.
+Preserve signed thinking metadata privately within this turn for the
+same provider; never render/store it as ordinary chat history. Only one
+client tool proposal per model response is accepted; parallel, server
+tools, unsupported content and incomplete responses fail closed. Keep
+native declarations but disable new calls after four proposals. Explicit
+execution and result disclosure remain distinct gates. No automatic
+fallback to a different provider or retry; regular streaming unchanged.

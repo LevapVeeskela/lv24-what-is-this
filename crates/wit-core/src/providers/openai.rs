@@ -102,6 +102,7 @@ impl OpenAiProvider {
         &self,
         dialogue: &mut super::tool_calls::ToolDialogue,
     ) -> Result<super::tool_calls::ToolRound> {
+        dialogue.require_protocol(super::tool_calls::native::Protocol::OpenAi)?;
         let body = dialogue.body()?;
         let url = format!("{}/chat/completions", self.base_url);
         let mut request = self.client.post(url).json(&body);

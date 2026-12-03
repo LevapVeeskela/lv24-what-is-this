@@ -44,6 +44,24 @@ impl GeminiProvider {
         }
     }
 
+    /// One bounded native tool round; no tools are executed by this adapter.
+    pub async fn tool_round(
+        &self,
+        dialogue: &mut super::tool_calls::ToolDialogue,
+    ) -> Result<super::tool_calls::ToolRound> {
+        use super::tool_calls::native::{Protocol, send};
+        dialogue.require_protocol(Protocol::Gemini)?;
+        let body = dialogue.body()?;
+        let mut url = url::Url::parse(&format!("{}/models", self.base_url))
+            .map_err(|_| WitError::Provider("invalid Gemini base URL".into()))?;
+        url.path_segments_mut()
+            .map_err(|_| WitError::Provider("invalid Gemini model URL".into()))?
+            .push(&format!("{}:generateContent", dialogue.model_id()));
+        let request = self.apply_auth(self.client.post(url).json(&body));
+        let request = http::apply_headers(request, &self.headers)?;
+        dialogue.accept_native(send(request).await?)
+    }
+
     /// List models via `GET {base}/models?pageSize=100`.
     ///
     /// Follows `nextPageToken`, capped at 10 pages. Keeps models whose

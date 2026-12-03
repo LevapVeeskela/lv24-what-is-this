@@ -226,7 +226,23 @@ pub enum ProviderClient {
     Gemini(GeminiProvider),
 }
 
+impl From<OpenAiProvider> for ProviderClient {
+    fn from(value: OpenAiProvider) -> Self {
+        Self::OpenAi(value)
+    }
+}
 impl ProviderClient {
+    pub async fn tool_round(
+        &self,
+        dialogue: &mut tool_calls::ToolDialogue,
+    ) -> Result<tool_calls::ToolRound> {
+        match self {
+            Self::OpenAi(p) => p.tool_round(dialogue).await,
+            Self::Anthropic(p) => p.tool_round(dialogue).await,
+            Self::Gemini(p) => p.tool_round(dialogue).await,
+        }
+    }
+
     /// Build a client for `cfg`, using the already-resolved `key`.
     pub fn build(cfg: &ProviderConfig, key: Option<SecretString>) -> Result<Self> {
         match cfg.kind {

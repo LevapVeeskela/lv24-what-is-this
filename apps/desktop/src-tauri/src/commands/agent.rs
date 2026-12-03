@@ -12,7 +12,7 @@ use std::{
 use tauri::{AppHandle, Emitter, State};
 use tokio::sync::oneshot;
 use wit_core::{
-    AppPaths, ChatRequest, OpenAiProvider, ProviderKind,
+    AppPaths, ChatRequest, ProviderClient,
     mcp_host::{Registry, Server, Tool, list_tools},
     providers::tool_calls::{AgentStage, McpAgentSession, SelectedTool, ToolProposal},
 };
@@ -220,10 +220,7 @@ async fn run_agent(
         .providers
         .get(&provider_id)
         .ok_or("Unknown provider")?;
-    if cfg.kind != ProviderKind::OpenAiCompat {
-        return Err("Agent mode requires OpenAI-compatible provider".into());
-    }
-    let client = OpenAiProvider::new(cfg, super::require_key_for_network(cfg, &provider_id)?)
+    let client = ProviderClient::build(cfg, super::require_key_for_network(cfg, &provider_id)?)
         .map_err(|e| sanitize_error(&e))?;
     let paths = AppPaths::discover().map_err(|e| sanitize_error(&e))?;
     let registry = Registry::load(&paths).map_err(|e| sanitize_error(&e))?;

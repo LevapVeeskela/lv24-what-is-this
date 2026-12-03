@@ -284,3 +284,24 @@ Filesystem install + discovery (16 tools), Diagram install + discovery
 (14 tools), and Brave install + entry-point validation all passed.
 Brave was not started or queried without a key. Tests do not establish
 a successful public search or a complete package security assessment.
+
+## Stage 9: native multi-provider tool calls
+
+The agent coordinator now supports OpenAI-compatible, Anthropic Messages
+and Gemini generateContent providers. All share the same explicit
+execution and result disclosure gates. Native tool declarations and
+assistant response blocks are retained for the same turn, including
+Anthropic signed thinking blocks and Gemini thoughtSignature metadata;
+reasoning is not rendered as an answer. Tool results use the original
+provider-specific ID (when supplied). Unknown, parallel or incomplete
+calls are refused. After four proposals the native provider is asked
+for an answer with further tool calls disabled. Ordinary streaming
+chat and provider authentication are unchanged. These agent rounds
+remain non-streaming; not every model supports tool calling.
+
+Seven protocol tests passed, covering the OpenAI loop, native wire
+fixtures, signature preservation, optional Gemini IDs, denial and
+call limits. Two live/stdio opt-in tests were not part of this run.
+Rust Clippy passed. Actual Anthropic and Gemini production endpoints
+have not been exercised; credentials and live model compatibility
+are not assumed from fixture success.

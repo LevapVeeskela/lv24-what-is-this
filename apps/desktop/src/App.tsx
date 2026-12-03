@@ -317,7 +317,7 @@ export function App() {
   const providerId = sessionProvider ?? state?.defaultProvider ?? providers[0]?.id ?? null;
   const activeProvider = providers.find((p) => p.id === providerId) ?? null;
   const model = sessionModel !== "" ? sessionModel : (activeProvider?.model ?? "");
-  const agentAvailable = activeProvider?.kind === "openai_compat";
+  const agentAvailable = activeProvider !== undefined && activeProvider !== null;
   useEffect(() => {
     setAgentMode(false);
     setAgentSelection([]);

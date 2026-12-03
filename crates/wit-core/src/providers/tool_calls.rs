@@ -1,4 +1,4 @@
-//! Bounded native OpenAI-style tool dialogue, separate from normal streaming.
+//! Bounded native multi-provider tool dialogue, separate from normal streaming.
 //! A model proposal is data only. The caller must show it to the user and
 //! obtain approval before invoking the MCP host. No subprocess runs here.
 use std::collections::BTreeSet;
@@ -6,8 +6,11 @@ use std::collections::BTreeSet;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::{ChatRequest, ChatRole};
+use super::{ChatRequest, ChatRole, ProviderClient};
+#[path = "native_tools.rs"]
+pub(super) mod native;
 use crate::{Result, WitError, mcp_host::Tool};
+use native::Protocol;
 
 const MAX_TOOLS: usize = 32;
 const MAX_CALLS: usize = 4;
@@ -52,6 +55,7 @@ struct Pending {
 /// The UI/backend must keep the provider and approval state bound to this
 /// session. Never construct new calls from editable model-output text.
 pub struct ToolDialogue {
+    protocol: Protocol,
     model: String,
     max_tokens: u32,
     messages: Vec<Value>,
@@ -64,6 +68,13 @@ pub struct ToolDialogue {
 
 impl ToolDialogue {
     pub fn new(request: ChatRequest, catalog: Vec<SelectedTool>) -> Result<Self> {
+        Self::new_for(request, catalog, Protocol::OpenAi)
+    }
+    fn new_for(
+        request: ChatRequest,
+        catalog: Vec<SelectedTool>,
+        protocol: Protocol,
+    ) -> Result<Self> {
         if catalog.is_empty()
             || catalog.len() > MAX_TOOLS
             || request.max_output_tokens == 0
@@ -113,6 +124,7 @@ impl ToolDialogue {
             "content":m.content
         })));
         let dialogue = Self {
+            protocol,
             model: request.model,
             max_tokens: request.max_output_tokens,
             messages,
@@ -131,6 +143,9 @@ impl ToolDialogue {
         if self.complete || self.pending.is_some() {
             return Err(invalid("dialogue is complete or waiting for approval"));
         }
+        if self.protocol != Protocol::OpenAi {
+            return native::body(self);
+        }
         let mut body = json!({
             "model":self.model,"messages":self.messages,"stream":false,
             "max_tokens":self.max_tokens
@@ -147,6 +162,18 @@ impl ToolDialogue {
         Ok(body)
     }
 
+    pub(super) fn require_protocol(&self, protocol: Protocol) -> Result<()> {
+        if self.protocol != protocol {
+            return Err(invalid("provider protocol mismatch"));
+        }
+        Ok(())
+    }
+    pub(super) fn model_id(&self) -> &str {
+        &self.model
+    }
+    pub(super) fn accept_native(&mut self, response: Value) -> Result<ToolRound> {
+        native::accept(self, response)
+    }
     pub(super) fn accept(&mut self, response: Value) -> Result<ToolRound> {
         self.body()?;
         let choices = response["choices"]
@@ -273,7 +300,7 @@ impl ToolDialogue {
 /// A one-turn coordinator with separate permission to execute and permission
 /// to disclose the result to the model. No unattended action loop.
 pub struct McpAgentSession {
-    client: super::OpenAiProvider,
+    client: ProviderClient,
     registry: crate::mcp_host::Registry,
     dialogue: ToolDialogue,
     stage: AgentStage,
@@ -298,7 +325,7 @@ pub enum AgentStage {
 
 impl McpAgentSession {
     pub fn new(
-        client: super::OpenAiProvider,
+        client: impl Into<ProviderClient>,
         request: ChatRequest,
         registry: crate::mcp_host::Registry,
         selected: Vec<SelectedTool>,
@@ -307,10 +334,16 @@ impl McpAgentSession {
         for item in &selected {
             registry.enabled(&item.server_id)?;
         }
+        let client = client.into();
+        let protocol = match &client {
+            ProviderClient::OpenAi(_) => Protocol::OpenAi,
+            ProviderClient::Anthropic(_) => Protocol::Anthropic,
+            ProviderClient::Gemini(_) => Protocol::Gemini,
+        };
         Ok(Self {
             client,
             registry,
-            dialogue: ToolDialogue::new(request, selected)?,
+            dialogue: ToolDialogue::new_for(request, selected, protocol)?,
             stage: AgentStage::Ready,
         })
     }
@@ -802,6 +835,198 @@ rl.on('line',line=>{
             "model answer did not contain fixture nonce"
         );
         println!("LIVE_LLM_MCP_E2E=PASS");
+    }
+
+    fn native_fixture(protocol: Protocol) -> (Value, Value) {
+        match protocol {
+            Protocol::Anthropic => (
+                json!({"type":"message","role":"assistant","stop_reason":"tool_use","content":[
+                    {"type":"thinking","thinking":"private fixture","signature":"opaque-signature"},
+                    {"type":"tool_use","id":"native-id","name":"wit_mcp_0","input":{"q":"fixture"}}
+                ]}),
+                json!({"type":"message","role":"assistant","stop_reason":"end_turn","content":[
+                    {"type":"thinking","thinking":"not answer","signature":"opaque"},
+                    {"type":"text","text":"Final answer"}
+                ]}),
+            ),
+            Protocol::Gemini => (
+                json!({"candidates":[{"finishReason":"STOP","content":{"role":"model","parts":[
+                    {"text":"private fixture","thought":true},
+                    {"functionCall":{"id":"native-id","name":"wit_mcp_0","args":{"q":"fixture"}},"thoughtSignature":"opaque-signature"}
+                ]}}]}),
+                json!({"candidates":[{"finishReason":"STOP","content":{"role":"model","parts":[
+                    {"text":"not answer","thought":true},{"text":"Final answer"}
+                ]}}]}),
+            ),
+            Protocol::OpenAi => unreachable!(),
+        }
+    }
+
+    #[tokio::test]
+    async fn native_wire_rounds_preserve_blocks_and_match_results() {
+        for (protocol, kind, endpoint) in [
+            (Protocol::Anthropic, ProviderKind::Anthropic, "/v1/messages"),
+            (
+                Protocol::Gemini,
+                ProviderKind::Gemini,
+                "/v1/models/fixture-model:generateContent",
+            ),
+        ] {
+            let server = MockServer::start().await;
+            let cfg = ProviderConfig {
+                kind,
+                label: "fixture".into(),
+                base_url: format!("{}/v1", server.uri()),
+                model: "fixture-model".into(),
+                api_key: ApiKeySource::None,
+                context_window: None,
+                max_output_tokens: 256,
+                allow_insecure_http: false,
+                headers: Default::default(),
+            };
+            let client = ProviderClient::build(&cfg, None).unwrap();
+            let mut d = session();
+            d.protocol = protocol;
+            let (first, final_response) = native_fixture(protocol);
+            let initial = d.body().unwrap();
+            if protocol == Protocol::Anthropic {
+                assert_eq!(initial["tool_choice"]["disable_parallel_tool_use"], true);
+                assert_eq!(initial["tools"][0]["input_schema"]["type"], "object");
+                assert!(initial["system"].as_str().unwrap().contains("untrusted"));
+            } else {
+                assert_eq!(
+                    initial["toolConfig"]["functionCallingConfig"]["mode"],
+                    "AUTO"
+                );
+                assert_eq!(
+                    initial["tools"][0]["functionDeclarations"][0]["parametersJsonSchema"]["type"],
+                    "object"
+                );
+            }
+            Mock::given(method("POST"))
+                .and(path(endpoint))
+                .and(wiremock::matchers::body_json(initial))
+                .respond_with(ResponseTemplate::new(200).set_body_json(&first))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let ToolRound::ApprovalRequired(call) = client.tool_round(&mut d).await.unwrap() else {
+                panic!()
+            };
+            assert_eq!(call.call_id, "native-id");
+            assert_eq!(call.arguments, json!({"q":"fixture"}));
+            assert!(client.tool_round(&mut d).await.is_err());
+            server.verify().await;
+            server.reset().await;
+            d.decline(&call).unwrap();
+            let next = d.body().unwrap();
+            if protocol == Protocol::Anthropic {
+                assert_eq!(next["messages"][1]["content"], first["content"]);
+                assert_eq!(
+                    next["messages"][2]["content"][0]["tool_use_id"],
+                    "native-id"
+                );
+                assert_eq!(next["messages"][2]["content"][0]["is_error"], true);
+            } else {
+                assert_eq!(next["contents"][1], first["candidates"][0]["content"]);
+                assert_eq!(
+                    next["contents"][2]["parts"][0]["functionResponse"]["id"],
+                    "native-id"
+                );
+                assert!(
+                    next["contents"][2]["parts"][0]["functionResponse"]["response"]["error"]
+                        .is_object()
+                );
+            }
+            Mock::given(method("POST"))
+                .and(path(endpoint))
+                .and(wiremock::matchers::body_json(next))
+                .respond_with(ResponseTemplate::new(200).set_body_json(final_response))
+                .expect(1)
+                .mount(&server)
+                .await;
+            assert_eq!(
+                client.tool_round(&mut d).await.unwrap(),
+                ToolRound::Answer("Final answer".into())
+            );
+            server.verify().await;
+        }
+    }
+
+    #[test]
+    fn native_rejects_parallel_unknown_and_truncated_calls() {
+        for protocol in [Protocol::Anthropic, Protocol::Gemini] {
+            let (first, _) = native_fixture(protocol);
+            let mut d = session();
+            d.protocol = protocol;
+            let mut parallel = first.clone();
+            let parts = if protocol == Protocol::Anthropic {
+                &mut parallel["content"]
+            } else {
+                &mut parallel["candidates"][0]["content"]["parts"]
+            };
+            let extra = parts[1].clone();
+            parts.as_array_mut().unwrap().push(extra);
+            assert!(d.accept_native(parallel).is_err());
+            let mut wrong = first.clone();
+            if protocol == Protocol::Anthropic {
+                wrong["content"][1]["name"] = json!("not_selected");
+            } else {
+                wrong["candidates"][0]["content"]["parts"][1]["functionCall"]["name"] =
+                    json!("not_selected");
+            }
+            assert!(d.accept_native(wrong).is_err());
+            let mut truncated = first;
+            if protocol == Protocol::Anthropic {
+                truncated["stop_reason"] = json!("max_tokens");
+            } else {
+                truncated["candidates"][0]["finishReason"] = json!("MAX_TOKENS");
+            }
+            assert!(d.accept_native(truncated).is_err());
+            assert!(d.pending.is_none());
+        }
+    }
+
+    #[test]
+    fn native_call_budget_disables_tools_and_optional_gemini_id_is_not_invented_on_wire() {
+        for protocol in [Protocol::Anthropic, Protocol::Gemini] {
+            let mut d = session();
+            d.protocol = protocol;
+            for i in 0..MAX_CALLS {
+                let (mut first, _) = native_fixture(protocol);
+                if protocol == Protocol::Anthropic {
+                    first["content"][1]["id"] = json!(format!("call-{i}"));
+                } else {
+                    first["candidates"][0]["content"]["parts"][1]["functionCall"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("id");
+                }
+                let ToolRound::ApprovalRequired(call) = d.accept_native(first).unwrap() else {
+                    panic!()
+                };
+                d.submit_result(
+                    &call,
+                    json!({"content":[{"type":"text","text":"approved fixture"}]}),
+                )
+                .unwrap();
+            }
+            let body = d.body().unwrap();
+            if protocol == Protocol::Anthropic {
+                assert_eq!(body["tool_choice"]["type"], "none");
+                assert_eq!(body["messages"][2]["content"][0]["is_error"], false);
+            } else {
+                assert_eq!(body["toolConfig"]["functionCallingConfig"]["mode"], "NONE");
+                let response = &body["contents"][2]["parts"][0]["functionResponse"];
+                assert!(response.get("id").is_none());
+                assert_eq!(
+                    response["response"]["result"]["content"][0]["text"],
+                    "approved fixture"
+                );
+            }
+            let (extra, _) = native_fixture(protocol);
+            assert!(d.accept_native(extra).is_err());
+        }
     }
 
     #[tokio::test]

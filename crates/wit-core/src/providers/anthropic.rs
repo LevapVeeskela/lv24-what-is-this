@@ -50,6 +50,20 @@ impl AnthropicProvider {
         request.header("anthropic-version", ANTHROPIC_VERSION)
     }
 
+    /// One bounded native tool round; no tools are executed by this adapter.
+    pub async fn tool_round(
+        &self,
+        dialogue: &mut super::tool_calls::ToolDialogue,
+    ) -> Result<super::tool_calls::ToolRound> {
+        use super::tool_calls::native::{Protocol, send};
+        dialogue.require_protocol(Protocol::Anthropic)?;
+        let body = dialogue.body()?;
+        let url = format!("{}/messages", self.base_url);
+        let request = self.apply_auth(self.client.post(url).json(&body));
+        let request = http::apply_headers(request, &self.headers)?;
+        dialogue.accept_native(send(request).await?)
+    }
+
     /// List models via `GET {base}/models?limit=100`.
     ///
     /// Follows `has_more` with `after_id` (URL-encoded via `url`), capped at
