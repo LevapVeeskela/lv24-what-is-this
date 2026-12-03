@@ -17,7 +17,7 @@
 // Settings and the first-run wizard render as views over the same state;
 // every write goes through the backend user layer (never localStorage).
 
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, TauriEvent } from "@tauri-apps/api/event";
 import {
@@ -48,6 +48,7 @@ import type { UpdateCheckDto } from "./api/update";
 import { Composer } from "./components/Composer";
 import { AppSkeleton } from "./components/Skeleton";
 import { Welcome } from "./components/Welcome";
+
 import type { ContextSummary } from "./components/ContextBar";
 import { isNearBottom } from "./components/autoscroll";
 import { ErrorBanner } from "./components/ErrorBanner";
@@ -116,7 +117,9 @@ function summaryFromSession(info: SessionInfo): ContextSummary {
   };
 }
 
-type View = "chat" | "settings" | "wizard";
+const McpManager = lazy(() => import("./components/McpManager").then(module => ({ default: module.McpManager })));
+
+type View = "chat" | "settings" | "wizard" | "mcp";
 
 export function App() {
   const [state, setState] = useState<AppStateDto | null>(null);
@@ -1027,6 +1030,10 @@ export function App() {
     return <AppSkeleton t={t} />;
   }
 
+  if (view === "mcp") {
+    return <Suspense fallback={<AppSkeleton t={t} />}><main className="page"><McpManager t={t} onClose={() => setView("chat")} /></main></Suspense>;
+  }
+
   if (view === "settings") {
     return (
       <main className="page">
@@ -1106,6 +1113,7 @@ export function App() {
         onProviderChange={changeProvider}
         onReduceContext={reduceContext}
         onOpenSettings={openSettings}
+        onOpenMcp={() => setView("mcp")}
       />
       <div className="chat-main">
         <Header

@@ -1,0 +1,75 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { cleanup, render, screen, within, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { mockIPC } from "@tauri-apps/api/mocks";
+import { McpManager } from "./McpManager";
+import { translate } from "../i18n";
+import type { Translate } from "./Header";
+
+const t: Translate = (key, vars) => translate("en", key, vars);
+const server = { enabled: false, command: "", args: ["mcp", "--read-only"], env: [], cwd: null };
+const tool = { name: "brain_search", description: "Fixture", inputSchema: {type: "object"}, readOnly: true };
+type Registry = { version: number; servers: Record<string, typeof server> };
+function setup() {
+  let registry: Registry = {version:1,servers:{"lv24-brain": {...server}}};
+  const calls = vi.fn();
+  const snapshot = () => ({registry,servers:[{id:"lv24-brain",enabled:registry.servers["lv24-brain"].enabled,installed:true}],configPath:"fixture/mcp.json"});
+  mockIPC((cmd, args) => {
+    calls(cmd,args);
+    if (cmd === "mcp_get") return snapshot();
+    if (cmd === "mcp_save") {
+      registry = (args as {registry: Registry}).registry;
+      return snapshot();
+    }
+    if (cmd === "mcp_probe") return [tool];
+    if (cmd === "mcp_call") return {content:[{type:"text",text:"fixture result"}]};
+    throw Error("unexpected command");
+  });
+  render(<McpManager t={t} onClose={() => undefined}/>);
+  return calls;
+}
+afterEach(() => {cleanup();vi.restoreAllMocks();});
+
+describe("MCP integrations", () => {
+  it("does not start disabled servers on opening or toggling the page", async () => {
+    const calls = setup();
+    const user = userEvent.setup();
+    const card = (await screen.findByText("lv24-brain")).closest("article")!;
+    const probe = within(card).getByRole("button",{name:t("mcp.probe")}) as HTMLButtonElement;
+    expect(probe.disabled).toBe(true);
+    await user.click(within(card).getByRole("checkbox",{name:t("mcp.enable")}));
+    expect(probe.disabled).toBe(true);
+    expect(calls.mock.calls.map(call=>call[0])).toEqual(["mcp_get"]);
+    await user.click(screen.getByRole("button",{name:t("mcp.save")}));
+    await waitFor(()=>expect(probe.disabled).toBe(false));
+    expect(calls.mock.calls.map(call=>call[0])).toEqual(["mcp_get","mcp_save"]);
+  });
+
+  it("requires an explicit approval, resets it after changing args, and sends expected server config", async () => {
+    const calls = setup();
+    const user = userEvent.setup();
+    const card = (await screen.findByText("lv24-brain")).closest("article")!;
+    await user.click(within(card).getByRole("checkbox",{name:t("mcp.enable")}));
+    await user.click(screen.getByRole("button",{name:t("mcp.save")}));
+    const probe = within(card).getByRole("button",{name:t("mcp.probe")}) as HTMLButtonElement;
+    await waitFor(()=>expect(probe.disabled).toBe(false));
+    await user.click(probe);
+    await user.click(await screen.findByRole("button",{name:/brain_search/}));
+    const run = screen.getByRole("button",{name:t("mcp.call")}) as HTMLButtonElement;
+    const approve = screen.getByRole("checkbox",{name:t("mcp.approve")});
+    expect(run.disabled).toBe(true);
+    await user.click(approve);
+    expect(run.disabled).toBe(false);
+    const args = screen.getByRole("textbox",{name:t("mcp.arguments")});
+    await user.clear(args);
+    await user.paste('{"q":"fixture"}');
+    expect(run.disabled).toBe(true);
+    await user.click(approve);
+    await user.click(run);
+    await screen.findByText(/fixture result/);
+    expect(calls.mock.calls.filter(call=>call[0]==="mcp_call")).toEqual([["mcp_call",{
+      id:"lv24-brain", tool:"brain_search", args:{q:"fixture"}, expected:{...server,enabled:true}
+    }]]);
+    expect(run.disabled).toBe(true);
+  });
+});

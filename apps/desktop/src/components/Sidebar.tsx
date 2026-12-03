@@ -26,6 +26,7 @@ interface SidebarProps {
   onProviderChange: (id: string) => void;
   onReduceContext: () => void;
   onOpenSettings: () => void;
+  onOpenMcp?: () => void;
   /** Optional for read-only embeddings of the sidebar. */
   onEditContext?: (paths: string[]) => void;
   contextEditing?: boolean;
@@ -44,6 +45,7 @@ export function Sidebar({
   onProviderChange,
   onReduceContext,
   onOpenSettings,
+  onOpenMcp,
   onEditContext,
   contextEditing = false,
 }: SidebarProps) {
@@ -166,6 +168,7 @@ export function Sidebar({
       )}
 
       <div className="sidebar-footer">
+        {onOpenMcp && <button type="button" className="sidebar-settings" disabled={streaming || contextEditing} onClick={onOpenMcp}><span aria-hidden="true">+</span>{t("mcp.title")}</button>}
         <button type="button" className="sidebar-settings" disabled={contextEditing} onClick={onOpenSettings}>
           <span aria-hidden="true">⚙</span>
           {t("header.settings")}

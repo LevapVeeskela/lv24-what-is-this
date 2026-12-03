@@ -5,6 +5,7 @@
 //! and errors are sanitized messages.
 
 pub mod chat;
+pub mod mcp;
 pub mod providers;
 pub mod settings;
 pub mod setup;

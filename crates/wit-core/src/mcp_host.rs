@@ -1,0 +1,619 @@
+//! User-owned MCP client registry. Separate from project-layer configuration.
+//! Starting a server executes a locally trusted program, not a sandbox.
+use crate::{AppPaths, Result, WitError};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Read,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+
+const CONFIG_CAP: usize = 128 * 1024;
+const FRAME_CAP: usize = 1024 * 1024;
+const MAX_TOOLS: usize = 128;
+const DEADLINE: Duration = Duration::from_secs(20);
+const MAX_SERVERS: usize = 32;
+fn err(message: &str) -> WitError {
+    WitError::Config(format!("MCP: {message}"))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Server {
+    pub enabled: bool,
+    /// An absolute executable path, never a shell command or package installer.
+    /// An empty string permits installed-runtime discovery for known presets.
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Only named environment variables are copied; no inline secret values.
+    #[serde(default)]
+    pub env: Vec<String>,
+    #[serde(default)]
+    pub cwd: Option<PathBuf>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Registry {
+    pub version: u32,
+    pub servers: BTreeMap<String, Server>,
+}
+fn preset(args: Vec<String>, env: Vec<String>) -> Server {
+    Server {
+        enabled: false,
+        command: String::new(),
+        args,
+        env,
+        cwd: None,
+    }
+}
+impl Default for Registry {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            servers: BTreeMap::from([
+                (
+                    "lv24-brain".into(),
+                    preset(vec!["mcp".into(), "--read-only".into()], vec![]),
+                ),
+                ("lv24-diagram".into(), preset(vec!["mcp".into()], vec![])),
+                ("filesystem".into(), preset(vec![], vec![])),
+                (
+                    "web-search".into(),
+                    preset(vec![], vec!["BRAVE_API_KEY".into()]),
+                ),
+            ]),
+        }
+    }
+}
+fn clean(s: &str, limit: usize) -> bool {
+    s.len() <= limit && !s.chars().any(char::is_control)
+}
+fn valid_id(s: &str) -> bool {
+    !s.is_empty()
+        && clean(s, 64)
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+fn env_name(s: &str) -> bool {
+    !s.is_empty()
+        && clean(s, 128)
+        && s.bytes()
+            .enumerate()
+            .all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit()))
+}
+impl Registry {
+    pub fn validate(&self) -> Result<()> {
+        if self.version != 1 || self.servers.len() > MAX_SERVERS {
+            return Err(err("unsupported version or too many servers"));
+        }
+        for (id, s) in &self.servers {
+            if !valid_id(id)
+                || !clean(&s.command, 32768)
+                || s.args.len() > 64
+                || s.env.len() > 32
+                || s.args.iter().any(|a| !clean(a, 8192))
+                || s.env.iter().any(|n| !env_name(n))
+                || s.cwd.as_ref().is_some_and(|p| !p.is_absolute())
+            {
+                return Err(err(
+                    "invalid server id, executable, arguments, environment reference or working directory",
+                ));
+            }
+            if !s.command.is_empty() {
+                validate_executable(Path::new(&s.command))?;
+            }
+            if s.command.is_empty()
+                && !["lv24-brain", "lv24-diagram", "filesystem", "web-search"]
+                    .contains(&id.as_str())
+            {
+                return Err(err("custom servers require an absolute executable"));
+            }
+            // Never implicitly offer the whole filesystem as a root.
+            if id == "filesystem"
+                && s.enabled
+                && s.command.is_empty()
+                && (s.args.is_empty()
+                    || s.args
+                        .iter()
+                        .any(|a| !Path::new(a).is_absolute() || Path::new(a).parent().is_none()))
+            {
+                return Err(err(
+                    "filesystem preset requires explicit absolute non-root directories",
+                ));
+            }
+        }
+        Ok(())
+    }
+    pub fn path(paths: &AppPaths) -> PathBuf {
+        paths.config_dir.join("mcp.json")
+    }
+    pub fn load(paths: &AppPaths) -> Result<Self> {
+        let path = Self::path(paths);
+        let file = match wit_contract::safe_file::open_regular(&path, false) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(_) => return Err(err("cannot safely open user mcp.json")),
+        };
+        let mut bytes = Vec::new();
+        file.take((CONFIG_CAP + 1) as u64).read_to_end(&mut bytes)?;
+        if bytes.len() > CONFIG_CAP {
+            return Err(err("configuration too large"));
+        }
+        Self::parse(&bytes)
+    }
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > CONFIG_CAP {
+            return Err(err("configuration too large"));
+        }
+        let registry: Self =
+            serde_json::from_slice(bytes).map_err(|_| err("invalid mcp.json; check schema"))?;
+        registry.validate()?;
+        Ok(registry)
+    }
+    pub fn save(&self, paths: &AppPaths) -> Result<()> {
+        self.validate()?;
+        let bytes = serde_json::to_vec_pretty(self)?;
+        if bytes.len() > CONFIG_CAP {
+            return Err(err("configuration too large"));
+        }
+        std::fs::create_dir_all(&paths.config_dir)?;
+        let mut file = tempfile::NamedTempFile::new_in(&paths.config_dir)?;
+        use std::io::Write;
+        file.write_all(&bytes)?;
+        file.as_file().sync_all()?;
+        file.persist(Self::path(paths))
+            .map_err(|_| err("cannot atomically replace mcp.json"))?;
+        Ok(())
+    }
+    pub fn enabled(&self, id: &str) -> Result<&Server> {
+        self.servers
+            .get(id)
+            .filter(|s| s.enabled)
+            .ok_or_else(|| err("server does not exist or is disabled"))
+    }
+}
+fn validate_executable(p: &Path) -> Result<()> {
+    if !p.is_absolute() {
+        return Err(err("executable must be an absolute path"));
+    }
+    #[cfg(windows)]
+    if !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
+        return Err(err(
+            "Windows requires an .exe, not a shell script; use node.exe plus a script argument",
+        ));
+    }
+    Ok(())
+}
+fn installed(name: &str) -> Option<PathBuf> {
+    let name = if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_owned()
+    };
+    std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+        .filter(|p| p.is_absolute())
+        .map(|p| p.join(&name))
+        .find(|p| p.is_file())
+}
+fn node_package(node: &Path, package: &str, bin: &str) -> Option<PathBuf> {
+    let parent = node.parent()?;
+    for root in [
+        parent.join("node_modules"),
+        parent.join("../lib/node_modules"),
+    ] {
+        let dir = root.join(package);
+        let meta = std::fs::File::open(dir.join("package.json")).ok();
+        if let Some(meta) = meta {
+            let mut bytes = Vec::new();
+            if meta.take(65537).read_to_end(&mut bytes).is_err() || bytes.len() > 65536 {
+                continue;
+            }
+            let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
+                continue;
+            };
+            if v["name"].as_str() != Some(package) {
+                continue;
+            }
+            let Some(entry) = v["bin"].as_str().or_else(|| v["bin"][bin].as_str()) else {
+                continue;
+            };
+            let candidate = Path::new(entry);
+            if candidate.is_absolute()
+                || candidate
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                continue;
+            }
+            let full = dir.join(candidate);
+            if full.is_file() {
+                return Some(full);
+            }
+        }
+    }
+    None
+}
+fn resolve(id: &str, server: &Server) -> Result<(PathBuf, Vec<String>)> {
+    let mut args = server.args.clone();
+    if !server.command.is_empty() {
+        let path = PathBuf::from(&server.command);
+        validate_executable(&path)?;
+        if !path.is_file() {
+            return Err(err("configured executable not found"));
+        }
+        return Ok((path, args));
+    }
+    if id == "lv24-brain" {
+        return Ok((
+            installed("brain")
+                .ok_or_else(|| err("install lv24-brain or set its absolute executable"))?,
+            args,
+        ));
+    }
+    let (package, bin) = match id {
+        "lv24-diagram" => ("lv24-diagram", "lv24-diagram"),
+        "filesystem" => (
+            "@modelcontextprotocol/server-filesystem",
+            "mcp-server-filesystem",
+        ),
+        "web-search" => ("@brave/brave-search-mcp-server", "brave-search-mcp-server"),
+        _ => return Err(err("unknown preset")),
+    };
+    let node =
+        installed("node").ok_or_else(|| err("Node.js not found; set executable explicitly"))?;
+    let script = node_package(&node, package, bin)
+        .ok_or_else(|| err("preset package is not installed; configure an absolute executable"))?;
+    args.insert(0, script.to_string_lossy().into_owned());
+    Ok((node, args))
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerInfo {
+    pub id: String,
+    pub enabled: bool,
+    pub installed: bool,
+}
+pub fn catalog(registry: &Registry) -> Vec<ServerInfo> {
+    registry
+        .servers
+        .iter()
+        .map(|(id, s)| ServerInfo {
+            id: id.clone(),
+            enabled: s.enabled,
+            installed: resolve(id, s).is_ok(),
+        })
+        .collect()
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Tool {
+    pub name: String,
+    pub description: String,
+    pub input_schema: Value,
+    pub read_only: bool,
+}
+struct Peer {
+    _child: Child,
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+    next: u64,
+}
+impl Peer {
+    async fn start(id: &str, s: &Server) -> Result<Self> {
+        let (exe, args) = resolve(id, s)?;
+        let mut command = Command::new(exe);
+        command
+            .args(args)
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        // Standard process plumbing only; secrets require explicit references.
+        for n in [
+            "PATH",
+            "SystemRoot",
+            "WINDIR",
+            "TEMP",
+            "TMP",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "LANG",
+        ] {
+            if let Some(v) = std::env::var_os(n) {
+                command.env(n, v);
+            }
+        }
+        for n in &s.env {
+            let v = std::env::var_os(n)
+                .ok_or_else(|| err("a required environment reference is missing"))?;
+            command.env(n, v);
+        }
+        if let Some(cwd) = &s.cwd {
+            command.current_dir(cwd);
+        } else {
+            command.current_dir(std::env::temp_dir());
+        }
+        let mut child = command
+            .spawn()
+            .map_err(|_| err("server process could not start"))?;
+        let input = child.stdin.take().ok_or_else(|| err("missing stdin"))?;
+        let output = BufReader::new(child.stdout.take().ok_or_else(|| err("missing stdout"))?);
+        let mut peer = Self {
+            _child: child,
+            input,
+            output,
+            next: 1,
+        };
+        let init=peer.request("initialize",json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"what-is-this","version":crate::VERSION}})).await?;
+        let version = init["protocolVersion"]
+            .as_str()
+            .ok_or_else(|| err("missing protocol version"))?;
+        if !["2025-06-18", "2025-03-26", "2024-11-05", "2025-11-25"].contains(&version)
+            || !init["capabilities"]["tools"].is_object()
+        {
+            return Err(err("server did not negotiate a supported tools protocol"));
+        }
+        peer.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+            .await?;
+        Ok(peer)
+    }
+    async fn send(&mut self, value: Value) -> Result<()> {
+        let mut bytes = serde_json::to_vec(&value)?;
+        if bytes.len() > FRAME_CAP {
+            return Err(err("request too large"));
+        }
+        bytes.push(b'\n');
+        self.input
+            .write_all(&bytes)
+            .await
+            .map_err(|_| err("server write failed"))?;
+        self.input
+            .flush()
+            .await
+            .map_err(|_| err("server flush failed"))
+    }
+    async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+        let id = self.next;
+        self.next += 1;
+        self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
+            .await?;
+        for _ in 0..64 {
+            let mut bytes = Vec::new();
+            let n = (&mut self.output)
+                .take((FRAME_CAP + 1) as u64)
+                .read_until(b'\n', &mut bytes)
+                .await
+                .map_err(|_| err("server read failed"))?;
+            if n == 0 || bytes.len() > FRAME_CAP || bytes.last() != Some(&b'\n') {
+                return Err(err("server closed or exceeded frame limit"));
+            }
+            let msg: Value =
+                serde_json::from_slice(&bytes).map_err(|_| err("invalid JSON-RPC frame"))?;
+            if msg["jsonrpc"] != "2.0" {
+                return Err(err("invalid JSON-RPC version"));
+            }
+            if msg.get("method").is_some() {
+                if let Some(request_id) = msg.get("id") {
+                    // No sampling, elicitation, roots or other capabilities advertised.
+                    self.send(json!({"jsonrpc":"2.0","id":request_id,"error":{"code":-32601,"message":"Client method not supported"}})).await?;
+                }
+                continue;
+            }
+            if msg["id"].as_u64() != Some(id) {
+                return Err(err("unexpected response id"));
+            }
+            if msg.get("error").is_some() {
+                return Err(err("server returned a protocol error"));
+            }
+            return msg
+                .get("result")
+                .cloned()
+                .ok_or_else(|| err("missing result"));
+        }
+        Err(err("too many unsolicited frames"))
+    }
+    async fn tools(&mut self) -> Result<Vec<Tool>> {
+        let mut cursor: Option<String> = None;
+        let mut seen = BTreeSet::new();
+        let mut names = BTreeSet::new();
+        let mut tools = Vec::new();
+        for _ in 0..8 {
+            let result = self
+                .request(
+                    "tools/list",
+                    cursor
+                        .as_ref()
+                        .map_or_else(|| json!({}), |c| json!({"cursor":c})),
+                )
+                .await?;
+            let entries = result["tools"]
+                .as_array()
+                .ok_or_else(|| err("invalid tool list"))?;
+            for value in entries {
+                let name = value["name"]
+                    .as_str()
+                    .filter(|n| !n.is_empty() && clean(n, 128))
+                    .ok_or_else(|| err("invalid tool name"))?;
+                let schema = &value["inputSchema"];
+                if !schema.is_object()
+                    || schema["type"] != "object"
+                    || !names.insert(name.to_string())
+                    || tools.len() == MAX_TOOLS
+                {
+                    return Err(err("invalid, duplicate or excessive tools"));
+                }
+                let description = value["description"].as_str().unwrap_or_default();
+                if description.len() > 8192 || serde_json::to_vec(schema)?.len() > 32768 {
+                    return Err(err("tool metadata too large"));
+                }
+                tools.push(Tool {
+                    name: name.into(),
+                    description: description.into(),
+                    input_schema: schema.clone(),
+                    read_only: value["annotations"]["readOnlyHint"] == true,
+                });
+            }
+            match result.get("nextCursor").and_then(Value::as_str) {
+                None => return Ok(tools),
+                Some(next) if clean(next, 4096) && seen.insert(next.to_owned()) => {
+                    cursor = Some(next.into())
+                }
+                _ => return Err(err("invalid or repeated list cursor")),
+            }
+        }
+        Err(err("too many tool pages"))
+    }
+}
+/// A probe starts an enabled, trusted process and never invokes a tool.
+pub async fn list_tools(registry: &Registry, id: &str) -> Result<Vec<Tool>> {
+    registry.validate()?;
+    let server = registry.enabled(id)?;
+    tokio::time::timeout(DEADLINE, async {
+        Peer::start(id, server).await?.tools().await
+    })
+    .await
+    .map_err(|_| err("server discovery timed out"))?
+}
+/// Explicitly selected call; no implicit model forwarding. Discovery is repeated
+/// in the same session to ensure the selected tool is still present.
+pub async fn call_tool(registry: &Registry, id: &str, name: &str, args: Value) -> Result<Value> {
+    registry.validate()?;
+    let server = registry.enabled(id)?;
+    if !args.is_object() || serde_json::to_vec(&args)?.len() > 65536 {
+        return Err(err("arguments must be a bounded JSON object"));
+    }
+    tokio::time::timeout(DEADLINE, async {
+        let mut peer = Peer::start(id, server).await?;
+        if !peer.tools().await?.iter().any(|t| t.name == name) {
+            return Err(err("tool not advertised"));
+        }
+        peer.request("tools/call", json!({"name":name,"arguments":args}))
+            .await
+    })
+    .await
+    .map_err(|_| err("tool deadline exceeded"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn default_catalog_is_visible_but_not_executable_without_enable() {
+        let registry = Registry::default();
+        assert_eq!(registry.servers.len(), 4);
+        assert!(registry.servers.values().all(|s| !s.enabled));
+        assert!(registry.enabled("lv24-brain").is_err());
+        assert_eq!(registry.servers["lv24-brain"].args, ["mcp", "--read-only"]);
+        assert!(registry.validate().is_ok());
+    }
+    #[test]
+    fn user_config_round_trip_and_project_file_ignored() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = AppPaths::with_roots(root.path().join("user"), root.path().join("cache"));
+        let r = Registry::default();
+        r.save(&paths).unwrap();
+        assert_eq!(Registry::load(&paths).unwrap(), r);
+        assert!(
+            Registry::parse(br#"{"version":1,"servers":{"x":{"enabled":true,"command":"sh"}}}"#)
+                .is_err()
+        );
+        assert!(Registry::parse(br#"{"version":1,"servers":{"x":{"enabled":true,"command":"","env":{"KEY":"secret"}}}}"#).is_err());
+    }
+    #[tokio::test]
+    #[ignore = "requires a locally installed Node.js executable"]
+    async fn stdio_fixture_negotiation_pagination_and_manual_call() {
+        let root = tempfile::tempdir().unwrap();
+        let script = root.path().join("fixture.cjs");
+        std::fs::write(&script, r#"
+const readline = require('node:readline');
+const rl = readline.createInterface({input: process.stdin});
+const send = v => process.stdout.write(JSON.stringify(v) + '\n');
+let initialized = false;
+let blocked = false;
+const tool = name => ({name,description:'fixture',inputSchema:{type:'object'},annotations:{readOnlyHint:true}});
+rl.on('line', line => {
+  const m=JSON.parse(line);
+  const reply = result => send({jsonrpc:'2.0',id:m.id,result});
+  if (m.method==='initialize') {
+    reply({protocolVersion:'2024-11-05',capabilities:{tools:{}},serverInfo:{name:'fixture',version:'1'}});
+  } else if(m.method==='notifications/initialized') initialized=true;
+  else if(m.id==='forbidden' && m.error?.code===-32601) blocked=true;
+  else if(m.method==='tools/list' && initialized) {
+    if(!m.params.cursor) {
+      send({jsonrpc:'2.0',id:'forbidden',method:'sampling/createMessage',params:{}});
+      reply({tools:[tool('first')],nextCursor:'second'});
+    } else if(m.params.cursor==='second' && blocked) reply({tools:[tool('echo')]});
+    else process.exit(7);
+  } else if(m.method==='tools/call' && blocked && m.params.name==='echo') {
+    reply({content:[{type:'text',text:m.params.arguments.text}],isError:false});
+  } else process.exit(8);
+});
+"#).unwrap();
+        let mut registry = Registry::default();
+        registry.servers.insert(
+            "fixture".into(),
+            Server {
+                enabled: true,
+                command: installed("node")
+                    .expect("node on PATH")
+                    .to_string_lossy()
+                    .into_owned(),
+                args: vec![script.to_string_lossy().into_owned()],
+                env: vec![],
+                cwd: None,
+            },
+        );
+        let tools = list_tools(&registry, "fixture").await.unwrap();
+        assert_eq!(
+            tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            ["first", "echo"]
+        );
+        assert!(tools.iter().all(|t| t.read_only));
+        let result = call_tool(&registry, "fixture", "echo", json!({"text":"fixture only"}))
+            .await
+            .unwrap();
+        assert_eq!(result["content"][0]["text"], "fixture only");
+        assert!(
+            call_tool(&registry, "fixture", "unknown", json!({}))
+                .await
+                .is_err()
+        );
+        assert!(
+            call_tool(&registry, "fixture", "echo", json!([]))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "explicit local discovery; requires both installed LV24 runtimes"]
+    async fn installed_lv24_discovery_only() {
+        let mut registry = Registry::default();
+        for id in ["lv24-brain", "lv24-diagram"] {
+            registry.servers.get_mut(id).unwrap().enabled = true;
+            let tools = list_tools(&registry, id).await.unwrap();
+            assert!(!tools.is_empty(), "{id}");
+            println!("LV24_DISCOVERY={id} tools={}", tools.len());
+        }
+    }
+
+    #[test]
+    fn filesystem_needs_explicit_roots() {
+        let mut r = Registry::default();
+        r.servers.get_mut("filesystem").unwrap().enabled = true;
+        assert!(r.validate().is_err());
+    }
+}

@@ -938,3 +938,32 @@ that fill but never send the composer, actual-operation loading skeletons,
 reduced-motion support, drag-enter feedback and constrained Markdown scroll
 regions. The resizable viewport must retain the full composer and header
 at narrow sizes in all supported locales.
+
+
+### MCP assistant expansion (next release; staged)
+The existing wit-mcp server remains a separate outbound interface. The
+host uses user-owned mcp.json beside config.toml; project overlays cannot
+define executable servers. Four default catalogue cards (lv24-brain,
+lv24-diagram, filesystem, web-search) exist without any automatic package
+installation, execution, credential forwarding or tool calls. Activation
+is explicit: MCP subprocesses run with the user's OS privileges, not a
+sandbox. Brain defaults to mcp --read-only. Filesystem requires specific
+allowed directories; the Brave search preset requires BRAVE_API_KEY by
+environment reference. Known installed binaries/packages are detected
+locally; custom stdio commands are absolute executable paths and argv,
+not shell strings. On Windows use an exe, not a script wrapper. Child
+environment is limited to standard process plumbing plus named explicit
+references. Stdio client negotiates a legacy handshake, paginates bounded
+tool metadata and supports explicit manual tools/call with time/byte
+limits; no unsupported capabilities or server-side elicitation accepted.
+A UI manager provides enable/disable, edit, add/remove, probe and manual
+test call; text is untrusted, tool metadata annotations are advisory.
+HTTP transport, model-native tool calls, scoped approvals and multimodal
+tool results in chat are later increments, not assumed working yet.
+Voice design follows the existing lv24 frontend/voice-api contract:
+explicit MediaRecorder capture, 60 s maximum, 5 MiB request budget,
+language hints ru/en/zh/auto, faster-whisper /transcribe multipart; text
+insert only (no automatic send). Read aloud uses OS/browser speech
+synthesis per assistant message with stop, failure feedback and no
+implicit cloud voice requests. No audio persistence. Voice is a separate
+stage after the MCP host.

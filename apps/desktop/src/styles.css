@@ -1256,3 +1256,29 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   .conversation, .composer { padding-left: 10px; padding-right: 10px; }
   .message-assistant { padding: 12px; }
 }
+
+/* MCP integration manager */
+.mcp-manager { min-width: 0; }
+.mcp-intro { color: var(--text-secondary); }
+.mcp-warning { font-size: .85rem; padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg-elevated); }
+.mcp-path { overflow-wrap: anywhere; font-size: .8rem; color: var(--text-secondary); }
+.mcp-toolbar,.mcp-add,.mcp-card-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin: 12px 0; }
+.mcp-grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,310px),1fr)); gap: 14px; }
+.mcp-card,.mcp-call { min-width: 0; border: 1px solid var(--border); background: var(--bg-elevated); border-radius: 14px; padding: 16px; }
+.mcp-card-title { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.mcp-card-title strong { overflow-wrap: anywhere; }
+.mcp-card p,.mcp-call p { color: var(--text-secondary); font-size: .88rem; overflow-wrap: anywhere; }
+.mcp-card details { border-top: 1px solid var(--border); padding-top: 10px; }
+.mcp-card details summary,.mcp-call details summary { cursor: pointer; color: var(--accent); }
+.mcp-card details label,.mcp-call > label:not(.mcp-approval) { display: grid; gap: 6px; margin: 10px 0; font-size: .82rem; }
+.mcp-card input:not([type=checkbox]),.mcp-card textarea,.mcp-json,.mcp-add input { min-width: 0; width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 9px; }
+.mcp-json,.mcp-card textarea { font-family: monospace; font-size: .85rem; }
+.mcp-add input { flex: 1; }
+.mcp-card-actions label,.mcp-approval { display: flex; align-items: center; gap: 7px; font-size: .85rem; }
+.mcp-card-actions input,.mcp-approval input { min-height: 0; }
+.mcp-tools { max-height: 290px; overflow: auto; }
+.mcp-tool { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; width: 100%; text-align: start; margin: 4px 0; }
+.mcp-tool code { overflow-wrap: anywhere; }
+.mcp-tool span { color: var(--text-secondary); font-size: .72rem; }
+.mcp-call { margin-top: 18px; }
+.mcp-call pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 380px; overflow: auto; background: var(--bg); padding: 12px; border-radius: 9px; }
