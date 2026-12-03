@@ -323,5 +323,5 @@
   "mcp.protocol": "Protocol lifecycle",
   "mcp.protocolLegacy": "Legacy (2025 handshake)",
   "mcp.protocolModern": "2026-07-28 stateless (limited tools)",
-  "mcp.protocolModernNotice": "Explicit stateless discovery and tool calls only. No automatic downgrade, extra input requests, parameter headers, tasks or OAuth. Tools requiring unsupported headers are hidden. Changing protocol disables this server until enabled and saved again."
+  "mcp.protocolModernNotice": "Explicit stateless discovery and tool calls. Annotated arguments can also appear in HTTP routing headers; invalid annotations exclude the tool. No automatic downgrade, extra input requests, tasks or OAuth. Changing protocol disables this server until enabled and saved again."
 }

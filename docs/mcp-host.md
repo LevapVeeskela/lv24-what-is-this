@@ -374,7 +374,7 @@ Unverified or unsupported scope must stay explicit: actual internet
 search through a configured Brave or SearXNG service; production
 Anthropic/Gemini tool calling; physical microphone and installed voice
 playback through WebView2; autonomous voice-engine installation; full MCP
-2026 compatibility (including parameter headers, MRTR, modern stdio and
+2026 compatibility (including MRTR, modern stdio and
 extensions) and OAuth. Do not represent fixture-only tests
 as live external service results. Manual hardware checks require user
 participation; publishing requires the agreed release gate and user
@@ -439,12 +439,12 @@ notifications/initialized nor session DELETE. It surfaces failures
 without automatic downgrade or retry. Existing catalogue and argument
 bounds, explicit tool execution, and result review remain in place.
 
-This is a deliberately limited subset, not a claim of complete 2026-07-28
-compliance. Tools whose input schema contains x-mcp-header anywhere or
+At the initial stateless stage, this was a deliberately limited subset,
+not a claim of complete 2026-07-28 compliance. Tools whose input schema contains x-mcp-header anywhere or
 whose names are outside the supported ASCII syntax are excluded.
 MRTR input-required results and task handles are not supported. Modern
 stdio, subscriptions, parameter header mirroring, extensions, OAuth
-and live interoperability with a modern SDK remain future work.
+and live interoperability with a modern SDK remained future work at that stage.
 
 Validation: 11 MCP tests passed, 3 opt-in tests excluded in that run.
 Four new fixtures cover backwards-compatible configuration, modern
@@ -453,4 +453,35 @@ MRTR refusal and session-header refusal. The Desktop selector has a
 regression test verifying explicit opt-in and disable-on-change. The
 separate historical [transport audit](mcp-2026-audit.md) was reviewed.
 Official specification:
+https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http
+
+## Modern parameter header routing (SEP-2243)
+
+Supersedes the initial parameter-header exclusion above. Valid string,
+integer and boolean annotations at exact nested properties paths are
+accepted. Malformed, misplaced, duplicate or excessively large
+annotations exclude the tool from discovery; absent or null values omit
+the corresponding header. Present incompatible values or integers
+outside the JavaScript safe range fail before tools/call. Values are
+mirrored from the approved JSON body, never a model-supplied header map.
+Unsafe text, surrounding whitespace and sentinel collisions use the
+specified Base64 sentinel, including Mcp-Name. Local caps: 32 annotations,
+128-byte header suffix, 8192 bytes per encoded value, and 16 KiB total
+mirrored parameter headers. Header values are marked sensitive; a gateway
+can still observe them. Authorization headers cannot be overridden.
+No replay after HTTP 400 HeaderMismatch. Legacy mode ignores annotations.
+
+Manual tool calls now revalidate complete tool metadata as well as
+server config, like agent calls. This changes the private Desktop IPC
+contract, not the public MCP wire protocol. Schema changes between
+approval and execution require rediscovery and new approval.
+
+Tests cover nested paths, null/missing values, UTF-8, newline/sentinel
+encoding, invalid annotations, value type/range limits, schema drift,
+a successful header-routed call and rejection without retry. Modern SDK
+live interoperability, MRTR, tasks, OAuth and modern stdio remain
+unverified or unsupported. See [OAuth planning audit](mcp-oauth-audit.md);
+OAuth is not implemented by this change.
+
+Specification:
 https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http

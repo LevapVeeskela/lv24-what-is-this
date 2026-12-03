@@ -323,5 +323,5 @@
   "mcp.protocol": "协议生命周期",
   "mcp.protocolLegacy": "旧版（2025 握手）",
   "mcp.protocolModern": "2026-07-28 无状态（有限工具）",
-  "mcp.protocolModernNotice": "仅支持无状态发现和普通工具调用。不自动降级，不支持额外输入请求、参数头、任务或 OAuth。隐藏需要不受支持请求头的工具。更改协议会禁用服务，需重新启用并保存。"
+  "mcp.protocolModernNotice": "无状态发现和工具调用。带注解的参数也可能出现在 HTTP 路由请求头中；无效注解会排除工具。不自动降级，不支持额外输入请求、任务或 OAuth。更改协议会禁用服务，需重新启用并保存。"
 }

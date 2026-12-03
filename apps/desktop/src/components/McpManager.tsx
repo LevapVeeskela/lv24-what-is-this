@@ -93,7 +93,7 @@ export function McpManager({ t, onClose }: { t: Translate; onClose: () => void }
     if (!selected || !approve || dirty || rawMode || !snapshot) return;
     setApprove(false); setBusy("call"); setError(""); setResult("");
     try {
-      const value: unknown = await invoke("mcp_call", { id: selected.id, tool: selected.tool.name, args: JSON.parse(args), expected: snapshot.registry.servers[selected.id] });
+      const value: unknown = await invoke("mcp_call", { id: selected.id, tool: selected.tool, args: JSON.parse(args), expected: snapshot.registry.servers[selected.id] });
       setResult(JSON.stringify(value, null, 2));
     } catch (e) { setError(message(e)); }
     finally { setBusy(null); }

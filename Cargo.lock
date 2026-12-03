@@ -5771,6 +5771,7 @@ dependencies = [
 name = "wit-core"
 version = "0.1.2"
 dependencies = [
+ "base64 0.23.1",
  "directories",
  "globset",
  "hex",

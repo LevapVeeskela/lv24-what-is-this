@@ -1017,3 +1017,22 @@ OAuth, parameter-header mirroring, modern stdio and extensions remain
 separate work. Reference the final specification, not draft examples:
 https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http
 https://modelcontextprotocol.io/specification/2026-07-28/server/discover
+
+### Modern HTTP parameter header routing
+Supersede the initial exclusion of every x-mcp-header annotation.
+Implement the final 2026-07-28 HTTP binding: accept annotations on
+string/integer/boolean properties reachable solely through properties;
+reject the entire invalid definition from discovery (including misplaced,
+duplicate case-insensitive, or invalid field-name annotations).
+Mirror only approved body values into Mcp-Param-* headers, omit absent
+or null values, reject mismatched types and unsafe-range integers.
+Encode unsafe strings, surrounding whitespace and literal sentinel
+collisions using the exact Base64 sentinel; apply this to Mcp-Name too.
+Bound header names to 128 bytes, annotations to 32, each encoded value
+to 8192 bytes and total mirrored header bytes to 16 KiB. These are
+local resource limits. Mark mirrored values sensitive. Never permit
+overrides of auth or transport headers; never retry a rejected call.
+Manual approval now carries and rechecks full Tool metadata, like the
+agent path. Legacy HTTP/stdio ignore this annotation. No new network
+destination, automatic auth, OAuth or MRTR in this increment.
+Reference: https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http

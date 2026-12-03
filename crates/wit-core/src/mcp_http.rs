@@ -2,12 +2,14 @@
 //! resumptions or implicit retries. Only explicit user-configured endpoints.
 use super::{FRAME_CAP, clean, env_name, err};
 use crate::Result;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::{
     Client, RequestBuilder, Response,
-    header::{ACCEPT, CONTENT_TYPE, HeaderValue},
+    header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::time::Duration;
 use url::{Host, Url};
 
@@ -128,7 +130,7 @@ impl HttpPeer {
         }
         request
     }
-    async fn post(&mut self, value: Value) -> Result<Response> {
+    async fn post(&mut self, value: Value, mirrored: HeaderMap) -> Result<Response> {
         let body = serde_json::to_vec(&value)?;
         if body.len() > FRAME_CAP {
             return Err(err("HTTP MCP request too large"));
@@ -144,9 +146,10 @@ impl HttpPeer {
             if method == "tools/call" {
                 let name = value["params"]["name"]
                     .as_str()
-                    .filter(|n| modern_name(n))
-                    .ok_or_else(|| err("unsupported modern tool name"))?;
-                request = request.header("Mcp-Name", name);
+                    .ok_or_else(|| err("missing modern tool name"))?;
+                request = request
+                    .header("Mcp-Name", encode_header(name)?)
+                    .headers(mirrored);
             }
         }
         let response = request
@@ -179,17 +182,22 @@ impl HttpPeer {
         Ok(response)
     }
     pub(super) async fn notify(&mut self, value: Value) -> Result<()> {
-        let response = self.post(value).await?;
+        let response = self.post(value, HeaderMap::new()).await?;
         if response.status() != reqwest::StatusCode::ACCEPTED {
             return Err(err("HTTP MCP notification was not acknowledged"));
         }
         Ok(())
     }
-    pub(super) async fn request(
+    pub(super) async fn request(&mut self, id: u64, method: &str, params: Value) -> Result<Value> {
+        self.request_with_headers(id, method, params, HeaderMap::new())
+            .await
+    }
+    pub(super) async fn request_with_headers(
         &mut self,
         id: u64,
         method: &str,
         mut params: Value,
+        mirrored: HeaderMap,
     ) -> Result<Value> {
         if self.modern {
             if !matches!(method, "server/discover" | "tools/list" | "tools/call") {
@@ -200,7 +208,10 @@ impl HttpPeer {
                 "io.modelcontextprotocol/clientCapabilities":{}});
         }
         let mut response = self
-            .post(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
+            .post(
+                json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}),
+                mirrored,
+            )
             .await?;
         let mime = response
             .headers()
@@ -285,21 +296,137 @@ impl HttpPeer {
         }
     }
 }
-pub(super) fn modern_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 128
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+const MAX_HEADER_VALUE: usize = 8192;
+const MAX_HEADER_TOTAL: usize = 16384;
+const MAX_ANNOTATIONS: usize = 32;
+fn encode_header(text: &str) -> Result<HeaderValue> {
+    let safe = text.bytes().all(|b| matches!(b, 0x20..=0x7e | b'\t'))
+        && text.trim() == text
+        && !(text.starts_with("=?base64?") && text.ends_with("?="));
+    let encoded = if safe {
+        text.to_owned()
+    } else {
+        format!("=?base64?{}?=", STANDARD.encode(text.as_bytes()))
+    };
+    if encoded.len() > MAX_HEADER_VALUE {
+        return Err(err("MCP mirrored header exceeds limit"));
+    }
+    let mut value =
+        HeaderValue::from_str(&encoded).map_err(|_| err("invalid MCP mirrored header"))?;
+    value.set_sensitive(true);
+    Ok(value)
 }
-pub(super) fn requires_parameter_headers(schema: &Value) -> bool {
-    match schema {
-        Value::Object(map) => {
-            map.contains_key("x-mcp-header") || map.values().any(requires_parameter_headers)
-        }
-        Value::Array(items) => items.iter().any(requires_parameter_headers),
+#[derive(Debug)]
+struct Annotation {
+    path: Vec<String>,
+    name: HeaderName,
+    kind: String,
+}
+fn contains_annotation(value: &Value) -> bool {
+    match value {
+        Value::Object(m) => m.contains_key("x-mcp-header") || m.values().any(contains_annotation),
+        Value::Array(a) => a.iter().any(contains_annotation),
         _ => false,
     }
+}
+fn annotations(schema: &Value) -> Result<Vec<Annotation>> {
+    fn visit(
+        node: &Value,
+        path: &mut Vec<String>,
+        seen: &mut BTreeSet<String>,
+        out: &mut Vec<Annotation>,
+    ) -> Result<()> {
+        let Some(map) = node.as_object() else {
+            if contains_annotation(node) {
+                return Err(err("invalid MCP property schema"));
+            }
+            return Ok(());
+        };
+        if let Some(annotation) = map.get("x-mcp-header") {
+            let suffix = annotation
+                .as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 128)
+                .ok_or_else(|| err("invalid MCP parameter header name"))?;
+            let kind = map
+                .get("type")
+                .and_then(Value::as_str)
+                .filter(|s| matches!(*s, "string" | "integer" | "boolean"))
+                .ok_or_else(|| err("invalid MCP parameter header type"))?;
+            let name = HeaderName::from_bytes(format!("Mcp-Param-{suffix}").as_bytes())
+                .map_err(|_| err("invalid MCP parameter header name"))?;
+            if path.is_empty()
+                || !seen.insert(name.as_str().to_owned())
+                || out.len() >= MAX_ANNOTATIONS
+            {
+                return Err(err(
+                    "misplaced, duplicate or excessive MCP header annotations",
+                ));
+            }
+            out.push(Annotation {
+                path: path.clone(),
+                name,
+                kind: kind.into(),
+            });
+        }
+        for (key, value) in map {
+            if key == "x-mcp-header" {
+                continue;
+            }
+            if key == "properties"
+                && let Some(props) = value.as_object()
+            {
+                for (property, child) in props {
+                    path.push(property.clone());
+                    visit(child, path, seen, out)?;
+                    path.pop();
+                }
+                continue;
+            }
+            if contains_annotation(value) {
+                return Err(err("MCP header annotation outside properties path"));
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    visit(schema, &mut Vec::new(), &mut BTreeSet::new(), &mut out)?;
+    Ok(out)
+}
+pub(super) fn valid_parameter_headers(schema: &Value) -> bool {
+    annotations(schema).is_ok()
+}
+pub(super) fn parameter_headers(schema: &Value, args: &Value) -> Result<HeaderMap> {
+    let mut headers = HeaderMap::new();
+    let mut total = 0usize;
+    for a in annotations(schema)? {
+        let Some(value) = a
+            .path
+            .iter()
+            .try_fold(args, |v, key| v.as_object()?.get(key))
+        else {
+            continue;
+        };
+        if value.is_null() {
+            continue;
+        }
+        let text = match a.kind.as_str() {
+            "string" => value.as_str().map(str::to_owned),
+            "boolean" => value.as_bool().map(|v| v.to_string()),
+            "integer" => value
+                .as_f64()
+                .filter(|v| v.fract() == 0.0 && v.abs() <= 9007199254740991.0)
+                .map(|v| (v as i64).to_string()),
+            _ => None,
+        }
+        .ok_or_else(|| err("invalid MCP mirrored argument type or integer range"))?;
+        let encoded = encode_header(&text)?;
+        total = total.saturating_add(a.name.as_str().len() + encoded.as_bytes().len());
+        if total > MAX_HEADER_TOTAL {
+            return Err(err("MCP mirrored headers exceed total limit"));
+        }
+        headers.insert(a.name, encoded);
+    }
+    Ok(headers)
 }
 fn parse_response(msg: Value, id: u64) -> Result<Option<Value>> {
     if msg["jsonrpc"] != "2.0" {
@@ -434,6 +561,7 @@ mod tests {
         let tools = json!([
             {"name":"echo","description":"fixture","inputSchema":{"type":"object"}},
             {"name":"annotated","inputSchema":{"type":"object","properties":{"route":{"type":"string","x-mcp-header":"Route"}}}},
+            {"name":"invalid","inputSchema":{"type":"object","properties":{"route":{"type":"number","x-mcp-header":"Route"}}}},
             {"name":"bad name","inputSchema":{"type":"object"}}
         ]);
         Mock::given(method("POST"))
@@ -450,6 +578,142 @@ mod tests {
             .mount(server)
             .await;
     }
+    #[test]
+    fn parameter_header_encoding_and_exact_paths() {
+        let schema = json!({"type":"object","properties":{
+        "x-mcp-header":{"type":"string","x-mcp-header":"Literal"},
+        "nested":{"type":"object","properties":{
+            "region":{"type":"string","x-mcp-header":"Region"},
+            "count":{"type":"integer","x-mcp-header":"Count"},
+            "active":{"type":"boolean","x-mcp-header":"Active"},
+            "optional":{"type":"string","x-mcp-header":"Optional"},
+            "missing":{"type":"string","x-mcp-header":"Missing"}
+        }}}});
+        let h = parameter_headers(
+            &schema,
+            &json!({"x-mcp-header":"ok","region":"ignored","nested":{
+                "region":"Hello, \u{4e16}\u{754c}","count":-7,"active":false,"optional":null
+            }}),
+        )
+        .unwrap();
+        assert_eq!(h["mcp-param-region"], "=?base64?SGVsbG8sIOS4lueVjA==?=");
+        assert_eq!(h["mcp-param-count"], "-7");
+        assert_eq!(h["mcp-param-active"], "false");
+        assert_eq!(h["mcp-param-literal"], "ok");
+        assert!(!h.contains_key("mcp-param-optional") && !h.contains_key("mcp-param-missing"));
+        assert!(h.values().all(HeaderValue::is_sensitive));
+        assert_eq!(
+            encode_header(" padded ").unwrap(),
+            "=?base64?IHBhZGRlZCA=?="
+        );
+        assert_eq!(
+            encode_header("=?base64?literal?=").unwrap(),
+            "=?base64?PT9iYXNlNjQ/bGl0ZXJhbD89?="
+        );
+        assert_eq!(
+            encode_header("line1\nline2").unwrap(),
+            "=?base64?bGluZTEKbGluZTI=?="
+        );
+        assert!(
+            parameter_headers(&schema, &json!({"nested":{"count":9007199254740992_i64}})).is_err()
+        );
+        assert!(parameter_headers(&schema, &json!({"nested":{"count":1.5}})).is_err());
+        assert!(parameter_headers(&schema, &json!({"nested":{"active":"false"}})).is_err());
+        assert!(
+            parameter_headers(&schema, &json!({"nested":{"region":"a".repeat(8193)}})).is_err()
+        );
+    }
+    #[test]
+    fn invalid_annotations_fail_closed() {
+        for schema in [
+            json!({"type":"object","x-mcp-header":"Root"}),
+            json!({"properties":{"x":{"type":"number","x-mcp-header":"X"}}}),
+            json!({"properties":{"x":{"type":"string","x-mcp-header":""}}}),
+            json!({"properties":{"x":{"type":"string","x-mcp-header":"Bad Name"}}}),
+            json!({"properties":{"x":{"type":"string","x-mcp-header":"X"},"y":{"type":"boolean","x-mcp-header":"x"}}}),
+            json!({"properties":{"x":{"type":"array","items":{"type":"string","x-mcp-header":"X"}}}}),
+            json!({"allOf":[{"properties":{"x":{"type":"string","x-mcp-header":"X"}}}]}),
+            json!({"$defs":{"x":{"type":"string","x-mcp-header":"X"}}}),
+        ] {
+            assert!(!valid_parameter_headers(&schema), "{schema}");
+        }
+    }
+    #[tokio::test]
+    async fn modern_mirrors_nested_header_and_encodes_tool_name() {
+        let server = MockServer::start().await;
+        modern_discover(&server).await;
+        let name = "echo \u{4e16}";
+        let tool = json!({"name":name,"inputSchema":{"type":"object","properties":{
+            "nested":{"type":"object","properties":{"value":{"type":"integer","x-mcp-header":"Value"}}}
+        }}});
+        Mock::given(method("POST"))
+            .and(header("mcp-method", "tools/list"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(reply(2, json!({"resultType":"complete","tools":[tool]}))),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(header("mcp-method", "tools/call"))
+            .and(header("mcp-name", "=?base64?ZWNobyDkuJY=?="))
+            .and(header("mcp-param-value", "42"))
+            .and(body_partial_json(
+                json!({"params":{"name":name,"arguments":{"nested":{"value":42}}}}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(reply(
+                3,
+                json!({"resultType":"complete","content":[{"type":"text","text":"routed"}]}),
+            )))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let r = modern_registry(format!("{}/mcp", server.uri()));
+        let tools = list_tools(&r, "remote").await.unwrap();
+        assert_eq!(tools.len(), 1);
+        let result = call_selected_tool(&r, "remote", &tools[0], json!({"nested":{"value":42}}))
+            .await
+            .unwrap();
+        assert_eq!(result["content"][0]["text"], "routed");
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn modern_mirrors_approved_body_values_without_replay() {
+        let server = MockServer::start().await;
+        modern_discover(&server).await;
+        modern_list(&server).await;
+        Mock::given(method("POST")).and(path("/mcp")).and(header("mcp-method","tools/call"))
+            .and(header("mcp-name","annotated")).and(header("mcp-param-route","=?base64?IHBhZGRlZCA=?="))
+            .and(body_partial_json(json!({"method":"tools/call","params":{"name":"annotated","arguments":{"route":" padded "}}})))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({"jsonrpc":"2.0","id":3,"error":{"code":-32020,"message":"fixture mismatch"}})))
+            .expect(1).mount(&server).await;
+        let r = modern_registry(format!("{}/mcp", server.uri()));
+        let tools = list_tools(&r, "remote").await.unwrap();
+        let selected = tools.iter().find(|t| t.name == "annotated").unwrap();
+        let mut stale = selected.clone();
+        stale.input_schema["properties"]["route"]["x-mcp-header"] = json!("Changed");
+        assert!(
+            call_selected_tool(&r, "remote", &stale, json!({"route":" padded "}))
+                .await
+                .is_err()
+        );
+        assert!(
+            call_selected_tool(&r, "remote", selected, json!({"route":42}))
+                .await
+                .is_err()
+        );
+        assert!(
+            call_selected_tool(&r, "remote", selected, json!({"route":" padded "}))
+                .await
+                .is_err()
+        );
+        server.verify().await;
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 9);
+    }
+
     #[test]
     fn legacy_config_stays_compatible_and_modern_is_explicit() {
         let legacy = registry("https://example.org/mcp".into());
@@ -485,9 +749,9 @@ mod tests {
             .expect(1).mount(&server).await;
         let r = modern_registry(format!("{}/mcp", server.uri()));
         let tools = list_tools(&r, "remote").await.unwrap();
-        assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0].name, "echo");
-        let result = call_selected_tool(&r, "remote", &tools[0], json!({"q":"fixture"}))
+        assert_eq!(tools.len(), 3);
+        let echo = tools.iter().find(|t| t.name == "echo").unwrap();
+        let result = call_selected_tool(&r, "remote", echo, json!({"q":"fixture"}))
             .await
             .unwrap();
         assert_eq!(result["content"][0]["text"], "modern fixture");
@@ -502,7 +766,7 @@ mod tests {
         );
     }
     #[tokio::test]
-    async fn modern_refuses_mrtr_without_retry_and_excludes_annotated_tools() {
+    async fn modern_refuses_mrtr_without_retry_and_excludes_invalid_tools() {
         let server = MockServer::start().await;
         modern_discover(&server).await;
         modern_list(&server).await;
@@ -511,7 +775,7 @@ mod tests {
             .expect(1).mount(&server).await;
         let r = modern_registry(format!("{}/mcp", server.uri()));
         assert!(
-            crate::mcp_host::call_tool(&r, "remote", "annotated", json!({}))
+            crate::mcp_host::call_tool(&r, "remote", "invalid", json!({}))
                 .await
                 .is_err()
         );

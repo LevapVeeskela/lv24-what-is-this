@@ -566,6 +566,30 @@ impl Peer {
             Transport::Http(p) => p.request(id, method, params).await,
         }
     }
+    async fn call(&mut self, tool: &Tool, args: Value) -> Result<Value> {
+        let id = self.next;
+        self.next += 1;
+        match &mut self.transport {
+            Transport::Stdio(p) => {
+                p.request(id, "tools/call", json!({"name":tool.name,"arguments":args}))
+                    .await
+            }
+            Transport::Http(p) => {
+                let headers = if p.modern() {
+                    http::parameter_headers(&tool.input_schema, &args)?
+                } else {
+                    reqwest::header::HeaderMap::new()
+                };
+                p.request_with_headers(
+                    id,
+                    "tools/call",
+                    json!({"name":tool.name,"arguments":args}),
+                    headers,
+                )
+                .await
+            }
+        }
+    }
     async fn close(&self) {
         if let Transport::Http(p) = &self.transport {
             p.close().await;
@@ -604,9 +628,10 @@ impl Peer {
                 {
                     return Err(err("invalid, duplicate or excessive tools"));
                 }
-                if self.modern()
-                    && (!http::modern_name(name) || http::requires_parameter_headers(schema))
-                {
+                if self.modern() && !http::valid_parameter_headers(schema) {
+                    tracing::warn!(
+                        "excluding tool with invalid or unsupported MCP parameter-header schema"
+                    );
                     continue;
                 }
                 let description = value["description"].as_str().unwrap_or_default();
@@ -675,16 +700,13 @@ async fn call_tool_checked(
     tokio::time::timeout(DEADLINE, async {
         let mut peer = Peer::start(id, server).await?;
         let result = async {
-            if !peer
+            let tool = peer
                 .tools()
                 .await?
-                .iter()
-                .any(|t| t.name == name && expected.is_none_or(|e| e == t))
-            {
-                return Err(err("tool not advertised or its metadata changed"));
-            }
-            peer.request("tools/call", json!({"name":name,"arguments":args}))
-                .await
+                .into_iter()
+                .find(|t| t.name == name && expected.is_none_or(|e| e == t))
+                .ok_or_else(|| err("tool not advertised or its metadata changed"))?;
+            peer.call(&tool, args).await
         }
         .await;
         peer.close().await;

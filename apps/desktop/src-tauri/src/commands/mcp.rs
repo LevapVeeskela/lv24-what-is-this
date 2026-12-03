@@ -64,7 +64,7 @@ pub async fn mcp_probe(runtime: State<'_, McpRuntime>, id: String) -> Result<Vec
 pub async fn mcp_call(
     runtime: State<'_, McpRuntime>,
     id: String,
-    tool: String,
+    tool: Tool,
     args: Value,
     expected: Server,
 ) -> Result<Value, String> {
@@ -76,7 +76,7 @@ pub async fn mcp_call(
     if registry.enabled(&id).map_err(|e| e.to_string())? != &expected {
         return Err("MCP server configuration changed; reload and approve again".into());
     }
-    wit_core::mcp_host::call_tool(&registry, &id, &tool, args)
+    wit_core::mcp_host::call_selected_tool(&registry, &id, &tool, args)
         .await
         .map_err(|e| e.to_string())
 }

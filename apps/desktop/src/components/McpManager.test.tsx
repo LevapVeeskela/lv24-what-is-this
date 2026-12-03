@@ -52,6 +52,29 @@ describe("MCP integrations", () => {
     expect(calls.mock.calls[1]?.[1]).toMatchObject({registry:{servers:{"lv24-brain":{enabled:false,http:{url:"https://example.org/mcp",protocol:"stateless_2026"}}}}});
   });
 
+  it("preserves endpoint and environment reference when returning to legacy",async()=>{
+    const calls=setup();const user=userEvent.setup();
+    const card=(await screen.findByText("lv24-brain")).closest("article")!;
+    await user.click(within(card).getByText(t("mcp.edit")));
+    await user.selectOptions(within(card).getByLabelText(t("mcp.transport")),"http");
+    await user.type(within(card).getByLabelText(t("mcp.httpUrl")),"https://example.org/mcp");
+    await user.type(within(card).getByLabelText(t("mcp.bearerEnv")),"FIXTURE_TOKEN");
+    const protocol=within(card).getByLabelText(t("mcp.protocol"));
+    await user.selectOptions(protocol,"stateless_2026");
+    await user.selectOptions(protocol,"legacy");
+    await user.click(within(card).getByRole("checkbox",{name:t("mcp.enable")}));
+    const probe=within(card).getByRole("button",{name:t("mcp.probe")});
+    expect((probe as HTMLButtonElement).disabled).toBe(true);
+    expect(calls.mock.calls.map(c=>c[0])).toEqual(["mcp_get"]);
+    await user.click(screen.getByRole("button",{name:t("mcp.save")}));
+    await waitFor(()=>expect((probe as HTMLButtonElement).disabled).toBe(false));
+    const saved=calls.mock.calls[1]?.[1] as {registry:{servers:Record<string,{http:{url:string;bearer_env:string;protocol?:string}}> }};
+    expect(saved.registry.servers["lv24-brain"].http).toMatchObject({url:"https://example.org/mcp",bearer_env:"FIXTURE_TOKEN"});
+    expect(saved.registry.servers["lv24-brain"].http.protocol).toBeUndefined();
+    await user.click(probe);
+    await screen.findByRole("button",{name:/brain_search/});
+    expect(calls.mock.calls.map(c=>c[0])).toEqual(["mcp_get","mcp_save","mcp_probe"]);
+  });
   it("requires explicit confirmation for a managed package and does not enable it",async()=>{
     const calls=setup(true);const user=userEvent.setup();
     await screen.findByText("filesystem");
@@ -100,7 +123,7 @@ describe("MCP integrations", () => {
     await user.click(run);
     await screen.findByText(/fixture result/);
     expect(calls.mock.calls.filter(call=>call[0]==="mcp_call")).toEqual([["mcp_call",{
-      id:"lv24-brain", tool:"brain_search", args:{q:"fixture"}, expected:{...server,enabled:true}
+      id:"lv24-brain", tool, args:{q:"fixture"}, expected:{...server,enabled:true}
     }]]);
     expect(run.disabled).toBe(true);
   });
